@@ -7,6 +7,7 @@ use super::PlannedWorldContextRequest;
 
 pub(super) const MAX_FTS_QUERY_TERMS: usize = 18;
 pub(super) const MAX_FTS_SHORT_CJK_TERMS: usize = 6;
+pub(super) const MAX_SOURCE_FTS_TERMS: usize = 64;
 pub(super) const CONTINUATION_USER_HEAD_BASE_TERMS: usize = 6;
 pub(super) const CONTINUATION_PREV_USER_RESERVED_TERMS: usize = 6;
 
@@ -141,6 +142,13 @@ pub(super) const DISMISSAL_NEGATION_CUES: &[&str] = &[
 pub(super) const CONTINUATION_ANAPHORA_CUES: &[&str] = &[
     "继续",
     "接着",
+    "接过来",
+    "接过它",
+    "拿起它",
+    "看看它",
+    "take it",
+    "pick it up",
+    "inspect it",
     "别停",
     "再多写",
     "再细写",
@@ -370,7 +378,7 @@ fn is_pure_ellipsis_utterance(text: &str) -> bool {
         && (compact.contains('…') || char_count >= 2)
 }
 
-fn normalize_minimal_ack(text_lower: &str) -> String {
+pub(super) fn normalize_minimal_ack(text_lower: &str) -> String {
     let mut out = String::with_capacity(text_lower.len());
     let mut prev_space = true;
     for ch in text_lower.chars() {
@@ -1202,4 +1210,214 @@ pub(super) fn contains_any_boundary_cue(text_lower: &str, cues: &[&str]) -> bool
 
 pub(super) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_source_strong_stop_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了'
+            | '是'
+            | '在'
+            | '有'
+            | '我'
+            | '你'
+            | '他'
+            | '她'
+            | '它'
+            | '们'
+            | '吗'
+            | '呢'
+            | '吧'
+            | '啊'
+            | '呀'
+            | '什'
+            | '么'
+            | '怎'
+            | '哪'
+            | '谁'
+            | '请'
+            | '帮'
+            | '问'
+    )
+}
+
+fn build_clause_source_terms(clause: &str) -> Vec<String> {
+    let mut bucket = Vec::<String>::new();
+    let mut seen = HashSet::<String>::new();
+    let mut push_term = |term: String| {
+        let lower = term.to_lowercase();
+        if !CJK_STOP_NGRAMS.contains(&lower.as_str())
+            && !ASCII_STOP_WORDS.contains(&lower.as_str())
+            && seen.insert(lower)
+        {
+            bucket.push(term);
+        }
+    };
+
+    let mut ascii_buf = String::new();
+    let mut cjk_buf = Vec::<char>::new();
+
+    let flush_ascii = |buf: &mut String, push: &mut dyn FnMut(String)| {
+        if buf.len() >= 3 {
+            let lower = buf.to_ascii_lowercase();
+            if !lower.chars().all(|c| c.is_ascii_digit()) {
+                push(lower);
+            }
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut Vec<char>, push: &mut dyn FnMut(String)| {
+        if buf.len() >= 3 {
+            let chunks = split_cjk_content_chunks(buf);
+            let mut emitted_trigram = false;
+            for chunk in &chunks {
+                if chunk.len() >= 3 {
+                    for window in chunk.windows(3) {
+                        let gram: String = window.iter().collect();
+                        push(gram);
+                        emitted_trigram = true;
+                    }
+                }
+            }
+            if !emitted_trigram && !buf.iter().any(|&c| is_source_strong_stop_char(c)) {
+                for window in buf.windows(3).take(3) {
+                    let gram: String = window.iter().collect();
+                    push(gram);
+                }
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in clause.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            flush_cjk(&mut cjk_buf, &mut push_term);
+            ascii_buf.push(ch);
+        } else if is_cjk_char(ch) {
+            flush_ascii(&mut ascii_buf, &mut push_term);
+            cjk_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut push_term);
+            flush_cjk(&mut cjk_buf, &mut push_term);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut push_term);
+    flush_cjk(&mut cjk_buf, &mut push_term);
+
+    bucket
+}
+
+/// Builds bounded source-content FTS5 trigram query terms from negated-clause-stripped user text
+/// or an Agent search query: contiguous CJK 3-char sliding windows sampled evenly across clauses
+/// (round-robin up to `MAX_SOURCE_FTS_TERMS` so trailing clauses are never starved), plus
+/// meaningful ASCII words (>= 3 chars) and explicit quoted/anchor/tool terms without stop-word
+/// noise.
+pub(super) fn build_source_fts_terms(
+    text: &str,
+    active_anchors: &[String],
+    is_tool_query: bool,
+) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() && active_anchors.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::<String>::with_capacity(MAX_SOURCE_FTS_TERMS);
+    let mut seen_lower = HashSet::<String>::new();
+    let mut push_unique = |term: String, cap: usize| -> bool {
+        if out.len() >= cap {
+            return true;
+        }
+        let cleaned = term.trim();
+        if cleaned.is_empty() {
+            return false;
+        }
+        let lower = cleaned.to_lowercase();
+        if CJK_STOP_NGRAMS.contains(&lower.as_str())
+            || ASCII_STOP_WORDS.contains(&lower.as_str())
+            || lower.chars().all(|c| c.is_ascii_digit())
+        {
+            return false;
+        }
+        if seen_lower.insert(lower) {
+            out.push(cleaned.to_string());
+        }
+        out.len() >= cap
+    };
+
+    const PRIORITY_CAP: usize = 12;
+    for phrase in extract_quoted_phrases(trimmed) {
+        if phrase.chars().count() >= 3 {
+            push_unique(phrase, PRIORITY_CAP);
+        }
+    }
+    for anchor in active_anchors.iter().take(6) {
+        let a = collapse_whitespace(anchor);
+        if a.chars().count() >= 2 {
+            push_unique(a, PRIORITY_CAP);
+        }
+    }
+    if is_tool_query && !trimmed.is_empty() {
+        let whole = collapse_whitespace(trimmed);
+        let whole_len = whole.chars().count();
+        let has_clause_sep = whole.chars().any(|c| {
+            matches!(
+                c,
+                '，' | ',' | '。' | '！' | '？' | '!' | '?' | '；' | ';' | '、' | '\n' | '\r'
+            )
+        });
+        if (2..=16).contains(&whole_len) && !has_clause_sep {
+            push_unique(whole, PRIORITY_CAP);
+        }
+        for tok in trimmed.split_whitespace() {
+            let clean =
+                tok.trim_matches(|c: char| c.is_ascii_punctuation() || is_cjk_punctuation(c));
+            let len = clean.chars().count();
+            if (2..=16).contains(&len) {
+                push_unique(clean.to_string(), PRIORITY_CAP);
+            }
+        }
+    }
+
+    let clause_buckets: Vec<Vec<String>> = trimmed
+        .split([
+            '，', ',', '。', '！', '？', '!', '?', '；', ';', '、', '\n', '\r', '：', ':',
+        ])
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+        .map(build_clause_source_terms)
+        .filter(|bucket| !bucket.is_empty())
+        .collect();
+
+    let max_bucket_len = clause_buckets.iter().map(Vec::len).max().unwrap_or(0);
+    'round_loop: for round in 0..max_bucket_len {
+        for bucket in &clause_buckets {
+            if let Some(term) = bucket.get(round)
+                && push_unique(term.clone(), MAX_SOURCE_FTS_TERMS)
+            {
+                break 'round_loop;
+            }
+        }
+    }
+
+    out
+}
+
+pub(super) fn build_source_fts_terms_for_turn(
+    query_signals: &QuerySignals,
+    active_anchors: &[String],
+) -> Vec<String> {
+    let active = query_signals.active_user_text.trim();
+    if query_signals.turn_mode == TurnContinuityMode::Continuation
+        && active.chars().filter(|c| !c.is_whitespace()).count() <= 20
+        && !query_signals.last_user_text.trim().is_empty()
+    {
+        let combined = if active.is_empty() {
+            query_signals.last_user_text.trim().to_string()
+        } else {
+            format!("{active}\n{}", query_signals.last_user_text.trim())
+        };
+        return build_source_fts_terms(&combined, active_anchors, false);
+    }
+    build_source_fts_terms(active, active_anchors, false)
 }

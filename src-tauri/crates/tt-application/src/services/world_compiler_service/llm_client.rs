@@ -1,7 +1,7 @@
 //! Mockable LLM client abstraction and Tavern `ChatCompletionService` adapter
 //! for WorldCompiler offline enrichment, online Planned Reconstruction, and evaluation.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -12,8 +12,10 @@ use crate::errors::ApplicationError;
 use crate::services::chat_completion_service::ChatCompletionService;
 use crate::services::chat_completion_service::exchange::NormalizedChatCompletionResponse;
 use crate::services::llm_connection_service::extract_connection_routing_fields;
+use tt_contracts::llm_ir::extract_usage_view;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
+use tt_domain::models::world_info::distill::sha256_hex;
 use tt_ports::repositories::settings_repository::SettingsRepository;
 
 const LOG_SANITIZED_MAX_CHARS: usize = 160;
@@ -398,6 +400,21 @@ pub struct CompilerLlmResponse {
     pub completion_tokens: usize,
 }
 
+/// Safe numeric-only usage snapshot tracked by `ChatCompletionCompilerLlmClient`,
+/// reusing host `extract_usage_view` to surface optional provider-reported prompt cache hits.
+///
+/// Missing `cached_tokens` / `cache_read` is strictly preserved as `None` (NEVER conflated with
+/// `Some(0)`) and NEVER subtracted from `total_prompt_tokens`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompilerLlmCacheUsageSnapshot {
+    pub calls_completed: usize,
+    pub calls_with_cached_tokens: usize,
+    pub total_prompt_tokens: usize,
+    pub total_completion_tokens: usize,
+    pub total_cached_tokens: Option<usize>,
+    pub last_cached_tokens: Option<usize>,
+}
+
 /// Mockable LLM client trait consumed by `WorldCompilerService`.
 #[async_trait]
 pub trait WorldCompilerLlmClient: Send + Sync {
@@ -405,6 +422,19 @@ pub trait WorldCompilerLlmClient: Send + Sync {
         &self,
         req: CompilerLlmRequest,
     ) -> Result<CompilerLlmResponse, ApplicationError>;
+
+    /// Returns a non-secret, deterministic routing identity for this client (model + provider
+    /// route, NEVER credentials or raw secret URLs). Used by background offline LLM governance
+    /// to isolate failures per route and automatically recover on model/provider switch.
+    async fn route_identity(&self) -> String {
+        "default".to_string()
+    }
+
+    /// Optional safe numeric usage snapshot (including provider-reported `cached_tokens` when
+    /// available). Default returns `None` so existing mock implementations need zero changes.
+    fn usage_diagnostics_snapshot(&self) -> Option<CompilerLlmCacheUsageSnapshot> {
+        None
+    }
 }
 
 /// Production `WorldCompilerLlmClient` backed by Tavern's `ChatCompletionService`.
@@ -418,6 +448,8 @@ pub struct ChatCompletionCompilerLlmClient {
     model_id: String,
     source_override: Option<String>,
     routing_override: Option<Map<String, Value>>,
+    custom_secret_slot: Option<String>,
+    usage_stats: Mutex<CompilerLlmCacheUsageSnapshot>,
 }
 
 /// Non-secret OpenAI-compatible provider routing settings extracted from `oai_settings`.
@@ -457,6 +489,8 @@ impl ChatCompletionCompilerLlmClient {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             routing_override: None,
+            custom_secret_slot: None,
+            usage_stats: Mutex::new(CompilerLlmCacheUsageSnapshot::default()),
         }
     }
 
@@ -479,7 +513,31 @@ impl ChatCompletionCompilerLlmClient {
             model_id: model_id.into(),
             source_override,
             routing_override: Some(sanitized_routing),
+            custom_secret_slot: None,
+            usage_stats: Mutex::new(CompilerLlmCacheUsageSnapshot::default()),
         }
+    }
+
+    pub fn from_compiler_api(
+        chat: Arc<ChatCompletionService>,
+        settings: Arc<dyn SettingsRepository>,
+        api: &tt_domain::models::settings::WorldCompilerApi,
+    ) -> Self {
+        let routing = Map::from_iter([
+            ("chat_completion_source".into(), json!("custom")),
+            ("custom_url".into(), json!(api.base_url)),
+            ("custom_api_format".into(), json!("openai_compat")),
+            ("secret_id".into(), json!(api.secret_id)),
+        ]);
+        let mut client = Self::new_with_routing_override(chat, settings, &api.model, routing);
+        client.custom_secret_slot = Some(api.secret_slot());
+        client
+    }
+
+    fn request_dto(&self, payload: Map<String, Value>) -> ChatCompletionGenerateRequestDto {
+        let mut dto = ChatCompletionGenerateRequestDto::from_payload(payload);
+        dto.custom_secret_slot = self.custom_secret_slot.clone();
+        dto
     }
 
     pub fn model_id(&self) -> &str {
@@ -488,6 +546,50 @@ impl ChatCompletionCompilerLlmClient {
 
     pub fn source_override(&self) -> Option<&str> {
         self.source_override.as_deref()
+    }
+
+    pub fn cache_usage_snapshot(&self) -> CompilerLlmCacheUsageSnapshot {
+        self.usage_stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn format_safe_usage_diagnostic(&self) -> String {
+        let snap = self.cache_usage_snapshot();
+        let cached_str = snap
+            .total_cached_tokens
+            .map_or_else(|| "none".to_string(), |v| v.to_string());
+        format!(
+            "compiler_llm_usage: calls={} prompt_tokens={} completion_tokens={} cached_tokens={} cached_reported_calls={}",
+            snap.calls_completed,
+            snap.total_prompt_tokens,
+            snap.total_completion_tokens,
+            cached_str,
+            snap.calls_with_cached_tokens,
+        )
+    }
+
+    fn record_usage_stats(&self, resp: &CompilerLlmResponse, cached_tokens: Option<usize>) {
+        let mut stats = self
+            .usage_stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stats.calls_completed = stats.calls_completed.saturating_add(1);
+        stats.total_prompt_tokens = stats.total_prompt_tokens.saturating_add(resp.prompt_tokens);
+        stats.total_completion_tokens = stats
+            .total_completion_tokens
+            .saturating_add(resp.completion_tokens);
+        stats.last_cached_tokens = cached_tokens;
+        if let Some(cached) = cached_tokens {
+            stats.calls_with_cached_tokens = stats.calls_with_cached_tokens.saturating_add(1);
+            stats.total_cached_tokens = Some(
+                stats
+                    .total_cached_tokens
+                    .unwrap_or(0)
+                    .saturating_add(cached),
+            );
+        }
     }
 
     /// Executes a multi-turn chat completion using the exact same Tavern provider settings
@@ -522,12 +624,15 @@ impl ChatCompletionCompilerLlmClient {
         let payload = self
             .build_payload(wire_messages, max_tokens, temperature, false)
             .await?;
-        let dto = ChatCompletionGenerateRequestDto::from_payload(payload);
+        let dto = self.request_dto(payload);
         let exchange = self
             .chat_completion_service
             .generate_exchange(dto, None)
             .await?;
-        Ok(extract_compiler_llm_response(&exchange.normalized_response))
+        let (resp, cached_tokens) =
+            extract_compiler_llm_response_with_cached(&exchange.normalized_response);
+        self.record_usage_stats(&resp, cached_tokens);
+        Ok(resp)
     }
 
     async fn resolve_provider_settings(
@@ -676,14 +781,16 @@ impl WorldCompilerLlmClient for ChatCompletionCompilerLlmClient {
 
         let first_attempt = self
             .chat_completion_service
-            .generate_exchange(
-                ChatCompletionGenerateRequestDto::from_payload(payload.clone()),
-                None,
-            )
+            .generate_exchange(self.request_dto(payload.clone()), None)
             .await;
 
         match first_attempt {
-            Ok(exchange) => Ok(extract_compiler_llm_response(&exchange.normalized_response)),
+            Ok(exchange) => {
+                let (resp, cached_tokens) =
+                    extract_compiler_llm_response_with_cached(&exchange.normalized_response);
+                self.record_usage_stats(&resp, cached_tokens);
+                Ok(resp)
+            }
             Err(err) if req.json_mode && is_response_format_rejection(&err) => {
                 let safe_err = sanitize_error_for_log(&err);
                 warn!(
@@ -695,15 +802,92 @@ impl WorldCompilerLlmClient for ChatCompletionCompilerLlmClient {
                 fallback_payload.remove("response_format");
                 let exchange = self
                     .chat_completion_service
-                    .generate_exchange(
-                        ChatCompletionGenerateRequestDto::from_payload(fallback_payload),
-                        None,
-                    )
+                    .generate_exchange(self.request_dto(fallback_payload), None)
                     .await?;
-                Ok(extract_compiler_llm_response(&exchange.normalized_response))
+                let (resp, cached_tokens) =
+                    extract_compiler_llm_response_with_cached(&exchange.normalized_response);
+                self.record_usage_stats(&resp, cached_tokens);
+                Ok(resp)
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn usage_diagnostics_snapshot(&self) -> Option<CompilerLlmCacheUsageSnapshot> {
+        Some(self.cache_usage_snapshot())
+    }
+
+    async fn route_identity(&self) -> String {
+        let mut canonical = String::with_capacity(256);
+        canonical.push_str("chat_route_v1|model=");
+        canonical.push_str(self.model_id.trim());
+
+        if let Some(override_map) = &self.routing_override {
+            let mut entries: Vec<(&str, String)> = override_map
+                .iter()
+                .filter_map(|(k, v)| {
+                    let val = match v {
+                        Value::String(s) => strip_url_sensitive_parts(s.trim()),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        _ => return None,
+                    };
+                    Some((k.as_str(), val))
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in entries {
+                canonical.push('|');
+                canonical.push_str(k);
+                canonical.push('=');
+                canonical.push_str(&v);
+            }
+        } else if let Ok(provider) = self.resolve_provider_settings().await {
+            canonical.push_str("|source=");
+            canonical.push_str(provider.chat_completion_source.trim());
+            if let Some(url) = provider.custom_url.as_deref() {
+                canonical.push_str("|custom_url=");
+                canonical.push_str(&strip_url_sensitive_parts(url));
+            }
+            if let Some(fmt) = provider.custom_api_format.as_deref() {
+                canonical.push_str("|custom_api_format=");
+                canonical.push_str(fmt.trim());
+            }
+            if let Some(proxy) = provider.reverse_proxy.as_deref() {
+                canonical.push_str("|reverse_proxy=");
+                canonical.push_str(&strip_url_sensitive_parts(proxy));
+            }
+            let mut extras = provider.extra_routing_fields;
+            extras.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in extras {
+                canonical.push('|');
+                canonical.push_str(k);
+                canonical.push('=');
+                canonical.push_str(&strip_url_sensitive_parts(&v));
+            }
+        } else if let Some(source) = self.source_override.as_deref() {
+            canonical.push_str("|source=");
+            canonical.push_str(source.trim());
+        }
+
+        let digest = sha256_hex(&canonical);
+        format!("chat_route:{}", &digest[..24])
+    }
+}
+
+fn strip_url_sensitive_parts(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(authority_end);
+        let host_part = authority
+            .rsplit_once('@')
+            .map(|(_, host)| host)
+            .unwrap_or(authority);
+        format!("{scheme}://{host_part}{path}")
+    } else {
+        without_query.to_string()
     }
 }
 
@@ -730,27 +914,43 @@ fn is_response_format_rejection(err: &ApplicationError) -> bool {
         || lower.contains("invalid parameter")
 }
 
-pub(crate) fn extract_compiler_llm_response(
+pub(crate) fn extract_compiler_llm_response_with_cached(
     normalized: &NormalizedChatCompletionResponse,
-) -> CompilerLlmResponse {
+) -> (CompilerLlmResponse, Option<usize>) {
     let text = extract_assistant_text(normalized.assistant_message());
     let raw = normalized.raw();
-    let prompt_tokens = raw
-        .pointer("/usage/prompt_tokens")
-        .and_then(Value::as_u64)
+    let usage_view = extract_usage_view(raw);
+
+    // Preserve total input tokens verbatim without ever subtracting cached_tokens.
+    let prompt_tokens = usage_view
+        .as_ref()
+        .and_then(|u| u.input)
+        .or_else(|| raw.pointer("/usage/prompt_tokens").and_then(Value::as_u64))
         .or_else(|| raw.pointer("/usage/input_tokens").and_then(Value::as_u64))
         .unwrap_or(0) as usize;
-    let completion_tokens = raw
-        .pointer("/usage/completion_tokens")
-        .and_then(Value::as_u64)
+    let completion_tokens = usage_view
+        .as_ref()
+        .and_then(|u| u.output)
+        .or_else(|| {
+            raw.pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64)
+        })
         .or_else(|| raw.pointer("/usage/output_tokens").and_then(Value::as_u64))
         .unwrap_or(0) as usize;
+    // Preserve missing cached_tokens as `None` (never conflate omission with `Some(0)`).
+    let cached_tokens = usage_view
+        .as_ref()
+        .and_then(|u| u.cache_read)
+        .map(|n| n as usize);
 
-    CompilerLlmResponse {
-        text,
-        prompt_tokens,
-        completion_tokens,
-    }
+    (
+        CompilerLlmResponse {
+            text,
+            prompt_tokens,
+            completion_tokens,
+        },
+        cached_tokens,
+    )
 }
 
 fn extract_assistant_text(message: &Map<String, Value>) -> String {
@@ -1116,6 +1316,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compiler_api_uses_its_own_bound_secret_without_global_fallback() {
+        let settings = CountingSettingsRepo::from_json(global_provider_b_settings());
+        let repo = Arc::new(RecordingChatRepo::default());
+        let mut api = tt_domain::models::settings::WorldCompilerApi {
+            base_url: "https://side.example/v1".into(),
+            model: "side-model".into(),
+            secret_id: "side-id".into(),
+            embedding_model: None,
+        };
+        let secrets = Arc::new(TestSecretRepository::with_entries(&[
+            (&api.secret_slot(), Some("side-id"), "scoped-token"),
+            (SecretKeys::CUSTOM, None, "main-token"),
+        ]));
+        let chat = build_chat_service(repo.clone(), settings.clone(), secrets);
+        let request = || CompilerLlmRequest {
+            system_prompt: "system".into(),
+            user_prompt: "scene".into(),
+            followup_messages: Vec::new(),
+            max_tokens: 256,
+            temperature: 0.0,
+            json_mode: false,
+        };
+        ChatCompletionCompilerLlmClient::from_compiler_api(chat.clone(), settings.clone(), &api)
+            .complete(request())
+            .await
+            .unwrap();
+        api.base_url = "https://other.example/v1".into();
+        assert!(
+            ChatCompletionCompilerLlmClient::from_compiler_api(chat, settings.clone(), &api)
+                .complete(request())
+                .await
+                .is_err()
+        );
+        let calls = repo.recorded.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].base_url, "https://side.example/v1");
+        assert_eq!(calls[0].api_key, "scoped-token");
+        assert_eq!(calls[0].payload["model"], "side-model");
+        assert!(!calls[0].payload.to_string().contains("scoped-token"));
+        assert_eq!(settings.load_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn routing_override_isolates_custom_connection_a_from_global_provider_b() {
         let settings_repo = CountingSettingsRepo::from_json(global_provider_b_settings());
         let settings_dyn: Arc<dyn SettingsRepository> = settings_repo.clone();
@@ -1358,5 +1601,246 @@ mod tests {
         assert_eq!(calls[0].payload["model"], "conn-a-model");
         assert!(calls[0].payload.get("siliconflow_endpoint").is_none());
         assert!(calls[0].payload.get("reverse_proxy").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_completion_compiler_llm_client_route_identity_changes_with_route_and_redacts_secrets()
+     {
+        let settings_repo = CountingSettingsRepo::from_json(json!({
+            "oai_settings": {
+                "chat_completion_source": "custom",
+                "custom_url": "https://user:sk-super-secret-pass@gateway-a.example/v1?api_key=sk-leak-query",
+                "custom_api_format": "openai_compat",
+                "reverse_proxy": "https://proxyuser:proxypass@proxy-a.example/api?token=secret-tok"
+            }
+        }));
+        let settings_dyn: Arc<dyn SettingsRepository> = settings_repo.clone();
+        let chat_repo = Arc::new(RecordingChatRepo::default());
+        let secret_repo: Arc<dyn SecretRepository> =
+            Arc::new(TestSecretRepository::with_entries(&[]));
+        let chat_service = build_chat_service(chat_repo, settings_dyn.clone(), secret_repo);
+
+        let client_a1 = ChatCompletionCompilerLlmClient::new(
+            chat_service.clone(),
+            settings_dyn.clone(),
+            "model-alpha",
+            None,
+        );
+        let client_a2 = ChatCompletionCompilerLlmClient::new(
+            chat_service.clone(),
+            settings_dyn.clone(),
+            "model-alpha",
+            None,
+        );
+        let client_model_b = ChatCompletionCompilerLlmClient::new(
+            chat_service.clone(),
+            settings_dyn.clone(),
+            "model-beta",
+            None,
+        );
+        let route_override = extract_connection_routing_fields(
+            json!({
+                "chat_completion_source": "custom",
+                "custom_url": "https://gateway-b.example/v1",
+                "custom_api_format": "openai_compat"
+            })
+            .as_object()
+            .expect("json object"),
+        );
+        let client_route_b = ChatCompletionCompilerLlmClient::new_with_routing_override(
+            chat_service,
+            settings_dyn,
+            "model-alpha",
+            route_override,
+        );
+
+        let id_a1 = client_a1.route_identity().await;
+        let id_a2 = client_a2.route_identity().await;
+        let id_model_b = client_model_b.route_identity().await;
+        let id_route_b = client_route_b.route_identity().await;
+
+        assert_eq!(id_a1, id_a2, "same model+route must be deterministic");
+        assert_ne!(
+            id_a1, id_model_b,
+            "switching model must change route identity"
+        );
+        assert_ne!(
+            id_a1, id_route_b,
+            "switching gateway route must change route identity"
+        );
+        for id in [&id_a1, &id_model_b, &id_route_b] {
+            assert!(id.starts_with("chat_route:"), "unexpected format: {id}");
+            for secret_piece in [
+                "sk-super-secret-pass",
+                "sk-leak-query",
+                "proxypass",
+                "secret-tok",
+                "gateway-a.example",
+                "gateway-b.example",
+                "proxy-a.example",
+            ] {
+                assert!(
+                    !id.contains(secret_piece),
+                    "route_identity leaked sensitive value `{secret_piece}`: {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_compiler_llm_response_preserves_total_prompt_and_optional_cached_tokens() {
+        use super::extract_compiler_llm_response_with_cached;
+        use crate::services::chat_completion_service::exchange::NormalizedChatCompletionResponse;
+
+        let make_norm = |mut raw: Value| {
+            raw.as_object_mut().expect("json object").insert(
+                "choices".to_string(),
+                json!([{ "message": { "role": "assistant", "content": "{\"ok\":true}" } }]),
+            );
+            NormalizedChatCompletionResponse::from_value(raw).expect("valid normalized response")
+        };
+
+        // 1. OpenAI-compatible `prompt_tokens_details.cached_tokens`:
+        // `prompt_tokens` MUST stay 1200 (never `1200 - 900 = 300`).
+        let (resp_oai, cached_oai) = extract_compiler_llm_response_with_cached(&make_norm(json!({
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 80,
+                "prompt_tokens_details": { "cached_tokens": 900 }
+            }
+        })));
+        assert_eq!(resp_oai.prompt_tokens, 1200);
+        assert_eq!(resp_oai.completion_tokens, 80);
+        assert_eq!(cached_oai, Some(900));
+
+        // 2. Anthropic `cache_read_input_tokens`: host `extract_usage_view` normalizes total input
+        // (`input_tokens + cache_creation + cache_read` = 300 + 700 = 1000) without subtracting cache.
+        let (resp_anth, cached_anth) =
+            extract_compiler_llm_response_with_cached(&make_norm(json!({
+                "usage": {
+                    "input_tokens": 300,
+                    "cache_read_input_tokens": 700,
+                    "output_tokens": 45
+                }
+            })));
+        assert_eq!(resp_anth.prompt_tokens, 1000);
+        assert_eq!(resp_anth.completion_tokens, 45);
+        assert_eq!(cached_anth, Some(700));
+
+        // 3. Gemini `usageMetadata.cachedContentTokenCount`:
+        let (resp_gem, cached_gem) = extract_compiler_llm_response_with_cached(&make_norm(json!({
+            "usageMetadata": {
+                "promptTokenCount": 1500,
+                "candidatesTokenCount": 60,
+                "cachedContentTokenCount": 1100
+            }
+        })));
+        assert_eq!(resp_gem.prompt_tokens, 1500);
+        assert_eq!(resp_gem.completion_tokens, 60);
+        assert_eq!(cached_gem, Some(1100));
+
+        // 4. Omitted cached_tokens -> MUST remain `None`, NEVER conflated with `Some(0)`.
+        let (resp_omitted, cached_omitted) =
+            extract_compiler_llm_response_with_cached(&make_norm(json!({
+                "usage": {
+                    "prompt_tokens": 640,
+                    "completion_tokens": 32
+                }
+            })));
+        assert_eq!(resp_omitted.prompt_tokens, 640);
+        assert_eq!(resp_omitted.completion_tokens, 32);
+        assert_eq!(cached_omitted, None);
+
+        // 5. Explicit zero `cached_tokens: 0` -> MUST stay `Some(0)`, distinct from `None`.
+        let (resp_zero, cached_zero) =
+            extract_compiler_llm_response_with_cached(&make_norm(json!({
+                "usage": {
+                    "prompt_tokens": 640,
+                    "completion_tokens": 32,
+                    "prompt_tokens_details": { "cached_tokens": 0 }
+                }
+            })));
+        assert_eq!(resp_zero.prompt_tokens, 640);
+        assert_eq!(cached_zero, Some(0));
+    }
+
+    #[test]
+    fn chat_completion_compiler_llm_client_usage_diagnostics_distinguish_missing_from_zero() {
+        let settings_repo = CountingSettingsRepo::from_json(json!({
+            "oai_settings": {
+                "chat_completion_source": "custom",
+                "custom_url": "https://gateway.example/v1",
+                "custom_api_format": "openai_compat"
+            }
+        }));
+        let settings_dyn: Arc<dyn SettingsRepository> = settings_repo;
+        let chat_repo = Arc::new(RecordingChatRepo::default());
+        let secret_repo: Arc<dyn SecretRepository> =
+            Arc::new(TestSecretRepository::with_entries(&[]));
+        let chat_service = build_chat_service(chat_repo, settings_dyn.clone(), secret_repo);
+        let client =
+            ChatCompletionCompilerLlmClient::new(chat_service, settings_dyn, "model-diag", None);
+
+        // Call 1 omits cached_tokens -> total_cached_tokens stays None, diagnostic prints `none`.
+        client.record_usage_stats(
+            &super::CompilerLlmResponse {
+                text: "{}".to_string(),
+                prompt_tokens: 1000,
+                completion_tokens: 50,
+            },
+            None,
+        );
+        let snap1 = client.cache_usage_snapshot();
+        assert_eq!(snap1.calls_completed, 1);
+        assert_eq!(snap1.total_prompt_tokens, 1000);
+        assert_eq!(snap1.total_completion_tokens, 50);
+        assert_eq!(snap1.total_cached_tokens, None);
+        assert_eq!(snap1.last_cached_tokens, None);
+        assert_eq!(snap1.calls_with_cached_tokens, 0);
+        assert!(
+            client
+                .format_safe_usage_diagnostic()
+                .contains("cached_tokens=none cached_reported_calls=0")
+        );
+
+        // Call 2 explicitly reports cached_tokens = 0 -> Some(0), distinct from None.
+        client.record_usage_stats(
+            &super::CompilerLlmResponse {
+                text: "{}".to_string(),
+                prompt_tokens: 1000,
+                completion_tokens: 40,
+            },
+            Some(0),
+        );
+        let snap2 = client.cache_usage_snapshot();
+        assert_eq!(snap2.total_prompt_tokens, 2000);
+        assert_eq!(snap2.total_cached_tokens, Some(0));
+        assert_eq!(snap2.last_cached_tokens, Some(0));
+        assert_eq!(snap2.calls_with_cached_tokens, 1);
+        assert!(
+            client
+                .format_safe_usage_diagnostic()
+                .contains("cached_tokens=0 cached_reported_calls=1")
+        );
+
+        // Call 3 reports cached_tokens = 750 -> total prompt stays 3000 (not decremented!).
+        client.record_usage_stats(
+            &super::CompilerLlmResponse {
+                text: "{}".to_string(),
+                prompt_tokens: 1000,
+                completion_tokens: 30,
+            },
+            Some(750),
+        );
+        let snap3 = client.cache_usage_snapshot();
+        assert_eq!(snap3.calls_completed, 3);
+        assert_eq!(snap3.total_prompt_tokens, 3000);
+        assert_eq!(snap3.total_completion_tokens, 120);
+        assert_eq!(snap3.total_cached_tokens, Some(750));
+        assert_eq!(snap3.last_cached_tokens, Some(750));
+        assert_eq!(snap3.calls_with_cached_tokens, 2);
+        assert!(client.format_safe_usage_diagnostic().contains(
+            "prompt_tokens=3000 completion_tokens=120 cached_tokens=750 cached_reported_calls=2"
+        ));
     }
 }

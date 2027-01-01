@@ -13,8 +13,31 @@ use crate::services::world_compiler_service::llm_client::{
 };
 use crate::services::world_compiler_service::offline_compiler::CompileBooksOptions;
 use crate::services::world_compiler_service::planner::retrieval::{
-    build_book_scope_by_name, ordered_unique_book_names, retrieve_and_score_candidates,
+    build_book_scope_by_name, ordered_unique_book_names,
 };
+
+#[allow(clippy::too_many_arguments)]
+async fn retrieve_and_score_candidates(
+    service: &WorldCompilerService,
+    req: &PlannedWorldContextRequest,
+    book_names: &[String],
+    book_scope_by_name: &HashMap<String, WorldBookScope>,
+    query_signals: &super::QuerySignals,
+    budget: usize,
+    trace: &mut WorldCompilerTurnTrace,
+) -> Result<Option<super::IndexedRetrievalState>, ApplicationError> {
+    crate::services::world_compiler_service::planner::retrieval::retrieve_and_score_candidates(
+        service,
+        req,
+        book_names,
+        book_scope_by_name,
+        query_signals,
+        budget,
+        req.use_llm_reconstructor,
+        trace,
+    )
+    .await
+}
 use crate::services::world_compiler_service::planner::router_lookup_tests::{
     StubWorldCompilerRepo, StubWorldInfoRepo, make_entry,
 };
@@ -236,7 +259,7 @@ async fn ambiguous_or_compressed_turn_invokes_agent_and_finishes_in_one_step_whe
 
     let mock_llm = ScriptedAgentLlmClient::new(move |step, req| {
         assert_eq!(step, 1);
-        assert!(req.system_prompt.contains("action: \"finish\""));
+        assert!(req.system_prompt.contains("\"action\":\"finish\""));
         assert!(req.system_prompt.contains("[FINAL STEP]"));
         assert!(req.user_prompt.contains(&all_u1_clone[0]));
         assert!(req.user_prompt.contains("COMPRESSED"));
@@ -281,6 +304,149 @@ async fn ambiguous_or_compressed_turn_invokes_agent_and_finishes_in_one_step_whe
     assert_eq!(result.trace.reconstructor_prompt_tokens, 180);
     assert_eq!(result.trace.reconstructor_completion_tokens, 55);
     assert!(result.brief.text.contains("AMIYA-COMPRESSED-1STEP"));
+}
+
+#[tokio::test]
+async fn candidate_evidence_recovers_a_late_table_row_without_selecting_it_for_the_writer() {
+    let book = "海关旧档";
+    let row = "| T-73 | 东岬通航 | 核实潮位后放行。未核实时封港。 |";
+    let body = format!(
+        "{}\n| 编号 | 航线 | 条件 |\n|---|---|---|\n{row}\n| T-74 | 西岬 | INACTIVE_ROUTE |",
+        "灯塔的外墙修补完毕，航标已经重新上漆。".repeat(30)
+    );
+    let info = Arc::new(StubWorldInfoRepo::default());
+    info.put_book(
+        book,
+        1,
+        vec![
+            make_entry(book, 1, "远洋航线档案", &["远洋航线"], &body, false, false),
+            make_entry(
+                book,
+                2,
+                "废弃航线",
+                &["远洋航线"],
+                "东岬通航 DISABLED_ROUTE",
+                false,
+                true,
+            ),
+        ],
+    )
+    .await;
+    let service = WorldCompilerService::new(info, Arc::new(StubWorldCompilerRepo::default()));
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "请核对远洋航线中东岬通航的潮位条件。".to_string(),
+        token_budget: 4_000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 2,
+        ..Default::default()
+    };
+    let llm = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        let (_, evidence) = req
+            .user_prompt
+            .split_once("候选补证")
+            .expect("extra evidence");
+        assert!(evidence.contains(row), "{evidence}");
+        assert!(!evidence.contains("INACTIVE_ROUTE"));
+        assert!(!req.user_prompt.contains("DISABLED_ROUTE"));
+        ok_resp(
+            serde_json::json!({"action":"finish","related_sources":[]}),
+            950,
+            14,
+        )
+    });
+    let result = service.plan_world_context(&req, Some(&llm)).await.unwrap();
+    assert_eq!(result.trace.agent_steps_used, 1);
+    assert!(result.brief.included_unit_ids.is_empty());
+    assert!(!result.brief.text.contains("T-73"));
+}
+
+#[tokio::test]
+async fn numbered_chapter_is_selectable_without_expanding_its_neighbors() {
+    let book = "北境港口";
+    let body = (1..=12)
+        .map(|n| {
+            format!(
+                "## 信标{n:02}\n{}校验码 BEACON_{n:02}。",
+                format!("第{n}座信标的水密舱记录了航道潮汐与海岸气象。").repeat(13)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let info = Arc::new(StubWorldInfoRepo::default());
+    info.put_book(
+        book,
+        1,
+        vec![make_entry(
+            book,
+            1,
+            "海港航标",
+            &["海港航标"],
+            &body,
+            false,
+            false,
+        )],
+    )
+    .await;
+    let service = WorldCompilerService::new(info, Arc::new(StubWorldCompilerRepo::default()));
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "查阅海港航标，挑一个信标核对编号和校验码。".to_string(),
+        token_budget: 1_200,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        enable_atomic_closure: true,
+        agent_max_steps: 2,
+        ..Default::default()
+    };
+    for read_first in [false, true] {
+        let picked = Arc::new(AtomicUsize::new(0));
+        let choice = picked.clone();
+        let llm = ScriptedAgentLlmClient::new(move |step, request| {
+            let chapters: Vec<_> = request
+                .user_prompt
+                .lines()
+                .filter_map(|line| {
+                    let (index, heading) = line.strip_prefix('#')?.split_once(" 目录（同 #")?;
+                    let (_, label) = heading.split_once("）：信标")?;
+                    Some((index.parse::<usize>().ok()?, label.parse::<usize>().ok()?))
+                })
+                .collect();
+            assert!(chapters.len() >= 2, "expected selectable sibling chapters");
+            let (wanted, beacon) = chapters[0];
+            if read_first && step == 1 {
+                return ok_resp(
+                    serde_json::json!({"action":"tool_call","read_unit_context":[wanted]}),
+                    1200,
+                    20,
+                );
+            }
+            if read_first {
+                assert!(all_followup_user_text(request).contains(&format!("BEACON_{beacon:02}")));
+            }
+            choice.store(beacon, Ordering::SeqCst);
+            let rejected = chapters[1].0;
+            ok_resp(
+                serde_json::json!({
+                    "action":"finish", "related_sources":[wanted,rejected],
+                    "need_verbatim_spans":[wanted,rejected], "rejected_false_positives":[rejected]
+                }),
+                1200,
+                25,
+            )
+        });
+        let result = service.plan_world_context(&req, Some(&llm)).await.unwrap();
+        let marker = format!("BEACON_{:02}", picked.load(Ordering::SeqCst));
+        assert!(
+            result.brief.text.contains(&marker),
+            "{marker} {:?}",
+            result.trace.diagnostics
+        );
+        assert_eq!(result.brief.text.matches("BEACON_").count(), 1);
+        assert_eq!(result.trace.agent_tool_calls, usize::from(read_first));
+    }
 }
 
 #[tokio::test]
@@ -484,12 +650,12 @@ async fn multistep_agent_preserves_byte_identical_kv_prefix_across_steps() {
         .unit_id
         .clone();
 
-    let (u1_c, u2_c, u3_c) = (u1.clone(), u2.clone(), u3.clone());
+    let (u2_c, u3_c) = (u2.clone(), u3.clone());
     let mock_llm = ScriptedAgentLlmClient::new(move |step, _| match step {
         1 => ok_resp(
             serde_json::json!({
                 "action": "tool_call",
-                "read_unit_context": [u1_c],
+                "read_unit_context": [1],
                 "search_units": ["极夜密室"]
             }),
             140,
@@ -508,11 +674,11 @@ async fn multistep_agent_preserves_byte_identical_kv_prefix_across_steps() {
             serde_json::json!({
                 "action": "finish",
                 "rejected_false_positives": [],
-                "selected_world_facts": [u1_c, u2_c, u3_c],
+                "related_sources": [1, u2_c, u3_c],
                 "selected_characters": [],
                 "selected_skills": [],
                 "selected_references": [],
-                "need_verbatim_spans": [u1_c, u2_c, u3_c],
+                "need_verbatim_spans": ["#1", u2_c, u3_c],
                 "lookup_queries": [],
                 "synthesized_craft_and_rules": null
             }),
@@ -546,6 +712,8 @@ async fn multistep_agent_preserves_byte_identical_kv_prefix_across_steps() {
     assert_eq!(captured.len(), 3);
 
     // `system_prompt` and Step 1 `user_prompt` MUST be 100% byte-identical across Steps 1..3.
+    assert!(captured[0].user_prompt.contains(&format!("[{u1}] #1 ")));
+    assert!(captured[1].followup_messages[1].1.contains("ICE-KEY-01"));
     assert_eq!(captured[0].system_prompt, captured[1].system_prompt);
     assert_eq!(captured[0].system_prompt, captured[2].system_prompt);
     assert_eq!(captured[0].user_prompt, captured[1].user_prompt);
@@ -690,7 +858,7 @@ async fn agent_total_token_budget_and_timeout_gracefully_cap_and_fallback() {
                 "low headroom must inject [FINAL STEP] before Step 2"
             );
             assert!(
-                req.max_tokens < super::RECONSTRUCTOR_MAX_TOKENS,
+                req.max_tokens < 1_400,
                 "Step 2 max_tokens must dynamically shrink to fit remaining budget, got {}",
                 req.max_tokens
             );
@@ -1224,6 +1392,14 @@ async fn read_unit_context_blocks_ineligible_nonexistent_and_raw_dynamic_ejs() {
         2 => {
             let obs = all_followup_user_text(req);
             assert!(
+                req.max_tokens > 1_400,
+                "large budgets must permit full plans"
+            );
+            assert!(
+                obs.contains("LONG_RULE_TAIL_4"),
+                "long evaluated spans must reach the Agent intact"
+            );
+            assert!(
                 !obs.contains("INELIGIBLE_SECRET_2")
                     && !req.user_prompt.contains("INELIGIBLE_SECRET_2"),
                 "disabled entry must never be read into observation"
@@ -1262,7 +1438,13 @@ async fn read_unit_context_blocks_ineligible_nonexistent_and_raw_dynamic_ejs() {
     });
 
     let mut pre_eval = HashMap::new();
-    pre_eval.insert((book.to_string(), 4), "PRE_EVAL_SAFE_TEXT_4".to_string());
+    pre_eval.insert(
+        (book.to_string(), 4),
+        format!(
+            "PRE_EVAL_SAFE_TEXT_4 {} LONG_RULE_TAIL_4",
+            "跨章节证物登记规则。".repeat(1200)
+        ),
+    );
 
     let req = PlannedWorldContextRequest {
         scoped_books: vec![(WorldBookScope::Character, book.to_string())],
@@ -1271,6 +1453,7 @@ async fn read_unit_context_blocks_ineligible_nonexistent_and_raw_dynamic_ejs() {
         use_llm_reconstructor: true,
         adaptive_retrieval_agent_enabled: true,
         agent_max_steps: 2,
+        agent_max_total_tokens: 128_000,
         pre_evaluated_entries: pre_eval,
         ..Default::default()
     };
@@ -2750,7 +2933,7 @@ async fn hard_cumulative_token_budget_enforces_step1_dynamic_cap_finish_overshoo
     let req_case_a = PlannedWorldContextRequest {
         user_input: format!(
             "我登上银月圣坛仰望星空，并复述这段漫长祷文：{}",
-            "星尘漫卷潮汐微鸣长河清风拂过云海彼端。".repeat(60)
+            "星尘漫卷潮汐微鸣长河清风拂过云海彼端。".repeat(150)
         ),
         ..base_req.clone()
     };
@@ -2789,7 +2972,7 @@ async fn hard_cumulative_token_budget_enforces_step1_dynamic_cap_finish_overshoo
     );
     assert!(res_a_1pass.brief.text.contains("HARD-BUDGET-1"));
 
-    // Case B: Tight budget -> Step 1 succeeds with dynamically shrunk `max_tokens < RECONSTRUCTOR_MAX_TOKENS`,
+    // Case B: Tight budget -> Step 1 succeeds with dynamically shrunk output,
     // then Step 2's full prefix + followup would exceed remaining budget -> Step 2 is NOT sent.
     let observed_step1_max_tokens = Arc::new(AtomicUsize::new(0));
     let observed_clone = observed_step1_max_tokens.clone();
@@ -2813,10 +2996,8 @@ async fn hard_cumulative_token_budget_enforces_step1_dynamic_cap_finish_overshoo
     assert_eq!(case_b_llm.call_count.load(Ordering::SeqCst), 1);
     let step1_max = observed_step1_max_tokens.load(Ordering::SeqCst) as u32;
     assert!(
-        step1_max < super::RECONSTRUCTOR_MAX_TOKENS
-            && step1_max >= super::MIN_AGENT_COMPLETION_RESERVE as u32,
-        "expected Step 1 max_tokens in [256, {}), got {step1_max}",
-        super::RECONSTRUCTOR_MAX_TOKENS
+        step1_max < 1_400 && step1_max >= super::MIN_AGENT_COMPLETION_RESERVE as u32,
+        "expected Step 1 max_tokens in [256, 1400), got {step1_max}"
     );
     assert!(res_b.trace.agent_budget_capped);
     assert_eq!(
@@ -4460,7 +4641,7 @@ async fn local_dependency_closure_resolves_4hop_chain_with_zero_agent_calls() {
             "滴血银匕",
             &["滴血银匕", "银匕首"],
             &format!(
-                "滴血银匕是猩红议会以陨铁合铸的仪祭短刃，每当血槽沾染鲜血便会发出嗡鸣并立刻{hop1_ref_phrase}（HOP1_SILVER_DAGGER）。"
+                "滴血银匕是猩红议会以陨铁合铸的仪祭短刃，刃身发出嗡鸣并立刻{hop1_ref_phrase}（HOP1_SILVER_DAGGER）。"
             ),
             false,
             false,
@@ -4470,7 +4651,7 @@ async fn local_dependency_closure_resolves_4hop_chain_with_zero_agent_calls() {
             2,
             "月蚀仪式",
             &["月蚀仪式"],
-            "月蚀仪式是银月教团的禁忌共鸣术式，唤醒后会引动持有者体内沉睡的赤月血脉（HOP2_ECLIPSE_RITUAL）。",
+            "月蚀仪式是银月教团的禁忌共鸣术式，直接引动持有者体内沉睡的赤月血脉（HOP2_ECLIPSE_RITUAL）。",
             false,
             false,
         );
@@ -7613,6 +7794,49 @@ async fn v12_mega_entry_source_unit_isolation_prevents_unadmitted_weapon_leakage
         result.brief.text
     );
     assert!(!result.admitted_entry_keys.contains(&(book.to_string(), 2)));
+
+    // An explicit read may reveal the directory (including the last chapter), but never
+    // the other chapters' bodies or dependencies. A tight allowance keeps whole IDs only.
+    let mut read_state = inspect_state;
+    for allowance in [140, 4_000] {
+        let (obs, reads, presented) = super::execute_agent_read_unit_context(
+            &service,
+            &req,
+            std::slice::from_ref(&u00_id),
+            allowance,
+            &mut read_state,
+            &signals,
+            &mut HashMap::new(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut inspect_trace,
+        )
+        .await;
+        assert_eq!(reads, 1);
+        assert!(estimate_tokens_fast(&obs) <= allowance);
+        assert_eq!(obs.contains(&u14_id), allowance == 4_000);
+        assert_eq!(
+            presented.iter().any(|row| row.unit_id == u14_id),
+            allowance == 4_000
+        );
+        assert!(!obs.contains("WEAPON_CRIMSON_U14") && !obs.contains("ECLIPSE_LEAK_FORBIDDEN_02"));
+        let read_ids = presented.iter().map(|row| row.unit_id.clone()).collect();
+        let chars = obs.chars().count();
+        let (delivered, _) = super::collect_visible_presented_units(presented, chars, chars);
+        super::admit_visible_read_units(&mut read_state, &delivered, &read_ids);
+        let plan = super::parse_reconstructor_plan(
+            &serde_json::json!({"related_sources":[u14_id]}).to_string(),
+            12,
+            &read_state.candidate_slate,
+            &[],
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.agent_disambiguated_ids.contains(&u14_id),
+            allowance == 4_000
+        );
+    }
 }
 
 #[tokio::test]
@@ -9123,4 +9347,6929 @@ async fn codex_r1_p2_02_multi_unit_abstract_parent_alias_blocks_weak_vector_and_
         "u03 with weak 0.45 vector + inherited FTS must STILL NOT receive ExactKey: reasons={:?}",
         vec_focus_state.candidates_by_id[&u3.unit_id].reasons
     );
+}
+
+#[tokio::test]
+async fn vnext13_conditional_edge_full_moon_unsatisfied_vs_satisfied_via_agent() {
+    let book = "V13满月条件边测试书";
+    let entries = vec![
+        make_entry(
+            book,
+            1,
+            "滴血银匕",
+            &["滴血银匕", "银匕首", "银匕"],
+            "滴血银匕（DAGGER_MOON_01）是猩红议会的仪祭短刃，刀柄镶嵌黑曜石。银匕只有在满月之夜才会触发【月蚀仪式】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            2,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "月蚀仪式（ECLIPSE_MOON_02）是绯红教团的禁忌秘仪，会立刻唤醒受术者体内的【赤月血脉】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            3,
+            "赤月血脉",
+            &["赤月血脉"],
+            "赤月血脉（BLOODLINE_MOON_03）双瞳化为绯红，必须立刻执行【血脉觉醒检定】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            4,
+            "血脉觉醒检定",
+            &["血脉觉醒检定"],
+            "血脉觉醒检定（DICE_MOON_04）：投掷 2d6+意志>=9，失败陷入狂躁。",
+            false,
+            false,
+        ),
+    ];
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let deps = compiler_repo
+        .list_compiled_dependencies(&[book.to_string()])
+        .await
+        .unwrap();
+    let e1 = deps
+        .iter()
+        .find(|e| e.source_uid == 1 && e.target_uid == 2)
+        .expect("conditional edge 1 -> 2 compiled");
+    assert!(
+        e1.is_conditional_positive(),
+        "1 -> 2 must be conditional positive: {e1:?}"
+    );
+    assert!(
+        !e1.is_auto_expandable_in_closure(),
+        "conditional edge 1 -> 2 must NEVER be unconditionally auto-expandable: {e1:?}"
+    );
+    assert!(
+        e1.activation_condition.contains("满月之夜"),
+        "expected full-moon activation_condition, got: {:?}",
+        e1.activation_condition
+    );
+
+    let u1 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    // Turn 1: New moon ("今天是新月，不是满月。我拿起银匕首。") -> Agent wakes, evaluates E1 unsatisfied.
+    let u1_t1 = u1.clone();
+    let llm_unsat = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1, "Turn 1 should converge in 1 step");
+        assert!(
+            req.user_prompt.contains("<uncertain_dependency_hints>")
+                && req.user_prompt.contains("id=E1")
+                && req.user_prompt.contains("reason=conditional_activation")
+                && req.user_prompt.contains("满月之夜"),
+            "Turn 1 Step 1 prompt must present E1 conditional hint:\n{}",
+            req.user_prompt
+        );
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [u1_t1],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [u1_t1],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unsatisfied", "reason": "当前为新月而非满月" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            180,
+            60,
+        )
+    });
+
+    let res_t1 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今天是新月，不是满月。我拿起银匕首。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&llm_unsat),
+        )
+        .await
+        .expect("Turn 1 succeeds");
+
+    assert_eq!(llm_unsat.call_count.load(Ordering::SeqCst), 1);
+    assert!(!res_t1.trace.agent_skipped_sufficient);
+    assert_eq!(res_t1.trace.agent_steps_used, 1);
+    assert_eq!(res_t1.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_t1.trace.conditional_edges_unsatisfied, 1);
+    assert_eq!(res_t1.trace.conditional_edges_satisfied, 0);
+    assert_eq!(res_t1.trace.conditional_edges_unknown, 0);
+    assert!(res_t1.brief.text.contains("DAGGER_MOON_01"));
+    for forbidden in [
+        "ECLIPSE_MOON_02",
+        "BLOODLINE_MOON_03",
+        "DICE_MOON_04",
+        "赤月血脉",
+        "2d6",
+    ] {
+        assert!(
+            !res_t1.brief.text.contains(forbidden),
+            "Turn 1 (new moon) must NOT leak `{forbidden}`:\n{}",
+            res_t1.brief.text
+        );
+    }
+
+    // Turn 2: Full moon ("今晚是满月之夜。我拿起银匕首。") -> Agent wakes, 1-step finish marks E1 satisfied
+    // and automatically expands the full 4/4 unconditional downstream chain!
+    let u1_t2 = u1.clone();
+    let llm_sat = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1, "Turn 2 should deliver full 4-hop chain in 1 step");
+        assert!(
+            req.user_prompt.contains("id=E1") && req.user_prompt.contains("满月之夜"),
+            "Turn 2 Step 1 prompt must present E1:\n{}",
+            req.user_prompt
+        );
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [u1_t2],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [u1_t2],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "satisfied", "reason": "今晚满月之夜满足条件" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            180,
+            60,
+        )
+    });
+
+    let res_t2 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今晚是满月之夜。我拿起银匕首。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&llm_sat),
+        )
+        .await
+        .expect("Turn 2 succeeds");
+
+    assert_eq!(llm_sat.call_count.load(Ordering::SeqCst), 1);
+    assert!(!res_t2.trace.agent_skipped_sufficient);
+    assert_eq!(res_t2.trace.agent_steps_used, 1);
+    assert_eq!(res_t2.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_t2.trace.conditional_edges_satisfied, 1);
+    assert_eq!(res_t2.trace.conditional_edges_unsatisfied, 0);
+    assert_eq!(res_t2.trace.conditional_edges_unknown, 0);
+    for expected in [
+        "DAGGER_MOON_01",
+        "ECLIPSE_MOON_02",
+        "BLOODLINE_MOON_03",
+        "DICE_MOON_04",
+        "2d6+意志>=9",
+    ] {
+        assert!(
+            res_t2.brief.text.contains(expected),
+            "Turn 2 (full moon) must deliver full 4/4 chain including `{expected}`:\n{}",
+            res_t2.brief.text
+        );
+    }
+
+    // Pure local offline fallback verification (`llm = None`):
+    let local_unsat = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今天是新月，不是满月。我拿起银匕首。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("local new moon succeeds");
+    assert_eq!(local_unsat.trace.conditional_edges_evaluated, 1);
+    assert_eq!(local_unsat.trace.conditional_edges_unsatisfied, 1);
+    assert!(local_unsat.brief.text.contains("DAGGER_MOON_01"));
+    assert!(!local_unsat.brief.text.contains("ECLIPSE_MOON_02"));
+
+    let local_unknown = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今天是新月。我拿起银匕首。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("local unknown moon succeeds");
+    assert_eq!(local_unknown.trace.conditional_edges_evaluated, 1);
+    assert_eq!(local_unknown.trace.conditional_edges_unknown, 1);
+    assert!(local_unknown.brief.text.contains("DAGGER_MOON_01"));
+    assert!(!local_unknown.brief.text.contains("ECLIPSE_MOON_02"));
+
+    let local_sat = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今晚是满月之夜。我拿起银匕首。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("local full moon succeeds");
+    assert_eq!(local_sat.trace.conditional_edges_evaluated, 1);
+    assert_eq!(local_sat.trace.conditional_edges_satisfied, 1);
+    for expected in [
+        "DAGGER_MOON_01",
+        "ECLIPSE_MOON_02",
+        "BLOODLINE_MOON_03",
+        "DICE_MOON_04",
+    ] {
+        assert!(
+            local_sat.brief.text.contains(expected),
+            "local full moon fallback must expand full chain `{expected}`:\n{}",
+            local_sat.brief.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn vnext13_distant_glance_knowledge_relevant_not_event_triggered() {
+    let book = "V13远观未触发知识相关书";
+    let entries = vec![
+        make_entry(
+            book,
+            1,
+            "滴血银匕",
+            &["滴血银匕", "银匕首", "银匕"],
+            "滴血银匕（GLANCE_DAGGER_01）刀身雕有双翼弯月与深槽。当使用者将鲜血滴入银匕凹槽时，会唤醒【月蚀仪式】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            2,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "月蚀仪式（GLANCE_ECLIPSE_02）会立刻唤醒受术者体内的【赤月血脉】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            3,
+            "赤月血脉",
+            &["赤月血脉"],
+            "赤月血脉（GLANCE_BLOODLINE_03）苏醒后必须立刻执行【血脉觉醒检定】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            4,
+            "血脉觉醒检定",
+            &["血脉觉醒检定"],
+            "血脉觉醒检定（GLANCE_DICE_04）：2d6+意志>=9，失败陷入狂躁。",
+            false,
+            false,
+        ),
+    ];
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u1 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    // Path A: Agent-First path -> keeps source unit (appearance + trigger text), blocks downstream!
+    let u1_c = u1.clone();
+    let mock_llm = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        assert!(
+            req.user_prompt.contains("id=E1")
+                && req.user_prompt.contains("reason=conditional_activation"),
+            "distant glance must forward conditional edge E1 to Agent:\n{}",
+            req.user_prompt
+        );
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [u1_c],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [u1_c],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unsatisfied", "reason": "仅远观未滴血触碰" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            170,
+            55,
+        )
+    });
+
+    let glance_input = "我远远看了一眼展柜里的滴血银匕，没有触碰它。";
+    let agent_res = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: glance_input.to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&mock_llm),
+        )
+        .await
+        .expect("agent distant glance succeeds");
+
+    assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 1);
+    assert_eq!(agent_res.trace.conditional_edges_evaluated, 1);
+    assert_eq!(agent_res.trace.conditional_edges_unsatisfied, 1);
+    assert!(agent_res.brief.text.contains("GLANCE_DAGGER_01"));
+    for forbidden in [
+        "GLANCE_ECLIPSE_02",
+        "GLANCE_BLOODLINE_03",
+        "GLANCE_DICE_04",
+        "赤月血脉",
+        "2d6",
+    ] {
+        assert!(
+            !agent_res.brief.text.contains(forbidden),
+            "Agent distant glance must NOT leak `{forbidden}`:\n{}",
+            agent_res.brief.text
+        );
+    }
+
+    // Path B: Pure Local Fallback (`llm = None`) -> keeps source unit, blocks downstream!
+    let local_glance = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: glance_input.to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("local distant glance succeeds");
+
+    assert_eq!(local_glance.trace.conditional_edges_evaluated, 1);
+    assert_eq!(local_glance.trace.conditional_edges_unsatisfied, 1);
+    assert!(local_glance.brief.text.contains("GLANCE_DAGGER_01"));
+    for forbidden in [
+        "GLANCE_ECLIPSE_02",
+        "GLANCE_BLOODLINE_03",
+        "GLANCE_DICE_04",
+        "赤月血脉",
+        "2d6",
+    ] {
+        assert!(
+            !local_glance.brief.text.contains(forbidden),
+            "Local distant glance must NOT leak `{forbidden}`:\n{}",
+            local_glance.brief.text
+        );
+    }
+
+    // Path C: Pure Local Fallback with genuine trigger action (including self-referential hop 3
+    // `"赤月血脉苏醒后"`) -> recalls FULL 4/4 chain!
+    let local_trigger = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "我割破手指，把一滴血滴在滴血银匕的凹槽上。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("local trigger succeeds");
+
+    assert!(local_trigger.trace.conditional_edges_satisfied >= 1);
+    for expected in [
+        "GLANCE_DAGGER_01",
+        "GLANCE_ECLIPSE_02",
+        "GLANCE_BLOODLINE_03",
+        "GLANCE_DICE_04",
+    ] {
+        assert!(
+            local_trigger.brief.text.contains(expected),
+            "Local blood-drip trigger must deliver full 4/4 chain `{expected}`:\n{}",
+            local_trigger.brief.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn vnext13_comma_free_contrast_recalls_full_chain_without_losing_gameplay() {
+    let book = "V13无逗号转折闭环书";
+    let entries = vec![
+        make_entry(
+            book,
+            1,
+            "滴血银匕",
+            &["滴血银匕", "银匕"],
+            "滴血银匕（CONTRAST_DAGGER_01）不会触发圣光护盾而是会触发月蚀仪式。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            2,
+            "圣光护盾",
+            &["圣光护盾"],
+            "圣光护盾（FORBIDDEN_SHIELD_02）为目标施加吸收护罩。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            3,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "月蚀仪式（CONTRAST_ECLIPSE_03）会立刻唤醒【赤月血脉】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            4,
+            "赤月血脉",
+            &["赤月血脉"],
+            "赤月血脉（CONTRAST_BLOODLINE_04）必须立刻执行【血脉觉醒检定】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            5,
+            "血脉觉醒检定",
+            &["血脉觉醒检定"],
+            "血脉觉醒检定（CONTRAST_DICE_05）：2d6+意志>=9，失败陷入狂躁。",
+            false,
+            false,
+        ),
+    ];
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let deps = compiler_repo
+        .list_compiled_dependencies(&[book.to_string()])
+        .await
+        .unwrap();
+    let shield_edge = deps
+        .iter()
+        .find(|e| e.source_uid == 1 && e.target_uid == 2)
+        .expect("negated shield edge 1 -> 2 compiled");
+    assert_eq!(shield_edge.polarity, DependencyPolarity::Negated);
+    assert!(shield_edge.is_suppressed_in_closure());
+
+    let eclipse_edge = deps
+        .iter()
+        .find(|e| e.source_uid == 1 && e.target_uid == 3)
+        .expect("positive contrasted eclipse edge 1 -> 3 compiled");
+    assert_eq!(eclipse_edge.polarity, DependencyPolarity::Positive);
+    assert!(eclipse_edge.is_auto_expandable_in_closure());
+
+    // 1. Pure local path
+    let local_res = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "我激活滴血银匕。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("local comma-free contrast succeeds");
+
+    assert!(local_res.trace.dependency_closure_suppressed_edges >= 1);
+    for expected in [
+        "CONTRAST_DAGGER_01",
+        "CONTRAST_ECLIPSE_03",
+        "CONTRAST_BLOODLINE_04",
+        "CONTRAST_DICE_05",
+    ] {
+        assert!(
+            local_res.brief.text.contains(expected),
+            "local path must recall full 4/4 chain `{expected}`:\n{}",
+            local_res.brief.text
+        );
+    }
+    assert!(
+        !local_res.brief.text.contains("FORBIDDEN_SHIELD_02"),
+        "local path must NOT leak negated shield:\n{}",
+        local_res.brief.text
+    );
+
+    // 2. Agent-First path (completes deterministically with 0 Agent calls & 0 shield leaks!)
+    let never_llm = ScriptedAgentLlmClient::new(|step, req| {
+        panic!(
+            "unconditional comma-free contrast chain should complete locally with 0 Agent calls (got step {step}):\n{}",
+            req.user_prompt
+        )
+    });
+    let agent_res = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "我激活滴血银匕。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&never_llm),
+        )
+        .await
+        .expect("agent comma-free contrast succeeds");
+
+    assert_eq!(never_llm.call_count.load(Ordering::SeqCst), 0);
+    assert!(agent_res.trace.agent_skipped_sufficient);
+    assert!(agent_res.trace.dependency_closure_suppressed_edges >= 1);
+    for expected in [
+        "CONTRAST_DAGGER_01",
+        "CONTRAST_ECLIPSE_03",
+        "CONTRAST_BLOODLINE_04",
+        "CONTRAST_DICE_05",
+    ] {
+        assert!(
+            agent_res.brief.text.contains(expected),
+            "agent path must recall full 4/4 chain `{expected}`:\n{}",
+            agent_res.brief.text
+        );
+    }
+    assert!(
+        !agent_res.brief.text.contains("FORBIDDEN_SHIELD_02"),
+        "agent path must NOT leak negated shield:\n{}",
+        agent_res.brief.text
+    );
+}
+
+#[tokio::test]
+async fn vnext13_agent_tool_call_approve_conditional_edges_supports_nested_conditions_and_blocks_forged_ids()
+ {
+    let book = "V13嵌套条件边多步求值书";
+    let entries = vec![
+        make_entry(
+            book,
+            1,
+            "星辰古镜",
+            &["星辰古镜"],
+            "星辰古镜（NESTED_A_01）只有在午夜敲钟时才会触发【月蚀仪式】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            2,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "月蚀仪式（NESTED_B_02）只有在献上绯红供品时才会唤醒【赤月血脉】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            3,
+            "赤月血脉",
+            &["赤月血脉"],
+            "赤月血脉（NESTED_C_03）令时间在月影下凝滞三秒。",
+            false,
+            false,
+        ),
+    ];
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u_a = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u_b = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    // Scenario 1: Step 1 approves E1 + forged E99 -> receives B + new nested E2 in Step 1 obs ->
+    // Step 2 finishes with E2 satisfied (and also tests deduplicating E1 + blocking forged E88).
+    let (ua1, ub1) = (u_a.clone(), u_b.clone());
+    let llm_nested_sat = ScriptedAgentLlmClient::new(move |step, req| match step {
+        1 => {
+            assert!(
+                req.user_prompt.contains("id=E1") && req.user_prompt.contains("午夜敲钟时"),
+                "Step 1 must contain E1 cond1:\n{}",
+                req.user_prompt
+            );
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": [],
+                    "read_unit_context": [],
+                    "approve_conditional_edges": ["E1", "E99"]
+                }),
+                160,
+                35,
+            )
+        }
+        2 => {
+            let obs = last_followup_user_text(req);
+            assert!(
+                obs.contains("APPROVED_CONDITIONAL_EXPANSION [E1]")
+                    && obs.contains("NESTED_B_02")
+                    && obs.contains("NEW_UNCERTAIN_DEPENDENCY_HINTS:")
+                    && obs.contains("id=E2")
+                    && obs.contains("献上绯红供品时")
+                    && obs.contains("reason=conditional_activation"),
+                "Step 2 observations must expose admitted B and newly registered nested E2:\n{obs}"
+            );
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [ua1, ub1],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [ua1, ub1],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [
+                        { "edge_id": "E1", "status": "satisfied", "reason": "已在步骤1确认" },
+                        { "edge_id": "E2", "status": "satisfied", "reason": "玩家已奉上祭品" },
+                        { "edge_id": "E88", "status": "satisfied", "reason": "forged id" }
+                    ],
+                    "synthesized_craft_and_rules": null
+                }),
+                240,
+                70,
+            )
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    let res_nested_sat = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "午夜钟声敲响，我奉上猩红祭酒并对准星辰古镜。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&llm_nested_sat),
+        )
+        .await
+        .expect("nested conditional approval succeeds");
+
+    assert_eq!(llm_nested_sat.call_count.load(Ordering::SeqCst), 2);
+    assert_eq!(res_nested_sat.trace.agent_steps_used, 2);
+    assert_eq!(res_nested_sat.trace.agent_tool_calls, 1);
+    assert_eq!(res_nested_sat.trace.conditional_edges_evaluated, 2);
+    assert_eq!(res_nested_sat.trace.conditional_edges_satisfied, 2);
+    assert_eq!(res_nested_sat.trace.conditional_edges_unsatisfied, 0);
+    assert!(
+        res_nested_sat
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("planner agent_invalid_conditional_edge_blocked: E99")),
+        "forged E99 in tool_call must be blocked with diagnostic: {:?}",
+        res_nested_sat.trace.diagnostics
+    );
+    assert!(
+        res_nested_sat
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("planner agent_invalid_conditional_edge_blocked: E88")),
+        "forged E88 in finish must be blocked with diagnostic: {:?}",
+        res_nested_sat.trace.diagnostics
+    );
+    for expected in ["NESTED_A_01", "NESTED_B_02", "NESTED_C_03"] {
+        assert!(
+            res_nested_sat.brief.text.contains(expected),
+            "nested satisfied brief must contain `{expected}`:\n{}",
+            res_nested_sat.brief.text
+        );
+    }
+    let captured = llm_nested_sat.captured_requests.lock().await;
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].system_prompt, captured[1].system_prompt);
+    assert_eq!(captured[0].user_prompt, captured[1].user_prompt);
+    drop(captured);
+
+    // Scenario 2: Step 1 approves E1, Step 2 marks nested E2 unsatisfied -> A + B kept, C blocked!
+    let (ua2, ub2) = (u_a.clone(), u_b.clone());
+    let llm_nested_unsat = ScriptedAgentLlmClient::new(move |step, _| match step {
+        1 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E1"]
+            }),
+            160,
+            30,
+        ),
+        2 => ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [ua2, ub2],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [ua2, ub2],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E2", "status": "unsatisfied", "reason": "未持有血晶圣杯" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            230,
+            60,
+        ),
+        other => panic!("unexpected step {other}"),
+    });
+
+    let res_nested_unsat = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "午夜钟声敲响，我空手凝视星辰古镜。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&llm_nested_unsat),
+        )
+        .await
+        .expect("nested E2 unsatisfied succeeds");
+
+    assert_eq!(res_nested_unsat.trace.conditional_edges_evaluated, 2);
+    assert_eq!(res_nested_unsat.trace.conditional_edges_satisfied, 1);
+    assert_eq!(res_nested_unsat.trace.conditional_edges_unsatisfied, 1);
+    assert!(res_nested_unsat.brief.text.contains("NESTED_A_01"));
+    assert!(res_nested_unsat.brief.text.contains("NESTED_B_02"));
+    assert!(
+        !res_nested_unsat.brief.text.contains("NESTED_C_03"),
+        "nested unsatisfied E2 must block C:\n{}",
+        res_nested_unsat.brief.text
+    );
+}
+
+#[tokio::test]
+async fn vnext13_vector_smuggled_conditional_target_is_gated_behind_condition_evaluator() {
+    use crate::services::embedding_service::EmbeddingService;
+    use crate::services::world_compiler_service::offline_compiler::{
+        compute_unit_vector_hash, unit_vector_collection_id,
+    };
+    use serde_json::Value;
+    use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+    use tt_domain::models::secret::Secrets;
+    use tt_ports::repositories::secret_repository::SecretRepository;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch,
+        RemoteEmbeddingCatalog, RemoteEmbeddingRepository, RemoteEmbeddingRequest, VectorMatch,
+        VectorMetadata, VectorRecord, VectorRepository, VectorScope,
+    };
+    use tt_ports::repositories::world_info_repository::WorldInfoRepository;
+
+    struct DummyRemoteEmbed;
+    #[async_trait]
+    impl RemoteEmbeddingRepository for DummyRemoteEmbed {
+        async fn embed(
+            &self,
+            _req: RemoteEmbeddingRequest,
+        ) -> Result<RemoteEmbeddingBatch, DomainError> {
+            Err(DomainError::InternalError("unused".into()))
+        }
+        async fn list_models(
+            &self,
+            _catalog: RemoteEmbeddingCatalog,
+        ) -> Result<Vec<Value>, DomainError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct DummySecrets;
+    #[async_trait]
+    impl SecretRepository for DummySecrets {
+        async fn save(&self, _secrets: &Secrets) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn load(&self) -> Result<Secrets, DomainError> {
+            Ok(Secrets::default())
+        }
+        async fn write_secret(
+            &self,
+            _key: &str,
+            _value: &str,
+            _label: &str,
+        ) -> Result<String, DomainError> {
+            Ok(String::new())
+        }
+        async fn read_secret(
+            &self,
+            _key: &str,
+            _id: Option<&str>,
+        ) -> Result<Option<String>, DomainError> {
+            Ok(None)
+        }
+        async fn delete_secret(&self, _key: &str, _id: Option<&str>) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rotate_secret(&self, _key: &str, _id: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rename_secret(
+            &self,
+            _key: &str,
+            _id: &str,
+            _label: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct FixedLocalEmbed;
+    #[async_trait]
+    impl LocalEmbeddingRepository for FixedLocalEmbed {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            Ok(req.texts.iter().map(|_| vec![1.0_f32, 0.0_f32]).collect())
+        }
+    }
+
+    struct SmugglingUnitVectorRepo {
+        collection_id: String,
+        matches: Mutex<Vec<VectorMatch>>,
+    }
+    #[async_trait]
+    impl VectorRepository for SmugglingUnitVectorRepo {
+        async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            if scope.collection_id == self.collection_id {
+                Ok(self
+                    .matches
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|m| m.metadata.hash)
+                    .collect())
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        async fn upsert(
+            &self,
+            _scope: &VectorScope,
+            _records: Vec<VectorRecord>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete_hashes(
+            &self,
+            _scope: &VectorScope,
+            _hashes: &[i64],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn query(
+            &self,
+            scope: &VectorScope,
+            _embedding: Vec<f32>,
+            _limit: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            if scope.collection_id != self.collection_id {
+                return Ok(Vec::new());
+            }
+            Ok(self.matches.lock().await.clone())
+        }
+        async fn purge_collection(&self, _collection_id: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    let book = "v13_vector_smuggle_guard_book";
+    let dagger = make_entry(
+        book,
+        1,
+        "满月银匕",
+        &["满月银匕", "满月银匕首"],
+        "【满月银匕】只有在满月之夜才会触发【月蚀仪式】，平日仅作为普通银质短匕使用（SMUGGLE_DAGGER_01）。",
+        false,
+        false,
+    );
+    let ritual = make_entry(
+        book,
+        2,
+        "月蚀仪式",
+        &["月蚀仪式"],
+        "【月蚀仪式】古老银月教团术式（SMUGGLE_RITUAL_02），必然强制触发【赤月血脉】。",
+        false,
+        false,
+    );
+    let bloodline = make_entry(
+        book,
+        3,
+        "赤月血脉",
+        &["赤月血脉"],
+        "【赤月血脉】守夜人禁忌血统（SMUGGLE_BLOODLINE_03），必然触发 2d6 + 意志 >= 9 检定。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo
+        .put_book(book, 1, vec![dagger, ritual, bloodline])
+        .await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+
+    let base_service = WorldCompilerService::new(info_repo.clone(), compiler_repo.clone());
+    base_service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                sync_unit_vectors: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("compile book");
+
+    let u1 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u2_unit = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .clone();
+
+    let u2_header = info_repo
+        .list_entry_headers_for_books(&[book.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.uid == 2)
+        .expect("u2 header");
+    let u2_hash = compute_unit_vector_hash(&u2_unit, &u2_header);
+
+    // Simulate dense embedding recall (e.g. Qwen3-Embedding-0.6B) returning high cosine similarity
+    // for `月蚀仪式` (u2) purely due to `"新月/满月"` proximity even though user only named `满月银匕首`.
+    let vector_repo = Arc::new(SmugglingUnitVectorRepo {
+        collection_id: unit_vector_collection_id(book),
+        matches: Mutex::new(vec![VectorMatch {
+            score: 0.88,
+            metadata: VectorMetadata {
+                hash: u2_hash,
+                text: u2_unit.unit_id.clone(),
+                index: u2_unit.uid,
+            },
+        }]),
+    });
+    let ios_policy =
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
+    let embed_service = Arc::new(EmbeddingService::new(
+        Arc::new(DummyRemoteEmbed),
+        Arc::new(FixedLocalEmbed),
+        Arc::new(DummySecrets),
+        ios_policy,
+    ));
+    let service = WorldCompilerService::new(info_repo, compiler_repo)
+        .with_vector_recall(vector_repo, embed_service);
+
+    // 1. New Moon (Agent path): smuggled `月蚀仪式` MUST be withdrawn so E1 wakes Agent -> unsatisfied -> 0 leaks!
+    let u1_unsat = u1.clone();
+    let unsat_llm = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        assert!(
+            req.user_prompt.contains("id=E1") && req.user_prompt.contains("满月之夜"),
+            "smuggled vector hit must NOT suppress E1 conditional hint:\n{}",
+            req.user_prompt
+        );
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [u1_unsat],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [u1_unsat],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unsatisfied", "reason": "今天是新月，不是满月" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            200,
+            60,
+        )
+    });
+    let res_unsat = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今天是新月，不是满月。我拿起满月银匕首仔细端详。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&unsat_llm),
+        )
+        .await
+        .expect("new moon Agent plan succeeds");
+
+    assert_eq!(unsat_llm.call_count.load(Ordering::SeqCst), 1);
+    assert!(
+        res_unsat
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("closure: gated_smuggled_target=")),
+        "authority guard must actually withdraw smuggled vector hit: {:?}",
+        res_unsat.trace.diagnostics
+    );
+    assert_eq!(res_unsat.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_unsat.trace.conditional_edges_unsatisfied, 1);
+    assert!(res_unsat.brief.text.contains("SMUGGLE_DAGGER_01"));
+    assert!(
+        !res_unsat.brief.text.contains("SMUGGLE_RITUAL_02")
+            && !res_unsat.brief.text.contains("SMUGGLE_BLOODLINE_03"),
+        "smuggled ritual/bloodline must NOT leak under New Moon:\n{}",
+        res_unsat.brief.text
+    );
+
+    // 2. New Moon (pure local fallback): also withdraws smuggled target -> 0 leaks!
+    let res_local_unsat = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今天是新月，不是满月。我拿起满月银匕首仔细端详。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: false,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("new moon local plan succeeds");
+    assert_eq!(res_local_unsat.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_local_unsat.trace.conditional_edges_unsatisfied, 1);
+    assert!(res_local_unsat.brief.text.contains("SMUGGLE_DAGGER_01"));
+    assert!(
+        !res_local_unsat.brief.text.contains("SMUGGLE_RITUAL_02")
+            && !res_local_unsat.brief.text.contains("SMUGGLE_BLOODLINE_03"),
+        "local fallback must NOT leak smuggled ritual/bloodline under New Moon:\n{}",
+        res_local_unsat.brief.text
+    );
+
+    // 3. Full Moon (Agent path): Agent evaluates E1=satisfied -> expands FULL 3/3 chain!
+    let u1_sat = u1.clone();
+    let sat_llm = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        assert!(req.user_prompt.contains("id=E1"));
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [u1_sat],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [u1_sat],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "satisfied", "reason": "今晚是满月之夜" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            200,
+            60,
+        )
+    });
+    let res_sat = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今晚是满月之夜。我拿起满月银匕首。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&sat_llm),
+        )
+        .await
+        .expect("full moon Agent plan succeeds");
+    assert_eq!(res_sat.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_sat.trace.conditional_edges_satisfied, 1);
+    assert!(res_sat.brief.text.contains("SMUGGLE_DAGGER_01"));
+    assert!(res_sat.brief.text.contains("SMUGGLE_RITUAL_02"));
+    assert!(res_sat.brief.text.contains("SMUGGLE_BLOODLINE_03"));
+
+    // 4. Direct user query explicitly naming `月蚀仪式` (ExactKey): NEVER withdrawn!
+    let res_direct = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今天不是满月，但我拿起满月银匕首顺便问一下月蚀仪式是什么？"
+                    .to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: false,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("direct mention of ritual succeeds");
+    assert!(res_direct.brief.text.contains("SMUGGLE_DAGGER_01"));
+    assert!(
+        res_direct.brief.text.contains("SMUGGLE_RITUAL_02"),
+        "explicit user mention of `月蚀仪式` (ExactKey) must NEVER be withdrawn:\n{}",
+        res_direct.brief.text
+    );
+}
+
+#[tokio::test]
+async fn vnext13_p1_3_or_activation_paths_to_same_target_preserve_second_satisfied_condition() {
+    let book = "V13_P1_3_OR条件路径书";
+    let entries = vec![
+        make_entry(
+            book,
+            1,
+            "银匕",
+            &["银匕"],
+            "【银匕】（OR_DAGGER_01）只有在满月之夜才会触发【月蚀仪式】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            2,
+            "血晶",
+            &["血晶"],
+            "【血晶】（OR_CRYSTAL_02）只有在血晶破碎时才会触发【月蚀仪式】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            3,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "【月蚀仪式】（OR_ECLIPSE_03）古老银月教团的血契仪轨。",
+            false,
+            false,
+        ),
+    ];
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let deps = compiler_repo
+        .list_compiled_dependencies(&[book.to_string()])
+        .await
+        .unwrap();
+    let dagger_edge = deps
+        .iter()
+        .find(|e| e.source_uid == 1 && e.target_uid == 3)
+        .expect("silver dagger -> eclipse conditional edge must compile");
+    let crystal_edge = deps
+        .iter()
+        .find(|e| e.source_uid == 2 && e.target_uid == 3)
+        .expect("blood crystal -> eclipse conditional edge must compile");
+    assert!(dagger_edge.is_conditional_positive());
+    assert!(crystal_edge.is_conditional_positive());
+    assert!(
+        dagger_edge.source_uid < crystal_edge.source_uid
+            && dagger_edge.confidence >= crystal_edge.confidence,
+        "银匕 (uid=1) must sort BEFORE 血晶 (uid=2) to exercise OR-path dedup regression"
+    );
+
+    let scene = "今天是新月，银匕在旁边，血晶已经破碎。";
+
+    // 1. Local fallback (`use_llm_reconstructor: false`): must evaluate BOTH edges (银匕 fails,
+    //    血晶 succeeds) and recall `月蚀仪式` without pre-dropping `血晶`'s edge.
+    let local_res = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: scene.to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("local fallback OR-activation succeeds");
+
+    assert_eq!(
+        local_res.trace.conditional_edges_evaluated, 2,
+        "local fallback must evaluate BOTH conditional edges targeting 月蚀仪式: {:?}",
+        local_res.trace.diagnostics
+    );
+    assert_eq!(local_res.trace.conditional_edges_satisfied, 1);
+    assert!(local_res.brief.text.contains("OR_DAGGER_01"));
+    assert!(local_res.brief.text.contains("OR_CRYSTAL_02"));
+    assert!(
+        local_res.brief.text.contains("OR_ECLIPSE_03"),
+        "local fallback must recall 月蚀仪式 via 血晶's satisfied OR-path:\n{}",
+        local_res.brief.text
+    );
+
+    // 2. Agent path (`use_llm_reconstructor: true`): Agent must receive BOTH E1 (银匕) and
+    //    E2 (血晶) in `<uncertain_dependency_hints>`, mark E1=unsatisfied & E2=satisfied, and
+    //    recall `月蚀仪式`.
+    let u_dagger = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u_crystal = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let (ud_agent, uc_agent) = (u_dagger.clone(), u_crystal.clone());
+    let agent_llm = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        assert!(
+            req.user_prompt.contains("<uncertain_dependency_hints>")
+                && req.user_prompt.contains("id=E1")
+                && req.user_prompt.contains("id=E2")
+                && req.user_prompt.contains("银匕")
+                && req.user_prompt.contains("满月之夜")
+                && req.user_prompt.contains("血晶")
+                && req.user_prompt.contains("血晶破碎"),
+            "Step 1 prompt must expose BOTH distinct source->target hints E1 (银匕) and E2 (血晶):\n{}",
+            req.user_prompt
+        );
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [ud_agent, uc_agent],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [ud_agent, uc_agent],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unsatisfied", "reason": "今天是新月，并非满月" },
+                    { "edge_id": "E2", "status": "satisfied", "reason": "血晶已经破碎" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            220,
+            75,
+        )
+    });
+
+    let agent_res = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: scene.to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&agent_llm),
+        )
+        .await
+        .expect("agent OR-activation succeeds");
+
+    assert_eq!(agent_llm.call_count.load(Ordering::SeqCst), 1);
+    assert_eq!(agent_res.trace.conditional_edges_evaluated, 2);
+    assert_eq!(agent_res.trace.conditional_edges_unsatisfied, 1);
+    assert_eq!(agent_res.trace.conditional_edges_satisfied, 1);
+    assert!(agent_res.brief.text.contains("OR_DAGGER_01"));
+    assert!(agent_res.brief.text.contains("OR_CRYSTAL_02"));
+    assert!(
+        agent_res.brief.text.contains("OR_ECLIPSE_03"),
+        "Agent path must recall 月蚀仪式 via E2 (血晶):\n{}",
+        agent_res.brief.text
+    );
+
+    // 3. Nested closure (`expand_approved_conditional_edges`): approved Hop-1 source fans out
+    //    unconditionally to two Hop-2 sources that BOTH have conditional edges to the same Hop-3
+    //    target; BOTH Hop-2 -> Hop-3 conditional hints MUST be surfaced in `new_uncertain_hints`.
+    let nested_book = "V13_P1_3_嵌套双路径书";
+    let nested_entries = vec![
+        make_entry(
+            nested_book,
+            10,
+            "星辰召唤阵",
+            &["星辰召唤阵"],
+            "【星辰召唤阵】（NEST_OR_S0_10）只有在午夜钟响时才会开启【双器祭坛】。",
+            false,
+            false,
+        ),
+        make_entry(
+            nested_book,
+            11,
+            "双器祭坛",
+            &["双器祭坛"],
+            "【双器祭坛】（NEST_OR_S1_11）必然同时激活【银刃分枢】与【赤珀分枢】。",
+            false,
+            false,
+        ),
+        make_entry(
+            nested_book,
+            12,
+            "银刃分枢",
+            &["银刃分枢"],
+            "【银刃分枢】（NEST_OR_H2A_12）只有在满月当空时才会触发【深层月蚀】。",
+            false,
+            false,
+        ),
+        make_entry(
+            nested_book,
+            13,
+            "赤珀分枢",
+            &["赤珀分枢"],
+            "【赤珀分枢】（NEST_OR_H2B_13）只有在赤玉碎裂时才会触发【深层月蚀】。",
+            false,
+            false,
+        ),
+        make_entry(
+            nested_book,
+            14,
+            "深层月蚀",
+            &["深层月蚀"],
+            "【深层月蚀】（NEST_OR_H3_14）令苍穹化作血色残月。",
+            false,
+            false,
+        ),
+    ];
+
+    let nested_info_repo = Arc::new(StubWorldInfoRepo::default());
+    nested_info_repo
+        .put_book(nested_book, 1, nested_entries)
+        .await;
+    let nested_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let nested_service = WorldCompilerService::new(nested_info_repo, nested_compiler_repo.clone());
+    nested_service
+        .compile_books(
+            &[nested_book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u10 = nested_compiler_repo
+        .list_compiled_units_for_entries(&[(nested_book.to_string(), 10)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u11 = nested_compiler_repo
+        .list_compiled_units_for_entries(&[(nested_book.to_string(), 11)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u12 = nested_compiler_repo
+        .list_compiled_units_for_entries(&[(nested_book.to_string(), 12)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u13 = nested_compiler_repo
+        .list_compiled_units_for_entries(&[(nested_book.to_string(), 13)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let nested_llm = ScriptedAgentLlmClient::new(move |step, req| match step {
+        1 => {
+            assert!(
+                req.user_prompt.contains("id=E1")
+                    && req.user_prompt.contains("午夜钟响")
+                    && !req.user_prompt.contains("id=E2"),
+                "Step 1 must expose ONLY E1 (星辰召唤阵 -> 双器祭坛):\n{}",
+                req.user_prompt
+            );
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": [],
+                    "read_unit_context": [],
+                    "approve_conditional_edges": ["E1"]
+                }),
+                180,
+                40,
+            )
+        }
+        2 => {
+            let obs = last_followup_user_text(req);
+            assert!(
+                obs.contains("NEW_UNCERTAIN_DEPENDENCY_HINTS:")
+                    && obs.contains("id=E2")
+                    && obs.contains("id=E3")
+                    && obs.contains("银刃分枢")
+                    && obs.contains("满月当空")
+                    && obs.contains("赤珀分枢")
+                    && obs.contains("赤玉碎裂"),
+                "Step 2 observations from `expand_approved_conditional_edges` must surface BOTH Hop-2 -> Hop-3 conditional hints (E2 & E3):\n{obs}"
+            );
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [u10, u11, u12, u13],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [u10, u11, u12, u13],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [
+                        { "edge_id": "E2", "status": "unsatisfied", "reason": "今天是新月" },
+                        { "edge_id": "E3", "status": "satisfied", "reason": "绯红宝石已碎裂" }
+                    ],
+                    "synthesized_craft_and_rules": null
+                }),
+                280,
+                85,
+            )
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    let nested_res = nested_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, nested_book.to_string())],
+                user_input:
+                    "午夜钟响，今天是新月，我站入星辰召唤阵，怀里那枚绯红宝石已经炸成粉末。"
+                        .to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&nested_llm),
+        )
+        .await
+        .expect("nested dual-OR conditional expansion succeeds");
+
+    assert_eq!(nested_llm.call_count.load(Ordering::SeqCst), 2);
+    assert_eq!(nested_res.trace.conditional_edges_evaluated, 3);
+    assert_eq!(nested_res.trace.conditional_edges_satisfied, 2);
+    assert_eq!(nested_res.trace.conditional_edges_unsatisfied, 1);
+    for expected in [
+        "NEST_OR_S0_10",
+        "NEST_OR_S1_11",
+        "NEST_OR_H2A_12",
+        "NEST_OR_H2B_13",
+        "NEST_OR_H3_14",
+    ] {
+        assert!(
+            nested_res.brief.text.contains(expected),
+            "nested OR-activation brief must contain `{expected}`:\n{}",
+            nested_res.brief.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn vnext13_p1_4_conflicting_duplicate_agent_decisions_fail_closed_with_consistent_trace() {
+    let book = "V13_P1_4_冲突重复判定书";
+    let entries = vec![
+        make_entry(
+            book,
+            1,
+            "满月银匕",
+            &["满月银匕"],
+            "【满月银匕】（P14_DAGGER_01）只有在满月之夜才会触发【月蚀仪式】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            2,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "【月蚀仪式】（P14_RITUAL_02）唤起血月潮汐并施加仪式反噬。",
+            false,
+            false,
+        ),
+    ];
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u_dagger = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    // Subcase A: `unsatisfied` followed by `satisfied` for same `E1` -> fail-closed to `unknown`,
+    // downstream NOT expanded, trace 100% consistent (`evaluated=1, sat=0, unsat=0, unk=1`).
+    let ud_a = u_dagger.clone();
+    let llm_a = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        assert!(req.user_prompt.contains("id=E1"));
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [ud_a],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [ud_a],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unsatisfied", "reason": "今天是新月" },
+                    { "edge_id": "E1", "status": "satisfied", "reason": "冲突重复覆盖" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            180,
+            60,
+        )
+    });
+
+    let res_a = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "我看着手中的满月银匕。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&llm_a),
+        )
+        .await
+        .expect("subcase A plan succeeds");
+
+    assert!(res_a.brief.text.contains("P14_DAGGER_01"));
+    assert!(
+        !res_a.brief.text.contains("P14_RITUAL_02"),
+        "Subcase A conflicting unsatisfied->satisfied must NOT expand downstream:\n{}",
+        res_a.brief.text
+    );
+    assert_eq!(res_a.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_a.trace.conditional_edges_satisfied, 0);
+    assert_eq!(res_a.trace.conditional_edges_unsatisfied, 0);
+    assert_eq!(res_a.trace.conditional_edges_unknown, 1);
+    assert!(
+        res_a
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_conflicting_conditional_edge_decision")),
+        "Subcase A must record conflict diagnostic: {:?}",
+        res_a.trace.diagnostics
+    );
+
+    // Subcase B: `unknown` followed by `satisfied` for same `E1` -> fail-closed to `unknown`,
+    // downstream NOT expanded, trace consistent (`evaluated=1, sat=0, unsat=0, unk=1`).
+    let ud_b = u_dagger.clone();
+    let llm_b = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        assert!(req.user_prompt.contains("id=E1"));
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [ud_b],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [ud_b],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unknown", "reason": "月相未知" },
+                    { "edge_id": "E1", "status": "satisfied", "reason": "冲突重复覆盖" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            180,
+            60,
+        )
+    });
+
+    let res_b = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "我看着手中的满月银匕。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&llm_b),
+        )
+        .await
+        .expect("subcase B plan succeeds");
+
+    assert!(res_b.brief.text.contains("P14_DAGGER_01"));
+    assert!(
+        !res_b.brief.text.contains("P14_RITUAL_02"),
+        "Subcase B conflicting unknown->satisfied must NOT expand downstream:\n{}",
+        res_b.brief.text
+    );
+    assert_eq!(res_b.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_b.trace.conditional_edges_satisfied, 0);
+    assert_eq!(res_b.trace.conditional_edges_unsatisfied, 0);
+    assert_eq!(res_b.trace.conditional_edges_unknown, 1);
+    assert!(
+        res_b
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_conflicting_conditional_edge_decision")),
+        "Subcase B must record conflict diagnostic: {:?}",
+        res_b.trace.diagnostics
+    );
+
+    // Subcase C: Idempotent duplicate `satisfied` + `satisfied` -> cleanly expands once with
+    // `evaluated=1, sat=1` and zero conflict diagnostics.
+    let ud_c = u_dagger.clone();
+    let llm_c = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        assert!(req.user_prompt.contains("id=E1"));
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [ud_c],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [ud_c],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "satisfied", "reason": "今晚满月" },
+                    { "edge_id": "E1", "status": "satisfied", "reason": "幂等重复确认" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            180,
+            60,
+        )
+    });
+
+    let res_c = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "今晚是满月之夜，我举起满月银匕。".to_string(),
+                token_budget: 4000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&llm_c),
+        )
+        .await
+        .expect("subcase C plan succeeds");
+
+    assert!(res_c.brief.text.contains("P14_DAGGER_01"));
+    assert!(
+        res_c.brief.text.contains("P14_RITUAL_02"),
+        "Subcase C idempotent satisfied duplicate must cleanly expand downstream:\n{}",
+        res_c.brief.text
+    );
+    assert_eq!(res_c.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_c.trace.conditional_edges_satisfied, 1);
+    assert_eq!(res_c.trace.conditional_edges_unsatisfied, 0);
+    assert_eq!(res_c.trace.conditional_edges_unknown, 0);
+    assert!(
+        !res_c
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_conflicting_conditional_edge_decision")),
+        "Subcase C idempotent duplicate must NOT log a conflict: {:?}",
+        res_c.trace.diagnostics
+    );
+}
+
+#[tokio::test]
+async fn vnext13_p1_5_authority_guard_fails_closed_on_dependency_query_error_and_saturation() {
+    use super::super::closure::CLOSURE_HOP_MAX_SCAN_LIMIT;
+    use crate::services::embedding_service::EmbeddingService;
+    use crate::services::world_compiler_service::offline_compiler::{
+        compute_unit_vector_hash, unit_vector_collection_id,
+    };
+    use serde_json::Value;
+    use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+    use tt_domain::models::secret::Secrets;
+    use tt_ports::repositories::secret_repository::SecretRepository;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch,
+        RemoteEmbeddingCatalog, RemoteEmbeddingRepository, RemoteEmbeddingRequest, VectorMatch,
+        VectorMetadata, VectorRecord, VectorRepository, VectorScope,
+    };
+    use tt_ports::repositories::world_info_repository::WorldInfoRepository;
+
+    enum ScopedDepMode {
+        FailWithError,
+        ReturnSaturatedEdges(Vec<CompiledDependencyEdge>),
+    }
+
+    struct OverrideScopedDepsRepo {
+        inner: Arc<StubWorldCompilerRepo>,
+        mode: ScopedDepMode,
+    }
+
+    #[async_trait]
+    impl WorldCompilerRepository for OverrideScopedDepsRepo {
+        async fn list_compiled_entries(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+            self.inner.list_compiled_entries(book_names).await
+        }
+        async fn list_compiled_units(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            self.inner.list_compiled_units(book_names).await
+        }
+        async fn get_compiled_unit(
+            &self,
+            unit_id: &str,
+        ) -> Result<Option<CompiledUnit>, DomainError> {
+            self.inner.get_compiled_unit(unit_id).await
+        }
+        async fn list_compiled_triples(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledTriple>, DomainError> {
+            self.inner.list_compiled_triples(book_names).await
+        }
+        async fn list_book_manifests(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledBookManifest>, DomainError> {
+            self.inner.list_book_manifests(book_names).await
+        }
+        async fn upsert_compiled_entry_bundle(
+            &self,
+            bundle: CompiledEntryBundle,
+        ) -> Result<(), DomainError> {
+            self.inner.upsert_compiled_entry_bundle(bundle).await
+        }
+        async fn upsert_compiled_book_bundles(
+            &self,
+            bundles: Vec<CompiledEntryBundle>,
+            manifest: Option<CompiledBookManifest>,
+        ) -> Result<(), DomainError> {
+            self.inner
+                .upsert_compiled_book_bundles(bundles, manifest)
+                .await
+        }
+        async fn prune_stale_book_ir(
+            &self,
+            book_name: &str,
+            live_entries: &[(i64, String)],
+        ) -> Result<usize, DomainError> {
+            self.inner
+                .prune_stale_book_ir(book_name, live_entries)
+                .await
+        }
+        async fn publish_compiled_book_snapshot(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            live_entries: &[(i64, String)],
+            bundles: Vec<CompiledEntryBundle>,
+            manifest: BookManifestUpdate,
+        ) -> Result<usize, DomainError> {
+            self.inner
+                .publish_compiled_book_snapshot(
+                    book_name,
+                    expected_book_revision,
+                    live_entries,
+                    bundles,
+                    manifest,
+                )
+                .await
+        }
+        async fn delete_book_ir(&self, book_name: &str) -> Result<(), DomainError> {
+            self.inner.delete_book_ir(book_name).await
+        }
+        async fn search_units_fts(
+            &self,
+            query: &str,
+            book_names: &[String],
+            limit: usize,
+        ) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
+            self.inner.search_units_fts(query, book_names, limit).await
+        }
+        async fn list_compiled_units_for_entries(
+            &self,
+            keys: &[(String, i64)],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            self.inner.list_compiled_units_for_entries(keys).await
+        }
+        async fn list_compiled_entries_for_keys(
+            &self,
+            keys: &[(String, i64)],
+        ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+            self.inner.list_compiled_entries_for_keys(keys).await
+        }
+        async fn replace_book_semantic_graph(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            aliases: Vec<CompiledEntityAlias>,
+            dependencies: Vec<CompiledDependencyEdge>,
+        ) -> Result<(), DomainError> {
+            self.inner
+                .replace_book_semantic_graph(
+                    book_name,
+                    expected_book_revision,
+                    aliases,
+                    dependencies,
+                )
+                .await
+        }
+        async fn replace_book_semantic_graph_with_state(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            expected_graph_generation: Option<i64>,
+            aliases: Vec<CompiledEntityAlias>,
+            dependencies: Vec<CompiledDependencyEdge>,
+            graph_state: tt_domain::models::world_info::compiler::CompiledBookGraphState,
+        ) -> Result<i64, DomainError> {
+            self.inner
+                .replace_book_semantic_graph_with_state(
+                    book_name,
+                    expected_book_revision,
+                    expected_graph_generation,
+                    aliases,
+                    dependencies,
+                    graph_state,
+                )
+                .await
+        }
+        async fn list_book_graph_states(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledBookGraphState>, DomainError>
+        {
+            self.inner.list_book_graph_states(book_names).await
+        }
+        async fn list_compiled_entity_aliases(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledEntityAlias>, DomainError> {
+            self.inner.list_compiled_entity_aliases(book_names).await
+        }
+        async fn list_compiled_dependencies(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            self.inner.list_compiled_dependencies(book_names).await
+        }
+        async fn list_compiled_dependencies_for_sources(
+            &self,
+            source_keys: &[(String, i64)],
+            limit: usize,
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            self.inner
+                .list_compiled_dependencies_for_sources(source_keys, limit)
+                .await
+        }
+        async fn replace_book_scoped_semantic_graph(
+            &self,
+            book_name: &str,
+            cas: &ScopedSemanticGraphCas,
+            aliases: Option<Vec<CompiledEntityAlias>>,
+            intra_dependencies: Option<Vec<CompiledDependencyEdge>>,
+            cross_dependencies: Vec<CompiledDependencyEdge>,
+            scope_view: CompiledBookScopeView,
+            book_graph_state: Option<
+                tt_domain::models::world_info::compiler::CompiledBookGraphState,
+            >,
+        ) -> Result<i64, DomainError> {
+            self.inner
+                .replace_book_scoped_semantic_graph(
+                    book_name,
+                    cas,
+                    aliases,
+                    intra_dependencies,
+                    cross_dependencies,
+                    scope_view,
+                    book_graph_state,
+                )
+                .await
+        }
+        async fn list_book_scope_views(
+            &self,
+            book_names: &[String],
+            scope_hash: &str,
+        ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+            self.inner
+                .list_book_scope_views(book_names, scope_hash)
+                .await
+        }
+        async fn list_all_book_scope_views_referencing(
+            &self,
+            referenced_books: &[String],
+        ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+            self.inner
+                .list_all_book_scope_views_referencing(referenced_books)
+                .await
+        }
+        async fn invalidate_book_scope_views_referencing(
+            &self,
+            referenced_books: &[String],
+        ) -> Result<usize, DomainError> {
+            self.inner
+                .invalidate_book_scope_views_referencing(referenced_books)
+                .await
+        }
+        async fn touch_book_scope_views(
+            &self,
+            book_names: &[String],
+            scope_hash: &str,
+            now_ms: i64,
+        ) -> Result<(), DomainError> {
+            self.inner
+                .touch_book_scope_views(book_names, scope_hash, now_ms)
+                .await
+        }
+        async fn list_compiled_dependencies_in_scope(
+            &self,
+            book_names: &[String],
+            scope_hash: &str,
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            self.inner
+                .list_compiled_dependencies_in_scope(book_names, scope_hash)
+                .await
+        }
+        async fn list_compiled_dependencies_for_sources_in_scope(
+            &self,
+            _source_keys: &[(String, i64)],
+            _source_unit_ids: Option<&[(String, i64, String)]>,
+            _scope_hash: &str,
+            limit: usize,
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            match &self.mode {
+                ScopedDepMode::FailWithError => Err(DomainError::InternalError(
+                    "simulated dependency query failure".to_string(),
+                )),
+                ScopedDepMode::ReturnSaturatedEdges(edges) => {
+                    Ok(edges.iter().take(limit).cloned().collect())
+                }
+            }
+        }
+    }
+
+    struct DummyRemoteEmbed;
+    #[async_trait]
+    impl RemoteEmbeddingRepository for DummyRemoteEmbed {
+        async fn embed(
+            &self,
+            _req: RemoteEmbeddingRequest,
+        ) -> Result<RemoteEmbeddingBatch, DomainError> {
+            Err(DomainError::InternalError("unused".into()))
+        }
+        async fn list_models(
+            &self,
+            _catalog: RemoteEmbeddingCatalog,
+        ) -> Result<Vec<Value>, DomainError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct DummySecrets;
+    #[async_trait]
+    impl SecretRepository for DummySecrets {
+        async fn save(&self, _secrets: &Secrets) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn load(&self) -> Result<Secrets, DomainError> {
+            Ok(Secrets::default())
+        }
+        async fn write_secret(
+            &self,
+            _key: &str,
+            _value: &str,
+            _label: &str,
+        ) -> Result<String, DomainError> {
+            Ok(String::new())
+        }
+        async fn read_secret(
+            &self,
+            _key: &str,
+            _id: Option<&str>,
+        ) -> Result<Option<String>, DomainError> {
+            Ok(None)
+        }
+        async fn delete_secret(&self, _key: &str, _id: Option<&str>) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rotate_secret(&self, _key: &str, _id: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rename_secret(
+            &self,
+            _key: &str,
+            _id: &str,
+            _label: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct FixedLocalEmbed;
+    #[async_trait]
+    impl LocalEmbeddingRepository for FixedLocalEmbed {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            Ok(req.texts.iter().map(|_| vec![1.0_f32, 0.0_f32]).collect())
+        }
+    }
+
+    struct SmugglingUnitVectorRepo {
+        collection_id: String,
+        matches: Mutex<Vec<VectorMatch>>,
+    }
+    #[async_trait]
+    impl VectorRepository for SmugglingUnitVectorRepo {
+        async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            if scope.collection_id == self.collection_id {
+                Ok(self
+                    .matches
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|m| m.metadata.hash)
+                    .collect())
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        async fn upsert(
+            &self,
+            _scope: &VectorScope,
+            _records: Vec<VectorRecord>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete_hashes(
+            &self,
+            _scope: &VectorScope,
+            _hashes: &[i64],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn query(
+            &self,
+            scope: &VectorScope,
+            _embedding: Vec<f32>,
+            _limit: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            if scope.collection_id != self.collection_id {
+                return Ok(Vec::new());
+            }
+            Ok(self.matches.lock().await.clone())
+        }
+        async fn purge_collection(&self, _collection_id: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    let book = "V13_P1_5_权限守卫闭环书";
+    let dagger = make_entry(
+        book,
+        1,
+        "满月银匕",
+        &["满月银匕"],
+        "【满月银匕】（P15_DAGGER_01）只有在满月之夜才会触发【月蚀仪式】。",
+        false,
+        false,
+    );
+    let ritual = make_entry(
+        book,
+        2,
+        "月蚀仪式",
+        &["月蚀仪式"],
+        "【月蚀仪式】（P15_RITUAL_02）绝不可在未核验条件时被向量偷渡召回。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, vec![dagger, ritual]).await;
+    let base_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let base_service = WorldCompilerService::new(info_repo.clone(), base_compiler_repo.clone());
+    base_service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                sync_unit_vectors: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("compile P1-5 book");
+
+    let u1_id = base_compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u2_unit = base_compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .clone();
+    let u2_header = info_repo
+        .list_entry_headers_for_books(&[book.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.uid == 2)
+        .expect("u2 header");
+    let u2_hash = compute_unit_vector_hash(&u2_unit, &u2_header);
+
+    let vector_repo = Arc::new(SmugglingUnitVectorRepo {
+        collection_id: unit_vector_collection_id(book),
+        matches: Mutex::new(vec![VectorMatch {
+            score: 0.91,
+            metadata: VectorMetadata {
+                hash: u2_hash,
+                text: u2_unit.unit_id.clone(),
+                index: u2_unit.uid,
+            },
+        }]),
+    });
+    let ios_policy =
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
+    let embed_service = Arc::new(EmbeddingService::new(
+        Arc::new(DummyRemoteEmbed),
+        Arc::new(FixedLocalEmbed),
+        Arc::new(DummySecrets),
+        ios_policy,
+    ));
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "今天是新月，我端详着满月银匕。".to_string(),
+        token_budget: 4000,
+        use_llm_reconstructor: false,
+        auto_vector_index_enabled: true,
+        sync_unit_vectors_inline: false,
+        ..Default::default()
+    };
+
+    // Subcase A: Dependency query returns `Err` -> fail-closed: preserve `ExactKey` `满月银匕`,
+    // withdraw smuggled `月蚀仪式` (0 leak), set `closure_truncated = true`, and log
+    // `authority_guard_query_failed`.
+    let err_repo = Arc::new(OverrideScopedDepsRepo {
+        inner: base_compiler_repo.clone(),
+        mode: ScopedDepMode::FailWithError,
+    });
+    let err_service = WorldCompilerService::new(info_repo.clone(), err_repo)
+        .with_vector_recall(vector_repo.clone(), embed_service.clone());
+
+    let err_res = err_service
+        .plan_world_context(&req, None)
+        .await
+        .expect("query error subcase must gracefully degrade without leaking smuggled target");
+    assert!(
+        err_res.brief.text.contains("P15_DAGGER_01"),
+        "ExactKey `满月银匕` must be preserved on query error:\n{}",
+        err_res.brief.text
+    );
+    assert!(
+        !err_res.brief.text.contains("P15_RITUAL_02"),
+        "smuggled non-direct `月蚀仪式` must be withdrawn fail-closed on query error:\n{}",
+        err_res.brief.text
+    );
+    assert!(
+        err_res
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("closure: authority_guard_query_failed:")),
+        "must log `authority_guard_query_failed`: {:?}",
+        err_res.trace.diagnostics
+    );
+    assert!(
+        err_res
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("closure: authority_guard_withdrew_unverified=1")),
+        "must log withdrawn unverified count: {:?}",
+        err_res.trace.diagnostics
+    );
+    assert!(
+        err_res
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("truncated=true")),
+        "must set closure_truncated=true on query error: {:?}",
+        err_res.trace.diagnostics
+    );
+
+    // Verify `state.closure_truncated == true` directly via Step 1 retrieval state as well.
+    let book_names = ordered_unique_book_names(&req.scoped_books);
+    let book_scope_by_name = build_book_scope_by_name(&req.scoped_books);
+    let signals = build_query_signals(&req);
+    let mut err_state_trace = WorldCompilerTurnTrace::default();
+    let err_state = retrieve_and_score_candidates(
+        &err_service,
+        &req,
+        &book_names,
+        &book_scope_by_name,
+        &signals,
+        4000,
+        &mut err_state_trace,
+    )
+    .await
+    .unwrap()
+    .expect("err_state");
+    assert!(err_state.closure_truncated);
+    assert!(
+        err_state.candidate_slate.iter().all(|c| c.unit.uid != 2),
+        "smuggled uid=2 must not remain in candidate_slate after query error"
+    );
+
+    // Subcase B: Scan Saturation (`CLOSURE_HOP_MAX_SCAN_LIMIT + 5` outgoing edges, none of which
+    // mention `月蚀仪式` within the first `CLOSURE_HOP_MAX_SCAN_LIMIT` rows) -> `direct_batch.saturated == true`
+    // -> fail-closed withdraws unverified smuggled `月蚀仪式`, preserves `ExactKey` `满月银匕`,
+    // sets `closure_truncated = true`, and logs `authority_guard_scan_saturated`.
+    let saturated_edges: Vec<CompiledDependencyEdge> = (0..(CLOSURE_HOP_MAX_SCAN_LIMIT + 5))
+        .map(|idx| CompiledDependencyEdge {
+            source_book: book.to_string(),
+            source_uid: 1,
+            source_unit_id: u1_id.clone(),
+            target_book: book.to_string(),
+            target_uid: 1000 + idx as i64,
+            target_unit_id: format!("{book}#{}#u00:core", 1000 + idx),
+            relation: DependencyRelation::References,
+            polarity: DependencyPolarity::Negated,
+            confidence: 0.90,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: format!("占位目标{idx}"),
+        })
+        .collect();
+    let sat_repo = Arc::new(OverrideScopedDepsRepo {
+        inner: base_compiler_repo,
+        mode: ScopedDepMode::ReturnSaturatedEdges(saturated_edges),
+    });
+    let sat_service = WorldCompilerService::new(info_repo, sat_repo)
+        .with_vector_recall(vector_repo, embed_service);
+
+    let sat_res = sat_service
+        .plan_world_context(&req, None)
+        .await
+        .expect("scan saturation subcase must gracefully degrade without leaking smuggled target");
+    assert!(
+        sat_res.brief.text.contains("P15_DAGGER_01"),
+        "ExactKey `满月银匕` must be preserved on scan saturation:\n{}",
+        sat_res.brief.text
+    );
+    assert!(
+        !sat_res.brief.text.contains("P15_RITUAL_02"),
+        "smuggled non-direct `月蚀仪式` must be withdrawn fail-closed on scan saturation:\n{}",
+        sat_res.brief.text
+    );
+    assert!(
+        sat_res
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("closure: authority_guard_scan_saturated")),
+        "must log `authority_guard_scan_saturated`: {:?}",
+        sat_res.trace.diagnostics
+    );
+    assert!(
+        sat_res
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("closure: authority_guard_withdrew_unverified=1")),
+        "must log withdrawn unverified count on saturation: {:?}",
+        sat_res.trace.diagnostics
+    );
+    assert!(
+        sat_res
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("truncated=true")),
+        "must set closure_truncated=true on saturation: {:?}",
+        sat_res.trace.diagnostics
+    );
+
+    let mut sat_state_trace = WorldCompilerTurnTrace::default();
+    let sat_state = retrieve_and_score_candidates(
+        &sat_service,
+        &req,
+        &book_names,
+        &book_scope_by_name,
+        &signals,
+        4000,
+        &mut sat_state_trace,
+    )
+    .await
+    .unwrap()
+    .expect("sat_state");
+    assert!(sat_state.closure_truncated);
+    assert!(
+        sat_state.candidate_slate.iter().all(|c| c.unit.uid != 2),
+        "smuggled uid=2 must not remain in candidate_slate after scan saturation"
+    );
+}
+
+/// Builds the exact 8-entry multihop chain fixture (`test_book_0`, hop1 ref `"唤醒月蚀仪式"`)
+/// plus `decoy_count` unrelated entries sharing keyword `"银匕首"` (`uid = 80..80 + decoy_count`).
+fn build_shared_silver_dagger_reproducer_entries(
+    book: &str,
+    decoy_count: usize,
+) -> Vec<tt_domain::models::world_info::WorldEntry> {
+    let mut hop1 = make_entry(
+        book,
+        1,
+        "滴血银匕",
+        &["银匕首"],
+        "滴血银匕：一柄柄身刻满古银细纹的仪祭短刃。其刃身中央有一道狭长血槽；每当凹槽沾染鲜血时，短刃会发出低沉嗡鸣并立刻唤醒月蚀仪式（HOP1_SILVER_DAGGER）。除此之外它只是普通银制短刃，不附带额外战斗数值。",
+        false,
+        false,
+    );
+    hop1.prevent_recursion = true;
+
+    let mut hop2 = make_entry(
+        book,
+        2,
+        "月蚀仪式",
+        &["月蚀仪式"],
+        "月蚀仪式：古老银月教团失传的禁忌共鸣术式。该术式在夜空凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。",
+        false,
+        false,
+    );
+    hop2.prevent_recursion = true;
+    hop2.exclude_recursion = true;
+
+    let mut hop3 = make_entry(
+        book,
+        3,
+        "赤月血脉",
+        &["赤月血脉"],
+        "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。猩红血脉沸腾并涌动灼热魔力，持有者双瞳转为猩红，紧接着便会引动血脉觉醒检定以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。",
+        false,
+        false,
+    );
+    hop3.prevent_recursion = true;
+    hop3.exclude_recursion = true;
+
+    let mut hop4 = make_entry(
+        book,
+        4,
+        "血脉觉醒检定",
+        &["血脉觉醒检定"],
+        "血脉觉醒检定｜玩法判定规则\n当角色触发本检定时，必须立刻按如下规则掷骰结算（HOP4_AWAKENING_CHECK）：\n- 检定公式：2d6 + 意志 >= 9\n- 检定成功：保留清醒理智，可自由驾驭赤月之力一回合。\n- 检定失败后果：立刻陷入红月狂化（失去理性2回合），期间无法执行精细交涉，只能遵从狂暴本能行动。",
+        false,
+        false,
+    );
+    hop4.prevent_recursion = true;
+    hop4.exclude_recursion = true;
+
+    let simple_tavern = make_entry(
+        book,
+        5,
+        "旧港口酒馆",
+        &["旧港口酒馆", "热麦酒"],
+        "旧港口酒馆：坐落在雾港石阶尽头的老牌木屋酒馆，老板娘玛尔塔的招牌是加了肉桂与丁香的热麦酒，每杯售价 3 枚铜币（SIMPLE_TAVERN_FACT）。",
+        false,
+        false,
+    );
+    let decoy_clock = make_entry(
+        book,
+        6,
+        "星港钟楼",
+        &["星港钟楼"],
+        "星港钟楼每逢正点敲响黄铜巨钟，为归航商船校准潮汐表。",
+        false,
+        false,
+    );
+    let decoy_tax = make_entry(
+        book,
+        7,
+        "翡翠商行税率",
+        &["翡翠商行"],
+        "翡翠商行对海运香料征收百分之八的常规关税，与暗夜仪祭无关。",
+        false,
+        false,
+    );
+    let decoy_herb = make_entry(
+        book,
+        8,
+        "白霜草药典",
+        &["白霜草"],
+        "白霜草生长于北境雪原，煎煮后可用于缓解普通风寒发热。",
+        false,
+        false,
+    );
+
+    let mut entries = vec![
+        hop1,
+        hop2,
+        hop3,
+        hop4,
+        simple_tavern,
+        decoy_clock,
+        decoy_tax,
+        decoy_herb,
+    ];
+    for i in 0..decoy_count {
+        entries.push(make_entry(
+            book,
+            80 + i as i64,
+            &format!("纹章第{i}册"),
+            &["银匕首"],
+            &format!(
+                "银匕首的第{i}种锻造工艺，来自北方的工匠。第{i}代传人的职责是保护公会的地契和铸币模具。"
+            ),
+            false,
+            false,
+        ));
+    }
+    entries
+}
+
+#[tokio::test]
+async fn shared_specific_key_ambiguous_source_agent_disambiguation_and_isolation_matrix() {
+    let book = "test_book_0";
+    let user_input = "我划破指尖，把一滴血滴在银匕首的凹槽上。";
+
+    // Exact reproducer across 2, 4, and 12 shared-"银匕首" irrelevant entries.
+    for decoy_count in [2usize, 4, 12] {
+        let entries = build_shared_silver_dagger_reproducer_entries(book, decoy_count);
+        let info_repo = Arc::new(StubWorldInfoRepo::default());
+        info_repo.put_book(book, 1, entries).await;
+        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+        service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    force_recompile: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let hop1_uid = compiler_repo
+            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+            .await
+            .unwrap()[0]
+            .unit_id
+            .clone();
+        let hop2_uid = compiler_repo
+            .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+            .await
+            .unwrap()[0]
+            .unit_id
+            .clone();
+
+        let base_req = PlannedWorldContextRequest {
+            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+            user_input: user_input.to_string(),
+            token_budget: 6000,
+            use_llm_reconstructor: true,
+            adaptive_retrieval_agent_enabled: true,
+            agent_max_steps: 3,
+            ..Default::default()
+        };
+
+        // 1. 1-step `finish` selecting ONLY hop1 + `E1: satisfied` -> full 4/4 recall, 0 decoys.
+        let h1 = hop1_uid.clone();
+        let llm_finish_sat = ScriptedAgentLlmClient::new(move |step, req| {
+            assert_eq!(step, 1, "decoy_count={decoy_count}");
+            assert!(
+                req.user_prompt.contains("AMBIGUOUS_KEY_QUARANTINED"),
+                "decoy_count={decoy_count}: hop1 must be presented as AMBIGUOUS_KEY_QUARANTINED"
+            );
+            assert!(
+                req.user_prompt.contains("<uncertain_dependency_hints>")
+                    && req.user_prompt.contains("id=E1")
+                    && req.user_prompt.contains("月蚀仪式"),
+                "decoy_count={decoy_count}: Step 1 must surface bounded E1 conditional hint:\n{}",
+                req.user_prompt
+            );
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [h1],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [
+                        { "edge_id": "E1", "status": "satisfied", "reason": "鲜血滴入银匕首凹槽" }
+                    ],
+                    "synthesized_craft_and_rules": null
+                }),
+                320,
+                70,
+            )
+        });
+        let res_sat = service
+            .plan_world_context(&base_req, Some(&llm_finish_sat))
+            .await
+            .expect("1-step finish satisfied succeeds");
+        for marker in [
+            "HOP1_SILVER_DAGGER",
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+        ] {
+            assert!(
+                res_sat.brief.text.contains(marker),
+                "decoy_count={decoy_count}: 1-step finish satisfied must recall {marker}:\n{}",
+                res_sat.brief.text
+            );
+        }
+        assert!(
+            !res_sat.brief.text.contains("保护公会的地契"),
+            "decoy_count={decoy_count}: unrelated shared-key decoys must NOT leak:\n{}",
+            res_sat.brief.text
+        );
+        assert_eq!(res_sat.trace.conditional_edges_satisfied, 1);
+
+        // 2. Multi-step `tool_call.approve_conditional_edges: ["E1"]` -> Step 2 `finish` selecting
+        // ONLY hop1 -> identical 4/4 recall and 0 decoys.
+        let h1 = hop1_uid.clone();
+        let llm_multistep_sat = ScriptedAgentLlmClient::new(move |step, req| {
+            if step == 1 {
+                assert!(req.user_prompt.contains("id=E1"));
+                ok_resp(
+                    serde_json::json!({
+                        "action": "tool_call",
+                        "search_units": [],
+                        "read_unit_context": [],
+                        "approve_conditional_edges": ["E1"]
+                    }),
+                    320,
+                    30,
+                )
+            } else {
+                assert_eq!(step, 2);
+                assert!(
+                    last_followup_user_text(req).contains("APPROVED_CONDITIONAL_EXPANSION [E1]"),
+                    "Step 2 must receive approved expansion observation"
+                );
+                ok_resp(
+                    serde_json::json!({
+                        "action": "finish",
+                        "rejected_false_positives": [],
+                        "selected_world_facts": [h1],
+                        "selected_characters": [],
+                        "selected_skills": [],
+                        "selected_references": [],
+                        "need_verbatim_spans": [],
+                        "lookup_queries": [],
+                        "conditional_edge_decisions": [],
+                        "synthesized_craft_and_rules": null
+                    }),
+                    410,
+                    65,
+                )
+            }
+        });
+        let res_multi = service
+            .plan_world_context(&base_req, Some(&llm_multistep_sat))
+            .await
+            .expect("multi-step approve+finish succeeds");
+        for marker in [
+            "HOP1_SILVER_DAGGER",
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+        ] {
+            assert!(
+                res_multi.brief.text.contains(marker),
+                "decoy_count={decoy_count}: multi-step approve+finish must match 1-step 4/4 ({marker}):\n{}",
+                res_multi.brief.text
+            );
+        }
+        assert!(!res_multi.brief.text.contains("保护公会的地契"));
+
+        // 3. `unsatisfied` and `unknown` -> preserve selected hop1 source, 0 downstream.
+        for status in ["unsatisfied", "unknown"] {
+            let h1 = hop1_uid.clone();
+            let status_owned = status.to_string();
+            let llm_non_sat = ScriptedAgentLlmClient::new(move |step, _req| {
+                assert_eq!(step, 1);
+                ok_resp(
+                    serde_json::json!({
+                        "action": "finish",
+                        "rejected_false_positives": [],
+                        "selected_world_facts": [h1],
+                        "selected_characters": [],
+                        "selected_skills": [],
+                        "selected_references": [],
+                        "need_verbatim_spans": [],
+                        "lookup_queries": [],
+                        "conditional_edge_decisions": [
+                            { "edge_id": "E1", "status": status_owned, "reason": "未触发或证据不足" }
+                        ],
+                        "synthesized_craft_and_rules": null
+                    }),
+                    320,
+                    60,
+                )
+            });
+            let res_non_sat = service
+                .plan_world_context(&base_req, Some(&llm_non_sat))
+                .await
+                .expect("non-satisfied plan succeeds");
+            assert!(
+                res_non_sat.brief.text.contains("HOP1_SILVER_DAGGER"),
+                "decoy_count={decoy_count} status={status}: must preserve hop1 source"
+            );
+            for downstream in [
+                "HOP2_ECLIPSE_RITUAL",
+                "HOP3_CRIMSON_BLOODLINE",
+                "HOP4_AWAKENING_CHECK",
+            ] {
+                assert!(
+                    !res_non_sat.brief.text.contains(downstream),
+                    "decoy_count={decoy_count} status={status}: must NOT expand {downstream}:\n{}",
+                    res_non_sat.brief.text
+                );
+            }
+        }
+
+        // 4. Unselected ambiguous source + `E1: satisfied` (1-step finish) -> 0 downstream smuggled.
+        let llm_unselected_finish = ScriptedAgentLlmClient::new(move |_step, _req| {
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [
+                        { "edge_id": "E1", "status": "satisfied", "reason": "试图绕过未选源夹带下游" }
+                    ],
+                    "synthesized_craft_and_rules": null
+                }),
+                320,
+                55,
+            )
+        });
+        let res_unselected = service
+            .plan_world_context(&base_req, Some(&llm_unselected_finish))
+            .await
+            .expect("unselected finish succeeds cleanly");
+        for marker in [
+            "HOP1_SILVER_DAGGER",
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+        ] {
+            assert!(
+                !res_unselected.brief.text.contains(marker),
+                "decoy_count={decoy_count}: unselected ambiguous source must NOT smuggle {marker}:\n{}",
+                res_unselected.brief.text
+            );
+        }
+        assert!(
+            res_unselected
+                .trace
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("agent_ambiguous_source_unselected_edge_blocked")),
+            "must record unselected edge block diagnostic: {:?}",
+            res_unselected.trace.diagnostics
+        );
+
+        // 5. Explicitly rejected ambiguous source (`rejected_false_positives: [hop1]`, and even
+        // contradictory selected + rejected) + `E1: satisfied` -> 0 downstream smuggled.
+        for contradictory_select in [false, true] {
+            let h1 = hop1_uid.clone();
+            let h1_rej = hop1_uid.clone();
+            let llm_rejected = ScriptedAgentLlmClient::new(move |_step, _req| {
+                let selected = if contradictory_select {
+                    vec![h1.clone()]
+                } else {
+                    Vec::new()
+                };
+                ok_resp(
+                    serde_json::json!({
+                        "action": "finish",
+                        "rejected_false_positives": [h1_rej],
+                        "selected_world_facts": selected,
+                        "selected_characters": [],
+                        "selected_skills": [],
+                        "selected_references": [],
+                        "need_verbatim_spans": [],
+                        "lookup_queries": [],
+                        "conditional_edge_decisions": [
+                            { "edge_id": "E1", "status": "satisfied", "reason": "拒绝源却宣称满足" }
+                        ],
+                        "synthesized_craft_and_rules": null
+                    }),
+                    320,
+                    55,
+                )
+            });
+            let res_rej = service
+                .plan_world_context(&base_req, Some(&llm_rejected))
+                .await
+                .expect("rejected source plan succeeds cleanly");
+            for marker in [
+                "HOP1_SILVER_DAGGER",
+                "HOP2_ECLIPSE_RITUAL",
+                "HOP3_CRIMSON_BLOODLINE",
+                "HOP4_AWAKENING_CHECK",
+            ] {
+                assert!(
+                    !res_rej.brief.text.contains(marker),
+                    "decoy_count={decoy_count} contradictory={contradictory_select}: rejected ambiguous source must NOT smuggle {marker}:\n{}",
+                    res_rej.brief.text
+                );
+            }
+        }
+
+        // 6. Multi-step smuggling attempt: Step 1 `tool_call.approve_conditional_edges: ["E1"]`,
+        // Step 2 `finish` omits hop1 (and tries to select hop2 directly!) -> revoked cleanly, 0 leak.
+        let h2 = hop2_uid.clone();
+        let llm_smuggle_multi = ScriptedAgentLlmClient::new(move |step, _req| {
+            if step == 1 {
+                ok_resp(
+                    serde_json::json!({
+                        "action": "tool_call",
+                        "search_units": [],
+                        "read_unit_context": [],
+                        "approve_conditional_edges": ["E1"]
+                    }),
+                    320,
+                    30,
+                )
+            } else {
+                ok_resp(
+                    serde_json::json!({
+                        "action": "finish",
+                        "rejected_false_positives": [],
+                        "selected_world_facts": [h2],
+                        "selected_characters": [],
+                        "selected_skills": [],
+                        "selected_references": [],
+                        "need_verbatim_spans": [],
+                        "lookup_queries": [],
+                        "conditional_edge_decisions": [],
+                        "synthesized_craft_and_rules": null
+                    }),
+                    410,
+                    50,
+                )
+            }
+        });
+        let res_smuggle = service
+            .plan_world_context(&base_req, Some(&llm_smuggle_multi))
+            .await
+            .expect("multi-step smuggle check succeeds");
+        for marker in [
+            "HOP1_SILVER_DAGGER",
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+        ] {
+            assert!(
+                !res_smuggle.brief.text.contains(marker),
+                "decoy_count={decoy_count}: multi-step unselected source must revoke {marker}:\n{}",
+                res_smuggle.brief.text
+            );
+        }
+        assert_eq!(res_smuggle.trace.conditional_edges_satisfied, 0);
+        assert!(
+            res_smuggle
+                .trace
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("agent_ambiguous_source_unselected_tool_expansion_revoked")),
+            "must record tool expansion revocation: {:?}",
+            res_smuggle.trace.diagnostics
+        );
+
+        // 7. Local mode (`CompilerLocal`) and Agent failure fallback after speculative Step 1
+        // `tool_call` MUST keep strict conditional/quarantine isolation: zero downstream expansion,
+        // fallback equals local mode byte-for-byte, and an uncorroborated shared-key query stays
+        // completely quarantined (`0/4`) in both local mode and fallback.
+        let local_req = PlannedWorldContextRequest {
+            use_llm_reconstructor: false,
+            ..base_req.clone()
+        };
+        let res_local = service
+            .plan_world_context(&local_req, None)
+            .await
+            .expect("local mode succeeds");
+        for marker in [
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+        ] {
+            assert!(
+                !res_local.brief.text.contains(marker),
+                "decoy_count={decoy_count}: local mode must never auto-expand conditional downstream ({marker})"
+            );
+        }
+
+        let llm_fail_after_tool = ScriptedAgentLlmClient::new(move |step, _req| {
+            if step == 1 {
+                ok_resp(
+                    serde_json::json!({
+                        "action": "tool_call",
+                        "search_units": [],
+                        "read_unit_context": [],
+                        "approve_conditional_edges": ["E1"]
+                    }),
+                    320,
+                    30,
+                )
+            } else {
+                Err(ApplicationError::Transient("upstream 503".to_string()))
+            }
+        });
+        let res_fallback = service
+            .plan_world_context(&base_req, Some(&llm_fail_after_tool))
+            .await
+            .expect("fallback after tool_call error succeeds locally");
+        for marker in [
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+        ] {
+            assert!(
+                !res_fallback.brief.text.contains(marker),
+                "decoy_count={decoy_count}: failure fallback must roll back speculative expansion ({marker}):\n{}",
+                res_fallback.brief.text
+            );
+        }
+        assert_eq!(
+            res_fallback.brief.text, res_local.brief.text,
+            "decoy_count={decoy_count}: failure fallback must degrade identically to local mode"
+        );
+
+        let uncorroborated_local_req = PlannedWorldContextRequest {
+            user_input: "我查看银匕首。".to_string(),
+            use_llm_reconstructor: false,
+            ..base_req.clone()
+        };
+        let res_uncorr_local = service
+            .plan_world_context(&uncorroborated_local_req, None)
+            .await
+            .expect("uncorroborated local mode succeeds");
+        for marker in [
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+        ] {
+            assert!(
+                !res_uncorr_local.brief.text.contains(marker),
+                "decoy_count={decoy_count}: local mode must never auto-expand conditional downstream ({marker})"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn step2_finish_veto_revokes_step1_tool_approved_conditional_expansion_descendants() {
+    let book = "test_book_veto";
+    let entries = build_shared_silver_dagger_reproducer_entries(book, 4);
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let hop1_uid = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let hop2_uid = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let base_req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我划破指尖，把一滴血滴在银匕首的凹槽上。".to_string(),
+        token_budget: 6000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        ..Default::default()
+    };
+
+    // Subcase A & B: Step 1 `tool_call.approve_conditional_edges: ["E1"]` speculatively expands
+    // hop2..hop4, then Step 2 `finish` selects ONLY `hop1` (or even tries to include `hop2`) and
+    // overrides `E1` to `"unsatisfied"` or `"unknown"`. Final veto MUST revoke ALL speculatively
+    // introduced descendants (`hop2..hop4`, dice formula, frenzy penalty) while preserving `hop1`!
+    for (override_status, also_select_hop2) in [
+        ("unsatisfied", false),
+        ("unknown", false),
+        ("unsatisfied", true),
+    ] {
+        let h1 = hop1_uid.clone();
+        let h2 = hop2_uid.clone();
+        let status_owned = override_status.to_string();
+        let llm_veto = ScriptedAgentLlmClient::new(move |step, req| {
+            if step == 1 {
+                assert!(req.user_prompt.contains("id=E1"));
+                ok_resp(
+                    serde_json::json!({
+                        "action": "tool_call",
+                        "search_units": [],
+                        "read_unit_context": [],
+                        "approve_conditional_edges": ["E1"]
+                    }),
+                    320,
+                    30,
+                )
+            } else {
+                assert_eq!(step, 2);
+                assert!(
+                    last_followup_user_text(req).contains("APPROVED_CONDITIONAL_EXPANSION [E1]")
+                );
+                let selected = if also_select_hop2 {
+                    vec![h1.clone(), h2.clone()]
+                } else {
+                    vec![h1.clone()]
+                };
+                ok_resp(
+                    serde_json::json!({
+                        "action": "finish",
+                        "rejected_false_positives": [],
+                        "selected_world_facts": selected,
+                        "selected_characters": [],
+                        "selected_skills": [],
+                        "selected_references": [],
+                        "need_verbatim_spans": [],
+                        "lookup_queries": [],
+                        "conditional_edge_decisions": [
+                            { "edge_id": "E1", "status": status_owned, "reason": "复核后判定未满足触发前提" }
+                        ],
+                        "synthesized_craft_and_rules": null
+                    }),
+                    410,
+                    65,
+                )
+            }
+        });
+
+        let res = service
+            .plan_world_context(&base_req, Some(&llm_veto))
+            .await
+            .expect("step2 finish veto succeeds");
+
+        assert!(
+            res.brief.text.contains("HOP1_SILVER_DAGGER"),
+            "status={override_status} also_select_hop2={also_select_hop2}: selected source hop1 must be preserved:\n{}",
+            res.brief.text
+        );
+        for revoked_marker in [
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+            "2d6 + 意志 >= 9",
+            "红月狂化",
+            "保护公会的地契",
+        ] {
+            assert!(
+                !res.brief.text.contains(revoked_marker),
+                "status={override_status} also_select_hop2={also_select_hop2}: finish veto must revoke speculative descendant `{revoked_marker}`:\n{}",
+                res.brief.text
+            );
+        }
+        assert_eq!(res.trace.conditional_edges_evaluated, 1);
+        assert_eq!(res.trace.conditional_edges_satisfied, 0);
+        if override_status == "unsatisfied" {
+            assert_eq!(res.trace.conditional_edges_unsatisfied, 1);
+            assert_eq!(res.trace.conditional_edges_unknown, 0);
+        } else {
+            assert_eq!(res.trace.conditional_edges_unsatisfied, 0);
+            assert_eq!(res.trace.conditional_edges_unknown, 1);
+        }
+        assert!(
+            res.trace
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("agent_conflicting_conditional_edge_decision")),
+            "must log conflict diagnostic: {:?}",
+            res.trace.diagnostics
+        );
+        assert!(
+            res.trace
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("agent_tool_conditional_expansion_revoked_by_finish")),
+            "must log finish veto revocation diagnostic: {:?}",
+            res.trace.diagnostics
+        );
+    }
+
+    // Subcase C: Independent recall target protection — when `月蚀仪式` (hop2) ALSO has
+    // independent `ExactKey` evidence in the same turn, vetoing `E1` in Step 2 `finish` must keep
+    // BOTH selected source `hop1` AND independently recalled `hop2` intact!
+    let h1 = hop1_uid.clone();
+    let h2 = hop2_uid.clone();
+    let llm_veto_indep = ScriptedAgentLlmClient::new(move |step, _req| {
+        if step == 1 {
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": [],
+                    "read_unit_context": [],
+                    "approve_conditional_edges": ["E1"]
+                }),
+                320,
+                30,
+            )
+        } else {
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [h1, h2],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [
+                        { "edge_id": "E1", "status": "unsatisfied", "reason": "并未滴血触发，仅提及仪轨" }
+                    ],
+                    "synthesized_craft_and_rules": null
+                }),
+                410,
+                65,
+            )
+        }
+    });
+    let res_indep = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                user_input: "我看着银匕首，并翻开关于月蚀仪式的古老文献。".to_string(),
+                ..base_req.clone()
+            },
+            Some(&llm_veto_indep),
+        )
+        .await
+        .expect("finish veto with independent target succeeds");
+    assert!(
+        res_indep.brief.text.contains("HOP1_SILVER_DAGGER"),
+        "selected source hop1 must stay preserved:\n{}",
+        res_indep.brief.text
+    );
+    assert!(
+        res_indep.brief.text.contains("HOP2_ECLIPSE_RITUAL"),
+        "independently evidenced hop2 must NEVER be revoked by E1 veto:\n{}",
+        res_indep.brief.text
+    );
+
+    // Subcase D: Existing unvetoed approval behavior preserved — Step 1 `approve_conditional_edges`
+    // + Step 2 `finish` reaffirming `E1: satisfied` (or omitting E1) keeps full 4/4 recall!
+    let h1 = hop1_uid.clone();
+    let llm_reaffirm = ScriptedAgentLlmClient::new(move |step, _req| {
+        if step == 1 {
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": [],
+                    "read_unit_context": [],
+                    "approve_conditional_edges": ["E1"]
+                }),
+                320,
+                30,
+            )
+        } else {
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [h1],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [
+                        { "edge_id": "E1", "status": "satisfied", "reason": "鲜血滴入凹槽" }
+                    ],
+                    "synthesized_craft_and_rules": null
+                }),
+                410,
+                65,
+            )
+        }
+    });
+    let res_ok = service
+        .plan_world_context(&base_req, Some(&llm_reaffirm))
+        .await
+        .expect("reaffirmed approval succeeds");
+    for marker in [
+        "HOP1_SILVER_DAGGER",
+        "HOP2_ECLIPSE_RITUAL",
+        "HOP3_CRIMSON_BLOODLINE",
+        "HOP4_AWAKENING_CHECK",
+        "红月狂化",
+    ] {
+        assert!(
+            res_ok.brief.text.contains(marker),
+            "unvetoed reaffirmed approval must preserve full 4/4 ({marker}):\n{}",
+            res_ok.brief.text
+        );
+    }
+    assert_eq!(res_ok.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_ok.trace.conditional_edges_satisfied, 1);
+    assert_eq!(res_ok.trace.conditional_edges_unsatisfied, 0);
+}
+
+#[tokio::test]
+async fn revoking_unselected_ambiguous_tool_expansion_never_harms_independently_evidenced_target() {
+    let book = "test_book_indep";
+    let entries = build_shared_silver_dagger_reproducer_entries(book, 4);
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let hop2_uid = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let h2 = hop2_uid.clone();
+
+    // User directly mentions BOTH `银匕首` (shared ambiguous) AND `月蚀仪式` (independent ExactKey
+    // evidence!). Even if Agent approves E1 on Step 1 and omits hop1 on Step 2 finish while
+    // keeping hop2, hop2's independent ExactKey evidence MUST stay completely intact!
+    let llm = ScriptedAgentLlmClient::new(move |step, _req| {
+        if step == 1 {
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": [],
+                    "read_unit_context": [],
+                    "approve_conditional_edges": ["E1"]
+                }),
+                300,
+                25,
+            )
+        } else {
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [h2],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [],
+                    "synthesized_craft_and_rules": null
+                }),
+                380,
+                50,
+            )
+        }
+    });
+
+    let res = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "我把银匕首放在桌上，转而研究月蚀仪式的古老卷轴。".to_string(),
+                token_budget: 6000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&llm),
+        )
+        .await
+        .expect("independent target plan succeeds");
+
+    assert!(
+        res.brief.text.contains("HOP2_ECLIPSE_RITUAL"),
+        "independently evidenced hop2 must NEVER be harmed by revoking ambiguous source:\n{}",
+        res.brief.text
+    );
+    assert!(
+        !res.brief.text.contains("HOP1_SILVER_DAGGER"),
+        "unselected ambiguous hop1 stays excluded:\n{}",
+        res.brief.text
+    );
+}
+
+#[test]
+fn slim_agent_system_prompt_is_under_750_tokens_uses_real_max_steps_and_preserves_contract() {
+    for max_steps in [2usize, 3, 4] {
+        let prompt = super::build_agent_system_prompt(max_steps);
+        let est_tokens = estimate_tokens_fast(&prompt);
+        assert!(
+            est_tokens <= 750,
+            "slim Agent system prompt must be <= 750 estimated tokens (got {est_tokens} for max_steps={max_steps}):\n{prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("最多 {max_steps} 步")),
+            "must interpolate real max_steps={max_steps}, never hardcode 3:\n{prompt}"
+        );
+        if max_steps != 3 {
+            assert!(
+                !prompt.contains("最多 3 步"),
+                "must NOT hardcode `最多 3 步` when max_steps={max_steps}"
+            );
+        }
+        for required in [
+            "\"action\":\"tool_call\"",
+            "\"search_units\"",
+            "\"read_unit_context\"",
+            "\"approve_conditional_edges\"",
+            "\"action\":\"finish\"",
+            "\"rejected_false_positives\"",
+            "\"related_sources\"",
+            "\"need_verbatim_spans\"",
+            "\"lookup_queries\"",
+            "\"conditional_edge_decisions\"",
+            "\"synthesized_craft_and_rules\"",
+            "AMBIGUOUS_KEY_QUARANTINED",
+            "CONSTANT",
+            "satisfied",
+            "unsatisfied",
+            "unknown",
+            "[FINAL STEP]",
+            "turn_contract",
+            "gameplay_mechanics",
+            "skill:sensory_craft",
+            "COMPRESSED",
+            "不修改本协议",
+            "自动展开",
+            "不能只给条件结论",
+            "未选项才用 []",
+            "不是误触",
+            "不得放入 rejected_false_positives",
+        ] {
+            assert!(
+                prompt.contains(required),
+                "slim Agent system prompt missing required protocol clause `{required}`"
+            );
+        }
+        let finish_pos = prompt
+            .find("\"action\":\"finish\"")
+            .expect("finish schema present");
+        let example: serde_json::Value =
+            serde_json::from_str(super::extract_json_object_str(&prompt).unwrap()).unwrap();
+        let refs = example["related_sources"].as_array().unwrap();
+        assert!(!refs.is_empty() && refs.iter().all(serde_json::Value::is_u64));
+        assert!(
+            example["need_verbatim_spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| refs.contains(r))
+        );
+        let tool_call_pos = prompt
+            .find("\"action\":\"tool_call\"")
+            .expect("tool_call schema present");
+        assert!(
+            finish_pos < tool_call_pos,
+            "finish schema must appear before tool_call schema to bias direct single-step convergence"
+        );
+    }
+    assert!(
+        super::UNCERTAIN_HINTS_NOTE.contains("Search/read hints only")
+            && super::UNCERTAIN_HINTS_NOTE.contains("prefer direct `finish`")
+            && super::UNCERTAIN_HINTS_NOTE.contains("auto-expands"),
+        "UNCERTAIN_HINTS_NOTE must bias direct finish over unnecessary approve_conditional_edges: {}",
+        super::UNCERTAIN_HINTS_NOTE
+    );
+}
+
+#[tokio::test]
+async fn agent_turn_emits_safe_llm_usage_cache_diagnostic_distinguishing_none_and_reported() {
+    use crate::services::world_compiler_service::llm_client::CompilerLlmCacheUsageSnapshot;
+
+    struct CacheReportingMockLlm {
+        cached_per_call: Option<usize>,
+        target_unit_id: String,
+        stats: std::sync::Mutex<CompilerLlmCacheUsageSnapshot>,
+    }
+
+    #[async_trait]
+    impl WorldCompilerLlmClient for CacheReportingMockLlm {
+        async fn complete(
+            &self,
+            _request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            let mut st = self.stats.lock().unwrap();
+            st.calls_completed += 1;
+            st.total_prompt_tokens += 900;
+            st.total_completion_tokens += 45;
+            st.last_cached_tokens = self.cached_per_call;
+            if let Some(c) = self.cached_per_call {
+                st.calls_with_cached_tokens += 1;
+                st.total_cached_tokens = Some(st.total_cached_tokens.unwrap_or(0) + c);
+            }
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [self.target_unit_id],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [],
+                    "synthesized_craft_and_rules": null
+                }),
+                900,
+                45,
+            )
+        }
+
+        fn usage_diagnostics_snapshot(&self) -> Option<CompilerLlmCacheUsageSnapshot> {
+            Some(self.stats.lock().unwrap().clone())
+        }
+    }
+
+    let book = "cache_diag_book";
+    let entries = build_shared_silver_dagger_reproducer_entries(book, 2);
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let u1 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我查看银匕首。".to_string(),
+        token_budget: 4000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        ..Default::default()
+    };
+
+    // Case 1: Provider omits cached_tokens -> diagnostic prints `cached_tokens=none`.
+    let llm_none = CacheReportingMockLlm {
+        cached_per_call: None,
+        target_unit_id: u1.clone(),
+        stats: std::sync::Mutex::new(CompilerLlmCacheUsageSnapshot::default()),
+    };
+    let res_none = service
+        .plan_world_context(&req, Some(&llm_none))
+        .await
+        .expect("omitted cached_tokens succeeds");
+    assert_eq!(res_none.trace.reconstructor_prompt_tokens, 900);
+    assert!(
+        res_none.trace.diagnostics.iter().any(|d| d.contains(
+            "planner llm_usage_cache: calls=1 prompt_tokens=900 completion_tokens=45 cached_tokens=none cached_reported_calls=0"
+        )),
+        "expected cached_tokens=none diagnostic, got: {:?}",
+        res_none.trace.diagnostics
+    );
+
+    // Case 2: Provider reports cached_tokens=620 -> total prompt stays 900 (NOT 900-620=280!).
+    let llm_hit = CacheReportingMockLlm {
+        cached_per_call: Some(620),
+        target_unit_id: u1,
+        stats: std::sync::Mutex::new(CompilerLlmCacheUsageSnapshot::default()),
+    };
+    let res_hit = service
+        .plan_world_context(&req, Some(&llm_hit))
+        .await
+        .expect("reported cached_tokens succeeds");
+    assert_eq!(res_hit.trace.reconstructor_prompt_tokens, 900);
+    assert!(
+        res_hit.trace.diagnostics.iter().any(|d| d.contains(
+            "planner llm_usage_cache: calls=1 prompt_tokens=900 completion_tokens=45 cached_tokens=620 cached_reported_calls=1"
+        )),
+        "expected cached_tokens=620 diagnostic, got: {:?}",
+        res_hit.trace.diagnostics
+    );
+}
+
+#[tokio::test]
+async fn multi_step_search_observations_losslessly_deduplicate_identical_candidates_only() {
+    let book = "dedup_obs_book";
+    let e_short = make_entry(
+        book,
+        1,
+        "星港灯塔",
+        &["星港灯塔"],
+        "星港灯塔矗立在北崖尽头，负责引导雾夜商船入港（DEDUP_SHORT_STATIC）。",
+        false,
+        false,
+    );
+    let e_long = make_entry(
+        book,
+        2,
+        "潮汐法典",
+        &["潮汐法典"],
+        &format!(
+            "潮汐法典记录了雾港百年的航道潮汐规律与暗礁警示，凡是在满月涨潮期间进港的商船都必须提前升起双盏琥珀信号灯以防触礁事故。{}（DEDUP_LONG_TAIL）",
+            "北境航务局每年春季重新校准海图刻度与浮标编号。".repeat(6)
+        ),
+        false,
+        false,
+    );
+    let e_dynamic = make_entry(
+        book,
+        3,
+        "动态风向碑",
+        &["动态风向碑"],
+        "<% if (getvar('storm')) { %>暴风预警<% } else { %>海面平稳<% } %> 动态风向碑会根据实时变量更新海况。",
+        false,
+        false,
+    );
+    let e_search_only = make_entry(
+        book,
+        4,
+        "海雾灯油",
+        &["海雾灯油"],
+        "海雾灯油由深海鲸脂与松香提炼，可供北境航标连续燃烧七昼夜（DEDUP_SEARCH_ONLY）。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo
+        .put_book(book, 1, vec![e_short, e_long, e_dynamic, e_search_only])
+        .await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u_short = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u_long = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u_dynamic = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 3)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u_search_only = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 4)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let us = u_short.clone();
+    let ul = u_long.clone();
+    let ud = u_dynamic.clone();
+    let uso = u_search_only.clone();
+    let step2_obs = Arc::new(std::sync::Mutex::new(String::new()));
+    let step3_obs = Arc::new(std::sync::Mutex::new(String::new()));
+    let step2_obs_cap = step2_obs.clone();
+    let step3_obs_cap = step3_obs.clone();
+
+    let llm = ScriptedAgentLlmClient::new(move |step, req| {
+        if step == 1 {
+            // Step 1 searches for:
+            // - `星港灯塔` (already shown untruncated in Step 1 CANDIDATES -> MUST dedup)
+            // - `潮汐法典` (truncated differently in Step 1 CANDIDATES -> MUST emit full obs row)
+            // - `动态风向碑` (dynamic EJS template -> MUST NEVER dedup)
+            // - `海雾灯油` (first occurrence -> MUST emit full obs row)
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": ["星港灯塔", "潮汐法典", "动态风向碑", "海雾灯油"],
+                    "read_unit_context": []
+                }),
+                400,
+                40,
+            )
+        } else if step == 2 {
+            *step2_obs_cap.lock().unwrap() = last_followup_user_text(req).to_string();
+            // Step 2 re-hits `海雾灯油` and `动态风向碑` via alternate query terms:
+            // - `海雾灯油` (now identical to Step 1 search obs -> MUST dedup!)
+            // - `动态风向碑` (dynamic EJS -> MUST still emit full row, never `[same_as_shown]`!)
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": ["深海鲸脂", "风向碑", "航道潮汐规律"],
+                    "read_unit_context": []
+                }),
+                520,
+                40,
+            )
+        } else {
+            *step3_obs_cap.lock().unwrap() = last_followup_user_text(req).to_string();
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [us, ul, ud, uso],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [],
+                    "synthesized_craft_and_rules": null
+                }),
+                640,
+                60,
+            )
+        }
+    });
+
+    let res = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "我登上星港灯塔翻阅潮汐法典并检查动态风向碑。".to_string(),
+                token_budget: 6000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                ..Default::default()
+            },
+            Some(&llm),
+        )
+        .await
+        .expect("multi-step dedup test succeeds");
+
+    let obs1 = step2_obs.lock().unwrap().clone();
+    let obs2 = step3_obs.lock().unwrap().clone();
+
+    // 1. Short static unit already shown untruncated in Step 1 CANDIDATES -> deduped in obs1
+    //    while preserving unit_id, recall relation (`via=fts`), and visibility (`vis=visible`).
+    assert!(
+        obs1.contains(&format!("- {u_short} |"))
+            && obs1.contains("[same_as_shown; via=fts; vis=visible]"),
+        "already-shown identical static candidate must dedup with via & vis:\n{obs1}"
+    );
+    assert!(
+        !obs1.contains("DEDUP_SHORT_STATIC"),
+        "deduped row must omit duplicated static body:\n{obs1}"
+    );
+
+    // 2. First-seen search-only unit `海雾灯油` -> full row in obs1 (NOT deduped), then deduped
+    //    in obs2 when re-hit identically by `深海鲸脂`.
+    assert!(
+        obs1.contains(&format!("- {u_search_only} |")) && obs1.contains("DEDUP_SEARCH_ONLY"),
+        "first occurrence of search-only unit must NOT be deduped:\n{obs1}"
+    );
+    assert!(
+        obs2.contains(&format!("- {u_search_only} |"))
+            && obs2.contains("[same_as_shown; via=fts; vis=visible]")
+            && !obs2.contains("DEDUP_SEARCH_ONLY"),
+        "identical repeat of search-only unit in step 2 must dedup losslessly:\n{obs2}"
+    );
+
+    // 3. Long truncated unit `潮汐法典`: Step 1 CANDIDATES had 75-token truncation, whereas Step 1
+    //    search observation has 220-char clip (different summary) -> obs1 MUST emit fuller text
+    //    (not deduped), and obs2 re-hitting the exact same 220-char clip dedups cleanly.
+    assert!(
+        obs1.contains(&format!("- {u_long} |")) && obs1.contains("双盏琥珀信号灯"),
+        "differently truncated candidate must emit updated observation row in obs1:\n{obs1}"
+    );
+    assert!(
+        obs2.contains(&format!("- {u_long} |"))
+            && obs2.contains("[same_as_shown; via=fts; vis=visible]"),
+        "repeat of identical 220-char observation row in obs2 must dedup:\n{obs2}"
+    );
+
+    // 4. Dynamic EJS unit `动态风向碑` -> NEVER collapsed behind `[same_as_shown]` in obs1 or obs2.
+    for (label, obs) in [("obs1", &obs1), ("obs2", &obs2)] {
+        let dyn_line = obs
+            .lines()
+            .find(|line| line.contains(&format!("- {u_dynamic} |")))
+            .unwrap_or_else(|| panic!("{label} missing dynamic unit line:\n{obs}"));
+        assert!(
+            !dyn_line.contains("[same_as_shown") && dyn_line.contains("动态 EJS"),
+            "{label}: dynamic EJS candidate must never be collapsed behind [same_as_shown]: {dyn_line}"
+        );
+    }
+
+    assert!(
+        res.trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_search_units:") && d.contains("deduped=")),
+        "search diagnostics must report deduped count: {:?}",
+        res.trace.diagnostics
+    );
+}
+
+#[test]
+fn commit_visible_pending_shown_rows_only_commits_complete_unclipped_rows() {
+    let make_payload = |tag: &str| super::ShownCandidateInfo {
+        content_sha256: format!("sha_{tag}"),
+        book_name: "book".to_string(),
+        unit_kind: "entity_facet".to_string(),
+        title: format!("title_{tag}"),
+        summary: format!("summary_{tag}"),
+        visibility: "visible",
+        is_dynamic: false,
+        is_truncated: false,
+    };
+
+    // Case 1: Global clip cuts inside row 2 (`remaining_obs_chars = 50`, `raw_obs_chars = 100`
+    // -> `clip_chars` keeps 49 verbatim chars + `…`). Row 1 ends at 49 (intact!), row 2 ends at
+    // 50 (last char replaced by `…`, NOT intact!), row 3 ends at 90 (dropped completely!).
+    let mut shown = HashMap::new();
+    super::commit_visible_pending_shown_rows(
+        vec![
+            super::PendingShownRow {
+                end_char_exclusive: 49,
+                unit_id: "u1".to_string(),
+                payload: make_payload("1"),
+            },
+            super::PendingShownRow {
+                end_char_exclusive: 50,
+                unit_id: "u2".to_string(),
+                payload: make_payload("2"),
+            },
+            super::PendingShownRow {
+                end_char_exclusive: 90,
+                unit_id: "u3".to_string(),
+                payload: make_payload("3"),
+            },
+        ],
+        100,
+        50,
+        &mut shown,
+    );
+    assert!(
+        shown.contains_key("u1"),
+        "intact row before clip must commit"
+    );
+    assert!(
+        !shown.contains_key("u2"),
+        "row whose trailing char was replaced by ellipsis must NOT commit"
+    );
+    assert!(
+        !shown.contains_key("u3"),
+        "dropped tail row after clip must NOT commit"
+    );
+
+    // Case 2: `remaining_obs_chars == 0` -> zero rows committed.
+    let mut shown_zero = HashMap::new();
+    super::commit_visible_pending_shown_rows(
+        vec![super::PendingShownRow {
+            end_char_exclusive: 20,
+            unit_id: "u1".to_string(),
+            payload: make_payload("1"),
+        }],
+        20,
+        0,
+        &mut shown_zero,
+    );
+    assert!(shown_zero.is_empty());
+
+    // Case 3: No clipping (`raw_obs_chars <= remaining_obs_chars`) -> all rows commit.
+    let mut shown_all = HashMap::new();
+    super::commit_visible_pending_shown_rows(
+        vec![
+            super::PendingShownRow {
+                end_char_exclusive: 49,
+                unit_id: "u1".to_string(),
+                payload: make_payload("1"),
+            },
+            super::PendingShownRow {
+                end_char_exclusive: 100,
+                unit_id: "u2".to_string(),
+                payload: make_payload("2"),
+            },
+        ],
+        100,
+        100,
+        &mut shown_all,
+    );
+    assert!(shown_all.contains_key("u1"));
+    assert!(shown_all.contains_key("u2"));
+}
+
+#[tokio::test]
+async fn overflow_capped_and_transcript_clipped_search_rows_never_falsely_dedup_on_next_step() {
+    let book = "dedup_clip_overflow_book";
+    let mut entries = Vec::new();
+
+    // Long reads compete with the trailing search results for the next call's input space.
+    for i in 1..=8_i64 {
+        let long_body = format!(
+            "大档案卷轴第{i}篇：{}（LONG_READ_VOL_{i}）",
+            format!("远古星港纪年表第{i}卷记载潮汐观测与灯塔维护记录。").repeat(120)
+        );
+        entries.push(make_entry(
+            book,
+            i,
+            &format!("大档案卷轴第{i}篇"),
+            &[&format!("大档案卷轴第{i}篇")],
+            &long_body,
+            false,
+            false,
+        ));
+    }
+
+    // 16 distinct searchable entries (`uid = 20..=35`: 8 matching `银霜锻炉` + 8 matching
+    // `玄铁印模`) so a single 2-query search returns 16 brand-new hits exceeding
+    // `MAX_AGENT_SEARCH_OBSERVATION_ROWS_PER_STEP = 12` (4 overflow rows dropped).
+    for i in 0..16_i64 {
+        let batch_term = if i < 8 {
+            "银霜锻炉"
+        } else {
+            "玄铁印模"
+        };
+        entries.push(make_entry(
+            book,
+            20 + i,
+            &format!("秘银刻印第{i:02}号"),
+            &[&format!("秘银刻印第{i:02}号")],
+            &format!(
+                "秘银刻印第{i:02}号归属于{batch_term}独立谱系 OVERFLOW_BODY_{i:02}，仅由专属工匠保管。"
+            ),
+            false,
+            false,
+        ));
+    }
+
+    // 1 distinct searchable entry (`uid = 50`) specifically searched in Step 1 alongside the 4
+    // long `read_unit_context` calls so its row is completely cut off by global `clip_chars`.
+    entries.push(make_entry(
+        book,
+        50,
+        "深海罗盘残页",
+        &["深海罗盘残页"],
+        "深海罗盘残页记载了北极星偏移校准法 CLIPPED_TARGET_MARKER_50，必须完整阅读后才可用。",
+        false,
+        false,
+    ));
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Part A: Per-step row cap (`.take(MAX_AGENT_SEARCH_OBSERVATION_ROWS_PER_STEP = 12)`).
+    // Step 1 searches `银霜锻炉` + `玄铁印模` (16 brand-new hits -> only 12 emitted, 4 overflow
+    // rows dropped). Step 2 searches BOTH a dropped overflow unit AND an already-emitted unit:
+    // - Dropped overflow unit MUST emit FULL body (never `[same_as_shown]`).
+    // - Already-emitted unit MUST dedup losslessly (`[same_as_shown; via=fts; vis=visible]`).
+    let mut overflow_uids = Vec::new();
+    for i in 0..16_i64 {
+        let uid = compiler_repo
+            .list_compiled_units_for_entries(&[(book.to_string(), 20 + i)])
+            .await
+            .unwrap()[0]
+            .unit_id
+            .clone();
+        overflow_uids.push((i, uid));
+    }
+    let overflow_uids_cap = overflow_uids.clone();
+    let overflow_step2_obs = Arc::new(std::sync::Mutex::new(String::new()));
+    let overflow_step3_obs = Arc::new(std::sync::Mutex::new(String::new()));
+    let overflow_step2_obs_cap = overflow_step2_obs.clone();
+    let overflow_step3_obs_cap = overflow_step3_obs.clone();
+    let dropped_idx_slot = Arc::new(std::sync::Mutex::new(None::<(i64, String)>));
+    let dropped_idx_cap = dropped_idx_slot.clone();
+    let emitted_idx_slot = Arc::new(std::sync::Mutex::new(None::<(i64, String)>));
+    let emitted_idx_cap = emitted_idx_slot.clone();
+
+    let llm_overflow = ScriptedAgentLlmClient::new(move |step, req| {
+        if step == 1 {
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": ["银霜锻炉", "玄铁印模"],
+                    "read_unit_context": []
+                }),
+                350,
+                30,
+            )
+        } else if step == 2 {
+            let obs1 = last_followup_user_text(req).to_string();
+            *overflow_step2_obs_cap.lock().unwrap() = obs1.clone();
+            let dropped = overflow_uids_cap
+                .iter()
+                .find(|(_, uid)| !obs1.contains(&format!("- {uid} |")))
+                .cloned()
+                .expect(
+                    "16 hits must drop 4 rows beyond MAX_AGENT_SEARCH_OBSERVATION_ROWS_PER_STEP=12",
+                );
+            let emitted = overflow_uids_cap
+                .iter()
+                .find(|(_, uid)| obs1.contains(&format!("- {uid} |")))
+                .cloned()
+                .expect("16 hits must emit 12 rows");
+            *dropped_idx_cap.lock().unwrap() = Some(dropped.clone());
+            *emitted_idx_cap.lock().unwrap() = Some(emitted.clone());
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": [
+                        format!("OVERFLOW_BODY_{:02}", dropped.0),
+                        format!("OVERFLOW_BODY_{:02}", emitted.0)
+                    ],
+                    "read_unit_context": []
+                }),
+                480,
+                30,
+            )
+        } else {
+            *overflow_step3_obs_cap.lock().unwrap() = last_followup_user_text(req).to_string();
+            let target_uid = dropped_idx_cap.lock().unwrap().clone().unwrap().1;
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [target_uid],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [],
+                    "synthesized_craft_and_rules": null
+                }),
+                600,
+                50,
+            )
+        }
+    });
+
+    service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "请问北境工坊有哪些未登记的档案？".to_string(),
+                token_budget: 6000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                agent_max_total_tokens: 16_000,
+                ..Default::default()
+            },
+            Some(&llm_overflow),
+        )
+        .await
+        .expect("overflow cap test succeeds");
+
+    let (dropped_idx, dropped_uid) = dropped_idx_slot.lock().unwrap().clone().unwrap();
+    let (_, emitted_uid) = emitted_idx_slot.lock().unwrap().clone().unwrap();
+    let obs2 = overflow_step3_obs.lock().unwrap().clone();
+    let dropped_line = obs2
+        .lines()
+        .find(|l| l.contains(&format!("- {dropped_uid} |")))
+        .unwrap_or_else(|| panic!("obs2 missing dropped overflow row:\n{obs2}"));
+    let emitted_line = obs2
+        .lines()
+        .find(|l| l.contains(&format!("- {emitted_uid} |")))
+        .unwrap_or_else(|| panic!("obs2 missing previously emitted row:\n{obs2}"));
+    assert!(
+        dropped_line.contains(&format!("OVERFLOW_BODY_{dropped_idx:02}"))
+            && !dropped_line.contains("[same_as_shown"),
+        "previously overflow-dropped unit must emit FULL body (never [same_as_shown]) on re-hit:\n{dropped_line}"
+    );
+    assert!(
+        emitted_line.contains("[same_as_shown; via=fts; vis=visible]"),
+        "previously emitted unit must dedup losslessly on re-hit:\n{emitted_line}"
+    );
+
+    // Part B: An expensive second step leaves too little budget for all four reads and
+    // the trailing search. Unseen rows must not count as delivered.
+    let mut read_uids = Vec::new();
+    for i in 1..=8_i64 {
+        let uid = compiler_repo
+            .list_compiled_units_for_entries(&[(book.to_string(), i)])
+            .await
+            .unwrap()[0]
+            .unit_id
+            .clone();
+        read_uids.push(uid);
+    }
+    let clipped_uid = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 50)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let r_uids_step1: Vec<String> = read_uids[..4].to_vec();
+    let r_uids_step2: Vec<String> = read_uids[4..8].to_vec();
+    let cu_for_finish = clipped_uid.clone();
+    let clip_obs2 = Arc::new(std::sync::Mutex::new(String::new()));
+    let clip_obs2_cap = clip_obs2.clone();
+    let llm_clip = ScriptedAgentLlmClient::new(move |step, req| {
+        if step == 1 {
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "read_unit_context": r_uids_step1,
+                    "search_units": []
+                }),
+                450,
+                35,
+            )
+        } else if step == 2 {
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "read_unit_context": r_uids_step2,
+                    "search_units": ["深海罗盘残页"]
+                }),
+                10_500,
+                35,
+            )
+        } else {
+            *clip_obs2_cap.lock().unwrap() = last_followup_user_text(req).to_string();
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [cu_for_finish],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [],
+                    "synthesized_craft_and_rules": null
+                }),
+                2200,
+                50,
+            )
+        }
+    });
+
+    service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "请翻阅大档案卷轴第1篇、大档案卷轴第2篇、大档案卷轴第3篇、大档案卷轴第4篇、大档案卷轴第5篇、大档案卷轴第6篇、大档案卷轴第7篇、大档案卷轴第8篇。".to_string(),
+                token_budget: 8000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                agent_max_total_tokens: 24_000,
+                ..Default::default()
+            },
+            Some(&llm_clip),
+        )
+        .await
+        .expect("global clip_chars boundary test succeeds");
+
+    let obs2_clipped = clip_obs2.lock().unwrap().clone();
+    assert!(
+        !obs2_clipped.is_empty() && !obs2_clipped.contains("CLIPPED_TARGET_MARKER_50"),
+        "fixture check: 4+4 long reads + search must clip tail row `CLIPPED_TARGET_MARKER_50`:\nlen={}",
+        obs2_clipped.chars().count()
+    );
+
+    // Part C: Direct pipeline verification of `execute_agent_search_units` + global `clip_chars`
+    // truncation via `commit_visible_pending_shown_rows`: when Step 1 search emits 2 rows and the
+    // global transcript cap clips row 2 (leaving row 1 completely intact and row 2 partially/fully
+    // clipped), a subsequent search hitting BOTH units MUST dedup row 1 (`[same_as_shown]`) and
+    // MUST emit the FULL body for clipped row 2 (NEVER `[same_as_shown]`)!
+    let req_c = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "请检查港口周边情况。".to_string(),
+        token_budget: 6000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        ..Default::default()
+    };
+    let book_names_c = ordered_unique_book_names(&req_c.scoped_books);
+    let book_scope_c = build_book_scope_by_name(&req_c.scoped_books);
+    let signals_c = build_query_signals(&req_c);
+    let mut trace_c = WorldCompilerTurnTrace::default();
+    let mut state_c = retrieve_and_score_candidates(
+        &service,
+        &req_c,
+        &book_names_c,
+        &book_scope_c,
+        &signals_c,
+        6000,
+        &mut trace_c,
+    )
+    .await
+    .unwrap()
+    .expect("retrieval state");
+    let mut searched_c = std::collections::HashSet::new();
+    let mut shown_c = HashMap::new();
+
+    let (obs_step1, _, pending_step1, _) = super::execute_agent_search_units(
+        &service,
+        &req_c,
+        &["OVERFLOW_BODY_00".to_string(), "深海罗盘残页".to_string()],
+        &book_names_c,
+        &book_scope_c,
+        &mut state_c,
+        &signals_c,
+        &mut searched_c,
+        &shown_c,
+        &mut trace_c,
+    )
+    .await;
+    assert_eq!(
+        pending_step1.len(),
+        2,
+        "expected 2 staged full rows from step 1 search:\n{obs_step1}"
+    );
+    let first_row = pending_step1[0].clone();
+    let second_row = pending_step1[1].clone();
+    assert!(second_row.end_char_exclusive > first_row.end_char_exclusive);
+
+    // Clip right after `first_row` so `first_row` survives verbatim (`first_row.end_char_exclusive
+    // <= remaining - 1`) while `second_row` is cut mid-line by `clip_chars`.
+    let clip_limit = first_row.end_char_exclusive + 5;
+    let raw_chars = obs_step1.chars().count();
+    assert!(clip_limit < raw_chars);
+    let delivered_obs1 = super::clip_chars(&obs_step1, clip_limit);
+    assert!(delivered_obs1.ends_with('…'));
+
+    super::commit_visible_pending_shown_rows(pending_step1, raw_chars, clip_limit, &mut shown_c);
+    assert!(
+        shown_c.contains_key(&first_row.unit_id),
+        "intact row 1 before clip must be committed"
+    );
+    assert!(
+        !shown_c.contains_key(&second_row.unit_id),
+        "clipped row 2 must NOT be committed into shown_candidates"
+    );
+
+    // Step 2 re-hits BOTH units using fresh query terms: row 1 dedups cleanly, while clipped
+    // row 2 MUST re-emit its FULL body (never `[same_as_shown]`)!
+    let (obs_step2, _, pending_step2, _) = super::execute_agent_search_units(
+        &service,
+        &req_c,
+        &["秘银刻印第00号".to_string(), "北极星偏移校准法".to_string()],
+        &book_names_c,
+        &book_scope_c,
+        &mut state_c,
+        &signals_c,
+        &mut searched_c,
+        &shown_c,
+        &mut trace_c,
+    )
+    .await;
+    let line_first = obs_step2
+        .lines()
+        .find(|l| l.contains(&format!("- {} |", first_row.unit_id)))
+        .unwrap_or_else(|| panic!("step 2 obs missing row 1:\n{obs_step2}"));
+    let line_second = obs_step2
+        .lines()
+        .find(|l| l.contains(&format!("- {} |", second_row.unit_id)))
+        .unwrap_or_else(|| panic!("step 2 obs missing row 2:\n{obs_step2}"));
+    assert!(
+        line_first.contains("[same_as_shown; via=fts; vis=visible]"),
+        "previously intact row 1 must dedup in step 2: {line_first}"
+    );
+    assert!(
+        !line_second.contains("[same_as_shown") && line_second.contains("CLIPPED_TARGET_MARKER_50"),
+        "previously clipped row 2 must re-emit full content (never [same_as_shown]): {line_second}"
+    );
+    assert_eq!(
+        pending_step2.len(),
+        1,
+        "only newly emitted full row 2 should stage a pending commit"
+    );
+}
+
+#[tokio::test]
+async fn empty_selection_conditional_non_trigger_preserves_only_sole_direct_non_ambiguous_source() {
+    let book = "sole_direct_non_trigger_book";
+    // 0 decoys -> hop1 ("银匕首") is non-ambiguous ExactKey sole candidate when user observes it.
+    let entries = build_shared_silver_dagger_reproducer_entries(book, 0);
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let hop1_uid = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let observe_req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我远远观察玻璃展柜里的银匕首，没有触碰它。".to_string(),
+        token_budget: 6000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        ..Default::default()
+    };
+
+    // 1. Positive (unsatisfied & unknown): exact replay of empty selections + empty rejections +
+    //    empty need_verbatim_spans + explicit valid `E1: unsatisfied|unknown` on sole non-ambiguous
+    //    current-user ExactKey source -> preserves ONLY the sole source, 0 downstream!
+    for status in ["unsatisfied", "unknown"] {
+        let status_owned = status.to_string();
+        let llm_empty_non_trigger = ScriptedAgentLlmClient::new(move |step, req| {
+            assert_eq!(step, 1);
+            assert!(req.user_prompt.contains("id=E1"));
+            assert!(!req.user_prompt.contains("AMBIGUOUS_KEY_QUARANTINED"));
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [
+                        { "edge_id": "E1", "status": status_owned, "reason": "仅远观未滴血" }
+                    ],
+                    "synthesized_craft_and_rules": null
+                }),
+                320,
+                55,
+            )
+        });
+        let res = service
+            .plan_world_context(&observe_req, Some(&llm_empty_non_trigger))
+            .await
+            .expect("empty selection non-trigger succeeds");
+        assert!(
+            res.brief.text.contains("HOP1_SILVER_DAGGER"),
+            "status={status}: sole non-ambiguous direct source must be preserved:\n{}",
+            res.brief.text
+        );
+        for downstream in [
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+            "2d6 + 意志 >= 9",
+            "红月狂化",
+        ] {
+            assert!(
+                !res.brief.text.contains(downstream),
+                "status={status}: downstream `{downstream}` must NOT be expanded:\n{}",
+                res.brief.text
+            );
+        }
+        assert!(
+            res.trace
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("conditional_non_trigger_sole_direct_source_preserved")),
+            "status={status}: expected preservation diagnostic: {:?}",
+            res.trace.diagnostics
+        );
+        assert_eq!(res.trace.conditional_edges_evaluated, 1);
+        assert_eq!(res.trace.conditional_edges_satisfied, 0);
+        if status == "unsatisfied" {
+            assert_eq!(res.trace.conditional_edges_unsatisfied, 1);
+        } else {
+            assert_eq!(res.trace.conditional_edges_unknown, 1);
+        }
+    }
+
+    // 2. Negative: explicitly rejected (`rejected_false_positives: [hop1]`) + `E1: unsatisfied`
+    //    MUST NOT resurrect the rejected source!
+    let h1_rej = hop1_uid.clone();
+    let llm_rejected = ScriptedAgentLlmClient::new(move |_step, _req| {
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [h1_rej],
+                "selected_world_facts": [],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unsatisfied", "reason": "明确拒绝" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            320,
+            55,
+        )
+    });
+    let res_rej = service
+        .plan_world_context(&observe_req, Some(&llm_rejected))
+        .await
+        .expect("explicit reject succeeds");
+    assert!(
+        !res_rej.brief.text.contains("HOP1_SILVER_DAGGER")
+            && !res_rej.brief.text.contains("HOP2_ECLIPSE_RITUAL"),
+        "explicitly rejected source must NEVER be resurrected:\n{}",
+        res_rej.brief.text
+    );
+
+    // 3. Negative: NO conditional edge decision (`conditional_edge_decisions: []`) + empty
+    //    selections MUST NOT inject the source!
+    let llm_no_decision = ScriptedAgentLlmClient::new(move |_step, _req| {
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [],
+                "synthesized_craft_and_rules": null
+            }),
+            320,
+            40,
+        )
+    });
+    let res_no_dec = service
+        .plan_world_context(&observe_req, Some(&llm_no_decision))
+        .await
+        .expect("empty decision succeeds");
+    assert!(
+        !res_no_dec.brief.text.contains("HOP1_SILVER_DAGGER"),
+        "must NOT inject source when Agent made no conditional decision:\n{}",
+        res_no_dec.brief.text
+    );
+
+    // 4. Negative: bad/unpresented ID in `selected_world_facts` OR conflicting duplicate
+    //    `conditional_edge_decisions` (`satisfied` vs `unsatisfied`) MUST NOT resurrect source!
+    for payload in [
+        serde_json::json!({
+            "action": "finish",
+            "rejected_false_positives": [],
+            "selected_world_facts": ["bad_book#999#u00:core"],
+            "selected_characters": [],
+            "selected_skills": [],
+            "selected_references": [],
+            "need_verbatim_spans": [],
+            "lookup_queries": [],
+            "conditional_edge_decisions": [
+                { "edge_id": "E1", "status": "unsatisfied", "reason": "坏ID测试" }
+            ],
+            "synthesized_craft_and_rules": null
+        }),
+        serde_json::json!({
+            "action": "finish",
+            "rejected_false_positives": [],
+            "selected_world_facts": [],
+            "selected_characters": [],
+            "selected_skills": [],
+            "selected_references": [],
+            "need_verbatim_spans": [],
+            "lookup_queries": [],
+            "conditional_edge_decisions": [
+                { "edge_id": "E1", "status": "satisfied", "reason": "冲突1" },
+                { "edge_id": "E1", "status": "unsatisfied", "reason": "冲突2" }
+            ],
+            "synthesized_craft_and_rules": null
+        }),
+    ] {
+        let p = payload.clone();
+        let llm_guard = ScriptedAgentLlmClient::new(move |_step, _req| ok_resp(p.clone(), 320, 50));
+        let res_guard = service
+            .plan_world_context(&observe_req, Some(&llm_guard))
+            .await
+            .expect("guard case succeeds");
+        assert!(
+            !res_guard.brief.text.contains("HOP1_SILVER_DAGGER"),
+            "bad ID or conflicting decisions must NOT resurrect source:\n{}",
+            res_guard.brief.text
+        );
+    }
+
+    // 5. Negative: multi-candidate turn (2 presented candidates: `银匕首` + `旧港口酒馆`) ->
+    //    source is NOT the sole candidate -> MUST NOT resurrect!
+    let multi_cand_req = PlannedWorldContextRequest {
+        user_input: "我在旧港口酒馆里远远看着银匕首。".to_string(),
+        ..observe_req.clone()
+    };
+    let llm_multi = ScriptedAgentLlmClient::new(move |_step, _req| {
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unsatisfied", "reason": "多候选场景" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            320,
+            50,
+        )
+    });
+    let res_multi = service
+        .plan_world_context(&multi_cand_req, Some(&llm_multi))
+        .await
+        .expect("multi candidate case succeeds");
+    assert!(
+        !res_multi.brief.text.contains("HOP1_SILVER_DAGGER")
+            && !res_multi.brief.text.contains("SIMPLE_TAVERN_FACT"),
+        "multi-candidate turn must NOT auto-preserve unselected source:\n{}",
+        res_multi.brief.text
+    );
+
+    // 6. Negative: history-only match (`matched_current_user_keys` empty; keyword only in prior
+    //    user turn) -> MUST NOT resurrect!
+    let history_only_req = PlannedWorldContextRequest {
+        chat_history: vec![
+            ("user".to_string(), "展柜里放着一柄银匕首。".to_string()),
+            ("assistant".to_string(), "你静静注视着展柜。".to_string()),
+        ],
+        user_input: "我转身继续往前走，没有再看展柜。".to_string(),
+        ..observe_req.clone()
+    };
+    let llm_hist = ScriptedAgentLlmClient::new(move |_step, _req| {
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unsatisfied", "reason": "仅历史提及" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            320,
+            50,
+        )
+    });
+    let res_hist = service
+        .plan_world_context(&history_only_req, Some(&llm_hist))
+        .await
+        .expect("history-only case succeeds");
+    assert!(
+        !res_hist.brief.text.contains("HOP1_SILVER_DAGGER"),
+        "history-only source without current-user ExactKey must NOT be resurrected:\n{}",
+        res_hist.brief.text
+    );
+
+    // 7. Negative: shared-keyword ambiguous source (4 `"银匕首"` decoys) + empty selections +
+    //    `E1: unsatisfied` -> MUST NOT resurrect ambiguous source!
+    let ambig_book = "ambig_non_trigger_book";
+    let ambig_entries = build_shared_silver_dagger_reproducer_entries(ambig_book, 4);
+    let ambig_info_repo = Arc::new(StubWorldInfoRepo::default());
+    ambig_info_repo.put_book(ambig_book, 1, ambig_entries).await;
+    let ambig_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let ambig_service = WorldCompilerService::new(ambig_info_repo, ambig_compiler_repo);
+    ambig_service
+        .compile_books(
+            &[ambig_book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let llm_ambig = ScriptedAgentLlmClient::new(move |_step, req| {
+        assert!(req.user_prompt.contains("AMBIGUOUS_KEY_QUARANTINED"));
+        assert!(req.user_prompt.contains("id=E1"));
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [
+                    { "edge_id": "E1", "status": "unsatisfied", "reason": "歧义未选源" }
+                ],
+                "synthesized_craft_and_rules": null
+            }),
+            320,
+            50,
+        )
+    });
+    let res_ambig = ambig_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, ambig_book.to_string())],
+                ..observe_req
+            },
+            Some(&llm_ambig),
+        )
+        .await
+        .expect("ambiguous empty non-trigger succeeds");
+    assert!(
+        !res_ambig.brief.text.contains("HOP1_SILVER_DAGGER")
+            && !res_ambig.brief.text.contains("HOP2_ECLIPSE_RITUAL")
+            && !res_ambig.brief.text.contains("保护公会的地契"),
+        "ambiguous source must NEVER be resurrected when unselected:\n{}",
+        res_ambig.brief.text
+    );
+}
+
+struct SilverDaggerFixture {
+    book: String,
+    service: WorldCompilerService,
+    hop1_uid: String,
+    hop2_uid: String,
+    tavern_uid: String,
+    first_decoy_uid: Option<String>,
+}
+
+impl SilverDaggerFixture {
+    async fn compile(book: &str, decoy_count: usize) -> Self {
+        Self::from_entries(
+            book,
+            build_shared_silver_dagger_reproducer_entries(book, decoy_count),
+        )
+        .await
+    }
+
+    async fn from_entries(
+        book: &str,
+        entries: Vec<tt_domain::models::world_info::WorldEntry>,
+    ) -> Self {
+        let has_decoy = entries.iter().any(|entry| entry.uid == 80);
+        let info_repo = Arc::new(StubWorldInfoRepo::default());
+        info_repo.put_book(book, 1, entries).await;
+        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+        service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    force_recompile: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        async fn first_unit_id(repo: &StubWorldCompilerRepo, book: &str, uid: i64) -> String {
+            repo.list_compiled_units_for_entries(&[(book.to_string(), uid)])
+                .await
+                .unwrap()[0]
+                .unit_id
+                .clone()
+        }
+
+        let hop1_uid = first_unit_id(&compiler_repo, book, 1).await;
+        let hop2_uid = first_unit_id(&compiler_repo, book, 2).await;
+        let tavern_uid = first_unit_id(&compiler_repo, book, 5).await;
+        let first_decoy_uid = if has_decoy {
+            Some(first_unit_id(&compiler_repo, book, 80).await)
+        } else {
+            None
+        };
+
+        Self {
+            book: book.to_string(),
+            service,
+            hop1_uid,
+            hop2_uid,
+            tavern_uid,
+            first_decoy_uid,
+        }
+    }
+
+    fn request(&self, user_input: &str) -> PlannedWorldContextRequest {
+        PlannedWorldContextRequest {
+            scoped_books: vec![(WorldBookScope::Character, self.book.clone())],
+            user_input: user_input.to_string(),
+            token_budget: 6000,
+            use_llm_reconstructor: true,
+            adaptive_retrieval_agent_enabled: true,
+            agent_max_steps: 3,
+            ..Default::default()
+        }
+    }
+}
+
+fn finish_with_related_sources(
+    related_sources: &[&str],
+    rejected_false_positives: &[&str],
+    selected_world_facts: &[&str],
+    edge_status: Option<&str>,
+) -> serde_json::Value {
+    let conditional_edge_decisions = match edge_status {
+        Some(status) => serde_json::json!([
+            { "edge_id": "E1", "status": status, "reason": "行为回归测试判定" }
+        ]),
+        None => serde_json::json!([]),
+    };
+    serde_json::json!({
+        "action": "finish",
+        "related_sources": related_sources,
+        "rejected_false_positives": rejected_false_positives,
+        "selected_world_facts": selected_world_facts,
+        "selected_characters": [],
+        "selected_skills": [],
+        "selected_references": [],
+        "need_verbatim_spans": [],
+        "lookup_queries": [],
+        "conditional_edge_decisions": conditional_edge_decisions,
+        "synthesized_craft_and_rules": null
+    })
+}
+
+#[tokio::test]
+async fn unbound_source_check_uses_only_the_directory_and_preserves_the_original_condition() {
+    let fx = SilverDaggerFixture::compile("编号核验", 4).await;
+    let mut req = fx.request("我远远观察玻璃展柜里的银匕首，没有触碰它。PRIVATE_UTTERANCE");
+    req.agent_max_steps = 2;
+    let source = fx.hop1_uid.clone();
+    let llm = ScriptedAgentLlmClient::new(move |step, request| {
+        if step == 1 {
+            return ok_resp(
+                finish_with_related_sources(
+                    &[&format!("[{source}]")],
+                    &[],
+                    &[],
+                    Some("unsatisfied"),
+                ),
+                600,
+                60,
+            );
+        }
+        assert_eq!(step, 2);
+        assert!(request.followup_messages.is_empty());
+        assert!(!request.user_prompt.contains("PRIVATE_UTTERANCE"));
+        assert!(!request.user_prompt.contains("HOP1_SILVER_DAGGER"));
+        let check: serde_json::Value = serde_json::from_str(&request.user_prompt).unwrap();
+        assert_eq!(check["directory"].as_array().unwrap().len(), 1);
+        let row = check["directory"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[1].as_str() == Some(source.as_str()))
+            .unwrap();
+        assert_eq!(
+            check["unresolved"]["related_sources"][0],
+            format!("[{source}]")
+        );
+        ok_resp(serde_json::json!({"related_sources":[row[0]]}), 250, 14)
+    });
+    let result = fx
+        .service
+        .plan_world_context(&req, Some(&llm))
+        .await
+        .unwrap();
+    assert_eq!(result.trace.agent_steps_used, 2);
+    assert_eq!(result.trace.reconstructor_prompt_tokens, 850);
+    assert_eq!(result.trace.reconstructor_completion_tokens, 74);
+    assert!(result.brief.text.contains("HOP1_SILVER_DAGGER"));
+    assert!(!result.brief.text.contains("HOP2_ECLIPSE_RITUAL"));
+    assert_eq!(result.trace.conditional_edges_unsatisfied, 1);
+}
+
+#[test]
+fn source_correction_cannot_rebind_duplicate_titles_or_unrelated_valid_numbers() {
+    use super::CandidateRef::Id;
+    let directory = [
+        (1, "甲#1#u00:core", "登记表".to_string()),
+        (2, "乙#1#u00:core", "登记表".to_string()),
+        (3, "甲#1#u01:lore", "旧事".to_string()),
+    ];
+    let claims = [
+        Id("登记表".into()),
+        Id("甲#1#u00".into()),
+        Id("未知#1#u01".into()),
+    ];
+    let allowed = super::confirmable_rows(&claims, &directory);
+    assert_eq!(allowed, std::collections::HashSet::from([1]));
+}
+
+#[tokio::test]
+async fn reference_check_never_guesses_retries_or_overrides_an_intentional_decision() {
+    let fx = SilverDaggerFixture::compile("编号边界", 0).await;
+    let req = fx.request("我远远观察玻璃展柜里的银匕首，没有触碰它。");
+    let unbound = format!("[{}]", fx.hop1_uid);
+    for (related, rejected, first_tokens, expected_calls) in [
+        (vec![], vec![], 500, 1),
+        (vec!["坏编号"], vec![fx.hop1_uid.as_str()], 500, 1),
+        (vec!["坏编号", fx.hop1_uid.as_str()], vec![], 500, 1),
+        (vec!["坏编号"], vec![], 500, 1),
+        (
+            vec![unbound.as_str()],
+            vec![],
+            req.agent_max_total_tokens - 80,
+            1,
+        ),
+        (vec![unbound.as_str()], vec![], 500, 2),
+    ] {
+        let selected = related.contains(&fx.hop1_uid.as_str());
+        let finish = finish_with_related_sources(&related, &rejected, &[], Some("unknown"));
+        let llm = ScriptedAgentLlmClient::new(move |step, _| match step {
+            1 => ok_resp(finish.clone(), first_tokens, 50),
+            2 => ok_resp(serde_json::json!({"related_sources":[99999]}), 260, 15),
+            _ => panic!("no further selection permitted"),
+        });
+        let result = fx
+            .service
+            .plan_world_context(&req, Some(&llm))
+            .await
+            .unwrap();
+        assert_eq!(result.trace.agent_steps_used, expected_calls);
+        assert_eq!(result.brief.text.contains("HOP1_SILVER_DAGGER"), selected);
+        assert!(!result.brief.text.contains("HOP2_ECLIPSE_RITUAL"));
+    }
+}
+
+#[tokio::test]
+async fn finish_related_sources_decouples_source_relevance_from_conditional_edges() {
+    let fx = SilverDaggerFixture::compile("related_sources_shared_book", 4).await;
+    let decoy0_uid = fx
+        .first_decoy_uid
+        .as_deref()
+        .expect("shared-key fixture includes decoy uid=80");
+    let glance_req = fx.request("我远远观察玻璃展柜里的银匕首，没有触碰它。");
+    let blood_req = fx.request("我划破指尖，把一滴血滴在银匕首的凹槽上。");
+
+    // 1. Shared-key ambiguous source reported ONLY via `related_sources` (all `selected_*` empty)
+    //    with `unsatisfied`/`unknown` -> retains ONLY the correct source, 0 downstream, 0 decoys.
+    for status in ["unsatisfied", "unknown"] {
+        let payload = finish_with_related_sources(&[fx.hop1_uid.as_str()], &[], &[], Some(status));
+        let llm = ScriptedAgentLlmClient::new(move |step, req| {
+            assert_eq!(step, 1);
+            assert!(req.user_prompt.contains("AMBIGUOUS_KEY_QUARANTINED"));
+            assert!(req.user_prompt.contains("id=E1"));
+            ok_resp(payload.clone(), 320, 60)
+        });
+        let res = fx
+            .service
+            .plan_world_context(&glance_req, Some(&llm))
+            .await
+            .expect("related_sources non-trigger succeeds");
+        assert!(
+            res.brief.text.contains("HOP1_SILVER_DAGGER"),
+            "status={status}: related_sources must auto-admit correct source without selected_*:\n{}",
+            res.brief.text
+        );
+        for excluded in [
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+            "2d6 + 意志 >= 9",
+            "红月狂化",
+            "保护公会的地契",
+        ] {
+            assert!(
+                !res.brief.text.contains(excluded),
+                "status={status}: `{excluded}` must not appear:\n{}",
+                res.brief.text
+            );
+        }
+        assert_eq!(res.trace.conditional_edges_evaluated, 1);
+        assert_eq!(res.trace.conditional_edges_satisfied, 0);
+        if status == "unsatisfied" {
+            assert_eq!(res.trace.conditional_edges_unsatisfied, 1);
+        } else {
+            assert_eq!(res.trace.conditional_edges_unknown, 1);
+        }
+    }
+
+    // 2. Shared-key source reported ONLY via `related_sources` + `E1: satisfied` -> full 4-hop
+    //    chain recall with 0 shared-key decoys.
+    let payload_sat =
+        finish_with_related_sources(&[fx.hop1_uid.as_str()], &[], &[], Some("satisfied"));
+    let llm_sat = ScriptedAgentLlmClient::new(move |step, _req| {
+        assert_eq!(step, 1);
+        ok_resp(payload_sat.clone(), 320, 65)
+    });
+    let res_sat = fx
+        .service
+        .plan_world_context(&blood_req, Some(&llm_sat))
+        .await
+        .expect("related_sources satisfied succeeds");
+    for marker in [
+        "HOP1_SILVER_DAGGER",
+        "HOP2_ECLIPSE_RITUAL",
+        "HOP3_CRIMSON_BLOODLINE",
+        "HOP4_AWAKENING_CHECK",
+        "红月狂化",
+    ] {
+        assert!(
+            res_sat.brief.text.contains(marker),
+            "related_sources + satisfied must recall 4-hop `{marker}`:\n{}",
+            res_sat.brief.text
+        );
+    }
+    assert!(
+        !res_sat.brief.text.contains("保护公会的地契"),
+        "shared-key decoys must not leak:\n{}",
+        res_sat.brief.text
+    );
+    assert_eq!(res_sat.trace.conditional_edges_satisfied, 1);
+
+    // 3. Explicit rejection conflict: `rejected_false_positives` overrides `related_sources`
+    //    across both `unsatisfied` and `satisfied` -> source excluded and 0 downstream expanded.
+    for status in ["unsatisfied", "satisfied"] {
+        let payload = finish_with_related_sources(
+            &[fx.hop1_uid.as_str()],
+            &[fx.hop1_uid.as_str()],
+            &[],
+            Some(status),
+        );
+        let llm = ScriptedAgentLlmClient::new(move |_step, _req| ok_resp(payload.clone(), 320, 60));
+        let res = fx
+            .service
+            .plan_world_context(&blood_req, Some(&llm))
+            .await
+            .expect("conflicting rejection succeeds cleanly");
+        for excluded in [
+            "HOP1_SILVER_DAGGER",
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+            "保护公会的地契",
+        ] {
+            assert!(
+                !res.brief.text.contains(excluded),
+                "status={status}: explicit rejection must override related_sources (`{excluded}`):\n{}",
+                res.brief.text
+            );
+        }
+        assert_eq!(res.trace.conditional_edges_satisfied, 0);
+    }
+
+    // 4. Empty `related_sources`, forged ID, or unrelated decoy + `E1: satisfied` -> `hop1` is
+    //    NOT selected, so downstream expansion MUST be blocked.
+    for (label, related) in [
+        ("empty", &[][..]),
+        ("forged_id", &["forged_book#999#u00:core"][..]),
+        ("unrelated_decoy", &[decoy0_uid][..]),
+    ] {
+        let payload = finish_with_related_sources(related, &[], &[], Some("satisfied"));
+        let llm = ScriptedAgentLlmClient::new(move |_step, _req| ok_resp(payload.clone(), 320, 60));
+        let res = fx
+            .service
+            .plan_world_context(&blood_req, Some(&llm))
+            .await
+            .expect("unselected shared source succeeds cleanly");
+        for excluded in [
+            "HOP1_SILVER_DAGGER",
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+        ] {
+            assert!(
+                !res.brief.text.contains(excluded),
+                "case={label}: unselected source must not admit or expand `{excluded}`:\n{}",
+                res.brief.text
+            );
+        }
+        if label != "unrelated_decoy" {
+            assert!(
+                !res.brief.text.contains("保护公会的地契"),
+                "case={label}: decoy must not leak:\n{}",
+                res.brief.text
+            );
+        }
+        assert_eq!(
+            res.trace.conditional_edges_satisfied, 0,
+            "case={label}: satisfied edge must be blocked without selected source"
+        );
+    }
+}
+
+#[tokio::test]
+async fn finish_related_sources_blocks_unselected_sole_and_rolls_back_tool_preexpansion() {
+    let sole_fx = SilverDaggerFixture::compile("related_sources_sole_book", 0).await;
+    let blood_req = sole_fx.request("我划破指尖，把一滴血滴在银匕首的凹槽上。");
+    let glance_req = sole_fx.request("我远远观察玻璃展柜里的银匕首，没有触碰它。");
+
+    // 1. Non-ambiguous sole candidate: once `related_sources` is present (`[]` or forged ID),
+    //    `E1: satisfied` alone is NOT proof of relevance -> 0 source and 0 downstream.
+    for (label, related) in [
+        ("empty", serde_json::json!([])),
+        ("null", serde_json::Value::Null),
+        ("forged_id", serde_json::json!(["forged_book#999#u00:core"])),
+    ] {
+        let mut payload = finish_with_related_sources(&[], &[], &[], Some("satisfied"));
+        payload["related_sources"] = related;
+        let llm = ScriptedAgentLlmClient::new(move |step, req| {
+            assert_eq!(step, 1);
+            assert!(!req.user_prompt.contains("AMBIGUOUS_KEY_QUARANTINED"));
+            assert!(req.user_prompt.contains("id=E1"));
+            ok_resp(payload.clone(), 320, 55)
+        });
+        let res = sole_fx
+            .service
+            .plan_world_context(&blood_req, Some(&llm))
+            .await
+            .expect("non-ambiguous unselected satisfied succeeds cleanly");
+        for excluded in [
+            "HOP1_SILVER_DAGGER",
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "HOP4_AWAKENING_CHECK",
+        ] {
+            assert!(
+                !res.brief.text.contains(excluded),
+                "sole case={label}: accessibility + satisfied must not admit `{excluded}`:\n{}",
+                res.brief.text
+            );
+        }
+        assert_eq!(res.trace.conditional_edges_satisfied, 0);
+    }
+
+    // 2. Non-ambiguous sole candidate with explicit `related_sources: []` + `E1: unsatisfied`
+    //    MUST NOT trigger legacy sole-source preservation (omitted field compatibility stays in
+    //    `empty_selection_conditional_non_trigger_preserves_only_sole_direct_non_ambiguous_source`).
+    let payload_empty_unsat = finish_with_related_sources(&[], &[], &[], Some("unsatisfied"));
+    let llm_empty_unsat = ScriptedAgentLlmClient::new(move |_step, _req| {
+        ok_resp(payload_empty_unsat.clone(), 320, 50)
+    });
+    let res_empty_unsat = sole_fx
+        .service
+        .plan_world_context(&glance_req, Some(&llm_empty_unsat))
+        .await
+        .expect("explicit empty related_sources unsatisfied succeeds");
+    for excluded in [
+        "HOP1_SILVER_DAGGER",
+        "HOP2_ECLIPSE_RITUAL",
+        "HOP3_CRIMSON_BLOODLINE",
+        "HOP4_AWAKENING_CHECK",
+    ] {
+        assert!(
+            !res_empty_unsat.brief.text.contains(excluded),
+            "explicit related_sources: [] must disable legacy sole fallback (`{excluded}`):\n{}",
+            res_empty_unsat.brief.text
+        );
+    }
+    assert_eq!(res_empty_unsat.trace.conditional_edges_evaluated, 1);
+    assert_eq!(res_empty_unsat.trace.conditional_edges_satisfied, 0);
+    assert_eq!(res_empty_unsat.trace.conditional_edges_unsatisfied, 1);
+
+    // 3. Non-ambiguous unrelated valid source (`tavern`) + `E1: satisfied` -> retains `tavern`,
+    //    blocks `hop1` and downstream `hop2..hop4`.
+    let tavern_and_dagger_req = sole_fx.request("我在旧港口酒馆里划破指尖，把血滴在桌上的银匕首。");
+    let payload_tavern =
+        finish_with_related_sources(&[sole_fx.tavern_uid.as_str()], &[], &[], Some("satisfied"));
+    let llm_tavern =
+        ScriptedAgentLlmClient::new(move |_step, _req| ok_resp(payload_tavern.clone(), 320, 55));
+    let res_tavern = sole_fx
+        .service
+        .plan_world_context(&tavern_and_dagger_req, Some(&llm_tavern))
+        .await
+        .expect("unrelated non-ambiguous source succeeds");
+    assert!(
+        res_tavern.brief.text.contains("SIMPLE_TAVERN_FACT"),
+        "selected unrelated source must be preserved:\n{}",
+        res_tavern.brief.text
+    );
+    for excluded in [
+        "HOP1_SILVER_DAGGER",
+        "HOP2_ECLIPSE_RITUAL",
+        "HOP3_CRIMSON_BLOODLINE",
+        "HOP4_AWAKENING_CHECK",
+    ] {
+        assert!(
+            !res_tavern.brief.text.contains(excluded),
+            "unrelated source selection must block `{excluded}`:\n{}",
+            res_tavern.brief.text
+        );
+    }
+    assert_eq!(res_tavern.trace.conditional_edges_satisfied, 0);
+
+    // 4. Speculative Step 1 `tool_call.approve_conditional_edges: ["E1"]` followed by Step 2
+    //    `finish` declaring `related_sources: []` (both clean empty slots and an attempt to keep
+    //    pre-expanded `hop2`) MUST roll back speculative descendants for BOTH non-ambiguous sole
+    //    (`decoy_count = 0`) and shared-key ambiguous (`decoy_count = 4`) sources.
+    let shared_fx = SilverDaggerFixture::compile("related_sources_rollback_shared", 4).await;
+    for (label, fx) in [("sole", &sole_fx), ("shared", &shared_fx)] {
+        let turn_req = fx.request("我划破指尖，把一滴血滴在银匕首的凹槽上。");
+        for smuggle_hop2 in [false, true] {
+            let selected_facts: Vec<&str> = if smuggle_hop2 {
+                vec![fx.hop2_uid.as_str()]
+            } else {
+                Vec::new()
+            };
+            let finish_payload = finish_with_related_sources(&[], &[], &selected_facts, None);
+            let llm = ScriptedAgentLlmClient::new(move |step, req| {
+                if step == 1 {
+                    assert!(req.user_prompt.contains("id=E1"));
+                    ok_resp(
+                        serde_json::json!({
+                            "action": "tool_call",
+                            "search_units": [],
+                            "read_unit_context": [],
+                            "approve_conditional_edges": ["E1"]
+                        }),
+                        320,
+                        30,
+                    )
+                } else {
+                    assert_eq!(step, 2);
+                    assert!(
+                        last_followup_user_text(req)
+                            .contains("APPROVED_CONDITIONAL_EXPANSION [E1]")
+                    );
+                    ok_resp(finish_payload.clone(), 410, 55)
+                }
+            });
+            let res = fx
+                .service
+                .plan_world_context(&turn_req, Some(&llm))
+                .await
+                .expect("tool pre-expansion rollback succeeds");
+            for excluded in [
+                "HOP1_SILVER_DAGGER",
+                "HOP2_ECLIPSE_RITUAL",
+                "HOP3_CRIMSON_BLOODLINE",
+                "HOP4_AWAKENING_CHECK",
+                "2d6 + 意志 >= 9",
+                "红月狂化",
+                "保护公会的地契",
+            ] {
+                assert!(
+                    !res.brief.text.contains(excluded),
+                    "rollback={label} smuggle_hop2={smuggle_hop2}: speculative descendant `{excluded}` must be rolled back:\n{}",
+                    res.brief.text
+                );
+            }
+            assert_eq!(
+                res.trace.conditional_edges_satisfied, 0,
+                "rollback={label} smuggle_hop2={smuggle_hop2}: satisfied counter must roll back to 0"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn independent_closure_activates_an_otherwise_untriggered_target() {
+    let book = "independent_ritual";
+    let mut entries = build_shared_silver_dagger_reproducer_entries(book, 0);
+    let tavern = entries.iter_mut().find(|entry| entry.uid == 5).unwrap();
+    tavern.content = "旧港口酒馆的地窖设有祭台。每当铜铃敲响时，祭台立刻唤醒赤月血脉。".into();
+    tavern.prevent_recursion = true;
+    let fx = SilverDaggerFixture::from_entries(book, entries).await;
+    let req = fx.request("我把鲜血滴在银匕首的凹槽上，旧港口酒馆的铜铃仍然安静。");
+    let dagger = fx.hop1_uid.clone();
+    let tavern = fx.tavern_uid.clone();
+    let llm = ScriptedAgentLlmClient::new(move |_, request| {
+        let edge_for = |source: &str| {
+            request
+                .user_prompt
+                .lines()
+                .find(|line| line.contains(&format!("source={source}")))
+                .and_then(|line| line.split_once("id="))
+                .and_then(|(_, tail)| tail.split_whitespace().next())
+                .expect("both conditional paths must be presented")
+        };
+        ok_resp(
+            serde_json::json!({
+                "action":"finish", "related_sources":[dagger, tavern],
+                "conditional_edge_decisions":[
+                    {"edge_id":edge_for(&tavern),"status":"unsatisfied"},
+                    {"edge_id":edge_for(&dagger),"status":"satisfied"}
+                ]
+            }),
+            340,
+            75,
+        )
+    });
+    let res = fx
+        .service
+        .plan_world_context(&req, Some(&llm))
+        .await
+        .unwrap();
+    assert_eq!(res.trace.conditional_edges_unsatisfied, 1);
+    assert_eq!(res.trace.conditional_edges_satisfied, 1);
+    assert!(res.brief.text.contains("HOP2_ECLIPSE_RITUAL"));
+    assert!(
+        res.admitted_entry_keys.contains(&(book.to_owned(), 3)),
+        "{}",
+        res.brief.text
+    );
+    assert!(!res.brief.text.contains("仅供参考"));
+}
+
+fn finish_with_lookup(
+    related: &[&str],
+    rejected: &[&str],
+    edge_status: Option<&str>,
+) -> serde_json::Value {
+    let mut payload = finish_with_related_sources(related, rejected, &[], edge_status);
+    payload["lookup_queries"] = serde_json::json!(["月蚀仪式"]);
+    payload
+}
+
+#[tokio::test]
+async fn finish_lookup_queries_gates_untriggered_conditional_target_to_reference_notes() {
+    const CHAIN_AND_DECOY: &[&str] = &[
+        "HOP1_SILVER_DAGGER",
+        "HOP2_ECLIPSE_RITUAL",
+        "HOP3_CRIMSON_BLOODLINE",
+        "HOP4_AWAKENING_CHECK",
+        "保护公会的地契",
+    ];
+    let fx = SilverDaggerFixture::compile("related_sources_lookup_gate_book", 4).await;
+    let h1 = fx.hop1_uid.as_str();
+    let glance_req = fx.request("我远远观察玻璃展柜里的银匕首，没有触碰它。");
+    let blood_req = fx.request("我划破指尖，把一滴血滴在银匕首的凹槽上。");
+    let hop2_key = (fx.book.clone(), 2);
+
+    let assert_all_blocked = |label: &str, text: &str, admitted: &[(String, i64)], sat: usize| {
+        assert!(
+            CHAIN_AND_DECOY.iter().all(|&m| !text.contains(m)),
+            "{label}: leaked into brief:\n{text}"
+        );
+        assert!(!admitted.contains(&hop2_key) && sat == 0, "{label}");
+    };
+
+    // 1. Authorized source + `E1: unsatisfied|unknown` + `lookup_queries: ["月蚀仪式"]` ->
+    //    HOP1 active/admitted; HOP2 ONLY in `<reference_notes>` ("仅供参考"+"未触发"), not admitted, no HOP3/4.
+    for status in ["unsatisfied", "unknown"] {
+        let p = finish_with_lookup(&[h1], &[], Some(status));
+        let llm = ScriptedAgentLlmClient::new(move |_, _| ok_resp(p.clone(), 320, 65));
+        let res = fx
+            .service
+            .plan_world_context(&glance_req, Some(&llm))
+            .await
+            .unwrap();
+        let ref_start = res
+            .brief
+            .text
+            .find("<reference_notes>")
+            .expect("<reference_notes>");
+        let ref_end = res
+            .brief
+            .text
+            .find("</reference_notes>")
+            .expect("</reference_notes>");
+        let (active, refs) = (
+            &res.brief.text[..ref_start],
+            &res.brief.text[ref_start..ref_end],
+        );
+        assert!(active.contains("HOP1_SILVER_DAGGER") && !active.contains("HOP2_ECLIPSE_RITUAL"));
+        assert!(
+            refs.contains("HOP2_ECLIPSE_RITUAL")
+                && refs.contains("仅供参考")
+                && refs.contains("未触发")
+        );
+        assert!(res.admitted_entry_keys.contains(&(fx.book.clone(), 1)));
+        assert!(!res.admitted_entry_keys.contains(&hop2_key));
+        assert!(
+            [
+                "HOP3_CRIMSON_BLOODLINE",
+                "HOP4_AWAKENING_CHECK",
+                "2d6 + 意志 >= 9",
+                "红月狂化",
+                "保护公会的地契"
+            ]
+            .iter()
+            .all(|&m| !res.brief.text.contains(m))
+        );
+    }
+
+    // An omitted decision or conflicting answers cannot grant access via lookup.
+    for conflict in [false, true] {
+        let mut payload = finish_with_lookup(&[h1], &[], None);
+        if conflict {
+            payload["conditional_edge_decisions"] = serde_json::json!([
+                {"edge_id":"E1","status":"satisfied"},
+                {"edge_id":"E1","status":"unsatisfied"}
+            ]);
+        }
+        let llm = ScriptedAgentLlmClient::new(move |_, _| ok_resp(payload.clone(), 320, 65));
+        let res = fx
+            .service
+            .plan_world_context(&glance_req, Some(&llm))
+            .await
+            .unwrap();
+        assert!(res.brief.text.contains("HOP1_SILVER_DAGGER"));
+        assert!(!res.brief.text.contains("HOP2_ECLIPSE_RITUAL"));
+        assert!(!res.admitted_entry_keys.contains(&hop2_key));
+    }
+
+    // 2. Authorized source + `E1: satisfied` + `lookup_queries: ["月蚀仪式"]` -> normal 4-hop recall.
+    let p_sat = finish_with_lookup(&[h1], &[], Some("satisfied"));
+    let llm_sat = ScriptedAgentLlmClient::new(move |_, _| ok_resp(p_sat.clone(), 320, 65));
+    let res_sat = fx
+        .service
+        .plan_world_context(&blood_req, Some(&llm_sat))
+        .await
+        .unwrap();
+    assert!(
+        CHAIN_AND_DECOY[..4]
+            .iter()
+            .all(|&m| res_sat.brief.text.contains(m))
+    );
+    assert!((1..=4).all(|uid| {
+        res_sat
+            .admitted_entry_keys
+            .contains(&(fx.book.clone(), uid))
+    }));
+    assert!(
+        !res_sat.brief.text.contains("保护公会的地契") && !res_sat.brief.text.contains("未触发")
+    );
+
+    // 3. Unselected or explicitly rejected source + `lookup_queries: ["月蚀仪式"]` -> HOP2 blocked.
+    for (label, related, rejected, status) in [
+        ("unselected_unsat", &[][..], &[][..], Some("unsatisfied")),
+        ("unselected_sat", &[][..], &[][..], Some("satisfied")),
+        ("rejected_unsat", &[h1][..], &[h1][..], Some("unsatisfied")),
+        ("rejected_sat", &[h1][..], &[h1][..], Some("satisfied")),
+    ] {
+        let p = finish_with_lookup(related, rejected, status);
+        let llm = ScriptedAgentLlmClient::new(move |_, _| ok_resp(p.clone(), 320, 60));
+        let res = fx
+            .service
+            .plan_world_context(&blood_req, Some(&llm))
+            .await
+            .unwrap();
+        assert_all_blocked(
+            label,
+            &res.brief.text,
+            &res.admitted_entry_keys,
+            res.trace.conditional_edges_satisfied,
+        );
+    }
+
+    // 4. Step 1 tool pre-expansion revoked on Step 2 `finish` + `lookup_queries: ["月蚀仪式"]` -> rollback.
+    for (label, related, rejected) in [
+        ("revoked_unselected", &[][..], &[][..]),
+        ("revoked_rejected", &[h1][..], &[h1][..]),
+    ] {
+        let p_fin = finish_with_lookup(related, rejected, None);
+        let llm = ScriptedAgentLlmClient::new(move |step, req| {
+            if step == 1 {
+                ok_resp(
+                    serde_json::json!({ "action": "tool_call", "search_units": [], "read_unit_context": [], "approve_conditional_edges": ["E1"] }),
+                    320,
+                    30,
+                )
+            } else {
+                assert!(
+                    last_followup_user_text(req).contains("APPROVED_CONDITIONAL_EXPANSION [E1]")
+                );
+                ok_resp(p_fin.clone(), 410, 55)
+            }
+        });
+        let res = fx
+            .service
+            .plan_world_context(&blood_req, Some(&llm))
+            .await
+            .unwrap();
+        assert_all_blocked(
+            label,
+            &res.brief.text,
+            &res.admitted_entry_keys,
+            res.trace.conditional_edges_satisfied,
+        );
+    }
+}
+
+#[test]
+fn turn_memory_store_enforces_bounded_lru_and_rejects_stale_concurrent_late_commits() {
+    use super::super::session_memory::{
+        MAX_SESSION_SNAPSHOTS, RenderedPrefixSnapshot, TurnMemoryLookupOutcome, TurnMemoryStore,
+        build_pending_turn_memory_commit, compute_turn_history_digests,
+    };
+    use crate::services::world_compiler_service::planner::TurnContinuityMode;
+
+    let active = |unit_id: String| super::super::session_memory::ActiveStaticUnit {
+        unit_id,
+        ..Default::default()
+    };
+    let mut store = TurnMemoryStore::new(MAX_SESSION_SNAPSHOTS);
+    // Insert MAX + 2 distinct sessions -> bounded cap strictly enforced via LRU eviction.
+    for i in 0..(MAX_SESSION_SNAPSHOTS + 2) {
+        let seq = store.allocate_turn_start_seq();
+        let digests = compute_turn_history_digests(&[], &format!("u-{i}"));
+        let committed = store.commit(build_pending_turn_memory_commit(
+            format!("sess-{i}"),
+            seq,
+            digests.turn_len,
+            digests.turn_end_digest,
+            "fp-v1".to_string(),
+            RenderedPrefixSnapshot::default(),
+            vec![active(format!("unit-{i}"))],
+        ));
+        assert!(committed);
+    }
+    let snap = store.snapshot();
+    assert_eq!(snap.active_sessions, MAX_SESSION_SNAPSHOTS);
+    assert_eq!(snap.evictions, 2);
+
+    // Concurrent late-return protection: Turn A starts at seq_a, Turn B starts at seq_b > seq_a
+    // and commits first; slow Turn A finishing late MUST be rejected without overwriting Turn B.
+    let seq_a = store.allocate_turn_start_seq();
+    let seq_b = store.allocate_turn_start_seq();
+    let digests_a = compute_turn_history_digests(&[], "turn-1");
+    let hist_b = vec![
+        ("user".to_string(), "turn-1".to_string()),
+        ("assistant".to_string(), "reply-1".to_string()),
+    ];
+    let digests_b = compute_turn_history_digests(&hist_b, "turn-2");
+
+    assert!(store.commit(build_pending_turn_memory_commit(
+        "race-sess".to_string(),
+        seq_b,
+        digests_b.turn_len,
+        digests_b.turn_end_digest.clone(),
+        "fp-v1".to_string(),
+        RenderedPrefixSnapshot::default(),
+        vec![active("unit-b".into())],
+    )));
+    assert!(
+        !store.commit(build_pending_turn_memory_commit(
+            "race-sess".to_string(),
+            seq_a,
+            digests_a.turn_len,
+            digests_a.turn_end_digest.clone(),
+            "fp-v1".to_string(),
+            RenderedPrefixSnapshot::default(),
+            vec![active("unit-a".into())],
+        )),
+        "older concurrent start_seq finishing late must be rejected"
+    );
+    assert_eq!(store.snapshot().stale_commit_rejections, 1);
+
+    // Older concurrent Turn A attempting lookup after Turn B already committed MUST miss as
+    // `stale_turn` rather than mistaking newer Turn B as its predecessor.
+    assert!(matches!(
+        store.lookup_for_turn(
+            "race-sess",
+            seq_a,
+            &digests_a,
+            "fp-v1",
+            TurnContinuityMode::Normal
+        ),
+        TurnMemoryLookupOutcome::Miss("stale_turn")
+    ));
+
+    // Turn 3 following Turn 2 MUST still see Turn B (`unit-b`), not stale Turn A.
+    let seq_c = store.allocate_turn_start_seq();
+    let hist_c = vec![
+        ("user".to_string(), "turn-1".to_string()),
+        ("assistant".to_string(), "reply-1".to_string()),
+        ("user".to_string(), "turn-2".to_string()),
+        ("assistant".to_string(), "reply-2".to_string()),
+    ];
+    let digests_c = compute_turn_history_digests(&hist_c, "turn-3");
+    match store.lookup_for_turn(
+        "race-sess",
+        seq_c,
+        &digests_c,
+        "fp-v1",
+        TurnContinuityMode::Normal,
+    ) {
+        TurnMemoryLookupOutcome::Hit(hit) => {
+            assert_eq!(hit.active_static_units.len(), 1);
+            assert_eq!(hit.active_static_units[0].unit_id, "unit-b");
+        }
+        other => panic!("expected Hit against Turn B, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn early_ticket_prevents_slow_async_turn_a_from_overwriting_newer_turn_b() {
+    use crate::services::world_compiler_service::TurnSessionContext;
+    use tokio::sync::Notify;
+
+    struct GatedRouteLlmClient {
+        entered_route: Arc<Notify>,
+        release_route: Arc<Notify>,
+        selected_unit_id: String,
+    }
+
+    #[async_trait::async_trait]
+    impl WorldCompilerLlmClient for GatedRouteLlmClient {
+        async fn complete(
+            &self,
+            _request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [self.selected_unit_id],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [],
+                    "synthesized_craft_and_rules": null
+                }),
+                600,
+                50,
+            )
+        }
+
+        async fn route_identity(&self) -> String {
+            self.entered_route.notify_one();
+            self.release_route.notified().await;
+            "shared-concurrent-route".to_string()
+        }
+    }
+
+    struct NamedRouteLlmClient {
+        route: String,
+        selected_unit_id: String,
+    }
+
+    #[async_trait::async_trait]
+    impl WorldCompilerLlmClient for NamedRouteLlmClient {
+        async fn complete(
+            &self,
+            _request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [self.selected_unit_id],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [],
+                    "synthesized_craft_and_rules": null
+                }),
+                600,
+                50,
+            )
+        }
+
+        async fn route_identity(&self) -> String {
+            self.route.clone()
+        }
+    }
+
+    let book = "concurrent_early_ticket_book";
+    // Make entries long enough (COMPRESSED) + conditional so the production local sufficiency
+    // gate genuinely invokes the adaptive Retrieval Agent on Turns A, B, and C without altering
+    // any production skip logic.
+    let e_a = make_entry(
+        book,
+        1,
+        "星港灯塔",
+        &["星港灯塔"],
+        &format!(
+            "星港灯塔伫立在黑潮礁石顶端，每当灯塔点亮赤红信号灯时，立刻唤醒雾海引航阵（TICKET_A_FACT）。{}",
+            "礁石基座铭刻着历代灯塔守望者的潮汐航路志与补给账目。".repeat(35)
+        ),
+        false,
+        false,
+    );
+    let e_a_dep = make_entry(
+        book,
+        2,
+        "雾海引航阵",
+        &["雾海引航阵"],
+        "雾海引航阵：灯塔赤红信号激活的远海结界，驱散百里浓雾（TICKET_A_DEP）。",
+        false,
+        false,
+    );
+    let e_b = make_entry(
+        book,
+        3,
+        "潮汐钟楼",
+        &["潮汐钟楼"],
+        &format!(
+            "潮汐钟楼矗立在旧港防波堤，每当大潮敲响青铜钟时，立刻唤醒港湾潮汐锁（TICKET_B_FACT）。{}",
+            "青铜钟楼内壁记录着百年来商船靠泊闸门与水位警戒刻度。".repeat(35)
+        ),
+        false,
+        false,
+    );
+    let e_b_dep = make_entry(
+        book,
+        4,
+        "港湾潮汐锁",
+        &["港湾潮汐锁"],
+        "港湾潮汐锁：大潮钟声触发的水闸符阵，封闭内港暗流（TICKET_B_DEP）。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo
+        .put_book(book, 1, vec![e_a, e_a_dep, e_b, e_b_dep])
+        .await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = Arc::new(WorldCompilerService::new(info_repo, compiler_repo.clone()));
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u_a = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u_b = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 3)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let session = TurnSessionContext {
+        workspace_id: "character:chat-early-ticket".to_string(),
+        chat_target_id: "char:Alice:chat-early-ticket.jsonl".to_string(),
+        speaker_id: "Alice".to_string(),
+        cache_scope_suffix: None,
+    };
+
+    let entered_route = Arc::new(Notify::new());
+    let release_route = Arc::new(Notify::new());
+    let llm_a = Arc::new(GatedRouteLlmClient {
+        entered_route: entered_route.clone(),
+        release_route: release_route.clone(),
+        selected_unit_id: u_a.clone(),
+    });
+    let req_a = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        chat_history: Vec::new(),
+        user_input: "我望向星港灯塔。".to_string(),
+        token_budget: 6000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        session_context: Some(session.clone()),
+        ..Default::default()
+    };
+
+    // Spawn earlier Turn A: acquires ticket=1 synchronously BEFORE any `.await`, then pauses inside
+    // `route_identity().await` (simulating slow async retrieval / route resolution).
+    let svc_a = service.clone();
+    let handle_a =
+        tokio::spawn(async move { svc_a.plan_world_context(&req_a, Some(llm_a.as_ref())).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_route.notified())
+        .await
+        .expect("Turn A must invoke adaptive agent and reach route_identity().await");
+
+    // Newer Turn B enters AFTER Turn A, acquires ticket=2, completes quickly, and commits first.
+    let llm_b = NamedRouteLlmClient {
+        route: "shared-concurrent-route".to_string(),
+        selected_unit_id: u_b.clone(),
+    };
+    let res_b = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                chat_history: vec![
+                    ("user".to_string(), "我望向星港灯塔。".to_string()),
+                    ("assistant".to_string(), "灯塔亮起白光。".to_string()),
+                ],
+                user_input: "我走近潮汐钟楼。".to_string(),
+                token_budget: 6000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                session_context: Some(session.clone()),
+                ..Default::default()
+            },
+            Some(&llm_b),
+        )
+        .await
+        .expect("Turn B succeeds");
+    assert!(!res_b.trace.turn_memory_hit);
+    assert_eq!(res_b.trace.agent_steps_used, 1);
+    assert_eq!(service.turn_memory_diagnostics_snapshot().commits, 1);
+
+    // Release slow Turn A: because its ticket was pre-allocated BEFORE retrieval/route_identity,
+    // its lookup sees `stale_turn` AND its late commit is strictly rejected.
+    release_route.notify_one();
+    let res_a = tokio::time::timeout(std::time::Duration::from_secs(5), handle_a)
+        .await
+        .expect("Turn A must finish promptly after release_route")
+        .expect("Turn A task joins")
+        .expect("Turn A succeeds");
+    assert!(!res_a.trace.turn_memory_hit);
+    assert!(
+        res_a
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("planner turn_memory: status=miss reason=stale_turn")),
+        "Turn A waking after Turn B committed must report stale_turn: {:?}",
+        res_a.trace.diagnostics
+    );
+    let snap = service.turn_memory_diagnostics_snapshot();
+    assert_eq!(snap.commits, 1, "late Turn A must NOT overwrite Turn B");
+    assert_eq!(snap.stale_commit_rejections, 1);
+
+    // Turn C following Turn B MUST still hit Turn B's snapshot.
+    let res_c = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                chat_history: vec![
+                    ("user".to_string(), "我望向星港灯塔。".to_string()),
+                    ("assistant".to_string(), "灯塔亮起白光。".to_string()),
+                    ("user".to_string(), "我走近潮汐钟楼。".to_string()),
+                    ("assistant".to_string(), "青铜钟响起三声。".to_string()),
+                ],
+                user_input: "我仰望潮汐钟楼的刻度。".to_string(),
+                token_budget: 6000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                session_context: Some(session),
+                ..Default::default()
+            },
+            Some(&llm_b),
+        )
+        .await
+        .expect("Turn C succeeds");
+    assert!(
+        res_c.trace.turn_memory_hit,
+        "Turn C following Turn B must hit preserved Turn B snapshot: {:?}",
+        res_c.trace.diagnostics
+    );
+    assert_eq!(res_c.trace.turn_memory_scene_hint_units, 1);
+}
+
+#[tokio::test]
+async fn cross_turn_memory_preserves_stable_order_live_ranks_and_drops_scene_hint_under_tight_budget()
+ {
+    use crate::services::world_compiler_service::TurnSessionContext;
+
+    let book = "cross_turn_order_budget_book";
+    let e_a = make_entry(
+        book,
+        1,
+        "银月圣坛",
+        &["银月圣坛"],
+        &format!(
+            "银月圣坛坐落于白塔之巅，记载星月潮汐仪轨（ORDER_A_MARKER）。{}",
+            "星尘铭文在满月时显现古老刻度。".repeat(35)
+        ),
+        false,
+        false,
+    );
+    let e_b = make_entry(
+        book,
+        2,
+        "暗夜编年史",
+        &["暗夜编年史"],
+        &format!(
+            "暗夜编年史详述守夜人历代司仪名录（ORDER_B_MARKER）。{}",
+            "黑曜石碑刻满古代海港纪年。".repeat(35)
+        ),
+        false,
+        false,
+    );
+    let e_c = make_entry(
+        book,
+        3,
+        "雾港铁桥",
+        &["雾港铁桥"],
+        "雾港铁桥横跨北岸海峡，桥墩刻有商船通行令（ORDER_C_MARKER）。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, vec![e_a, e_b, e_c]).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u_a = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u_b = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u_c = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 3)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let session = TurnSessionContext {
+        workspace_id: "character:chat-order-budget".to_string(),
+        chat_target_id: "char:Alice:chat-order-budget.jsonl".to_string(),
+        speaker_id: "Alice".to_string(),
+        cache_scope_suffix: None,
+    };
+
+    // Turn 1: mentions `银月圣坛` and `暗夜编年史` -> establishes order `[u_a, u_b]` and commits.
+    let t1_prompt_cap = Arc::new(std::sync::Mutex::new(String::new()));
+    let t1_cap = t1_prompt_cap.clone();
+    let ua1 = u_a.clone();
+    let ub1 = u_b.clone();
+    let llm_t1 = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        *t1_cap.lock().unwrap() = req.user_prompt.clone();
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [ua1, ub1],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [],
+                "synthesized_craft_and_rules": null
+            }),
+            900,
+            60,
+        )
+    });
+    let res_t1 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "我登上银月圣坛并翻阅暗夜编年史。".to_string(),
+                token_budget: 6000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                session_context: Some(session.clone()),
+                ..Default::default()
+            },
+            Some(&llm_t1),
+        )
+        .await
+        .expect("Turn 1 succeeds");
+    assert!(!res_t1.trace.turn_memory_hit);
+    let t1_prompt = t1_prompt_cap.lock().unwrap().clone();
+    let t1_first_id = t1_prompt
+        .lines()
+        .find_map(|l| {
+            let rest = l.strip_prefix('[')?;
+            let (id, tail) = rest.split_once("] #1 ")?;
+            (!tail.is_empty()).then(|| id.to_string())
+        })
+        .expect("#1 line in Turn 1");
+    let t1_second_id = t1_prompt
+        .lines()
+        .find_map(|l| {
+            let rest = l.strip_prefix('[')?;
+            let (id, tail) = rest.split_once("] #2 ")?;
+            (!tail.is_empty()).then(|| id.to_string())
+        })
+        .expect("#2 line in Turn 1");
+
+    // Turn 2: adds new candidate `雾港铁桥` (`u_c`) alongside `u_a` & `u_b`, with tight
+    // `agent_max_total_tokens` (2_000) so `PREV_SCENE_HINT` MUST be dropped cleanly under tight
+    // budget while Turn 2 STILL preserves Turn 1's `[#1, #2]` stable order + live `rank=` + `#3`
+    // for new candidate `u_c`!
+    let t2_prompt_cap = Arc::new(std::sync::Mutex::new(String::new()));
+    let t2_cap = t2_prompt_cap.clone();
+    let ua2 = u_a.clone();
+    let ub2 = u_b.clone();
+    let uc2 = u_c.clone();
+    let llm_t2 = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        *t2_cap.lock().unwrap() = req.user_prompt.clone();
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [ua2, ub2, uc2],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [],
+                "synthesized_craft_and_rules": null
+            }),
+            1100,
+            60,
+        )
+    });
+    let res_t2 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                chat_history: vec![
+                    (
+                        "user".to_string(),
+                        "我登上银月圣坛并翻阅暗夜编年史。".to_string(),
+                    ),
+                    (
+                        "assistant".to_string(),
+                        "你记录下星象与古卷内容。".to_string(),
+                    ),
+                ],
+                user_input: format!(
+                    "我带着暗夜编年史从银月圣坛走上雾港铁桥，顺便核对这份长摘要：{}",
+                    "潮汐表与海港纪年编号清单。".repeat(32)
+                ),
+                token_budget: 6000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                agent_max_total_tokens: 2_000,
+                session_context: Some(session),
+                ..Default::default()
+            },
+            Some(&llm_t2),
+        )
+        .await
+        .expect("Turn 2 under tight budget succeeds");
+
+    let t2_prompt = t2_prompt_cap.lock().unwrap().clone();
+    assert!(res_t2.trace.turn_memory_hit);
+    assert_eq!(
+        res_t2.trace.turn_memory_scene_hint_units, 0,
+        "tight budget must drop PREV_SCENE_HINT instead of crowding out turn budget"
+    );
+    assert!(
+        !t2_prompt.contains("PREV_SCENE_HINT"),
+        "tight budget prompt must not contain PREV_SCENE_HINT:\n{t2_prompt}"
+    );
+    assert!(
+        res_t2
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("memory_dropped_budget=true")),
+        "expected memory_dropped_budget=true diagnostic: {:?}",
+        res_t2.trace.diagnostics
+    );
+    assert_eq!(
+        service.turn_memory_diagnostics_snapshot().budget_hint_drops,
+        1
+    );
+
+    // Verify Turn 1's `[#1, #2]` stable order is preserved on Turn 2, new candidate `u_c` is
+    // appended after them, candidate lines stay pure without volatile `| rank=` breaking prefix,
+    // and any rank reordering is emitted in dynamic tail `CURRENT_RANK_ORDER:` AFTER `USER:`!
+    let t2_line1 = t2_prompt
+        .lines()
+        .find(|l| l.starts_with('[') && l.contains("] #1 "))
+        .expect("Turn 2 #1 line");
+    let t2_line2 = t2_prompt
+        .lines()
+        .find(|l| l.starts_with('[') && l.contains("] #2 "))
+        .expect("Turn 2 #2 line");
+    let t2_line3 = t2_prompt
+        .lines()
+        .find(|l| l.starts_with('[') && l.contains("] #3 "))
+        .expect("Turn 2 #3 line");
+    assert!(t2_line1.contains(&t1_first_id) && !t2_line1.contains("| rank="));
+    assert!(t2_line2.contains(&t1_second_id) && !t2_line2.contains("| rank="));
+    assert!(t2_line3.contains(&u_c) && !t2_line3.contains("| rank="));
+    if let Some(rank_pos) = t2_prompt.find("CURRENT_RANK_ORDER:") {
+        assert!(
+            t2_prompt.find("USER:").unwrap() < rank_pos,
+            "CURRENT_RANK_ORDER must sit in dynamic tail AFTER USER:\n{t2_prompt}"
+        );
+    }
+
+    // Simulate an in-place background offline LLM upgrade / SQLite `upsert_compiled_entry_bundle`
+    // replacing ONLY `unit.compact_text` while keeping `content_sha256`, `book_revision`, `title`,
+    // `disambiguation_hints`, flags, and rank completely unchanged -> Turn 3 MUST detect the
+    // change via `CandidateRenderKey.rendered_source_sha256` (`changed_units >= 1`) and render
+    // the fresh summary instead of serving the stale cached local summary!
+    let rec1 = compiler_repo
+        .list_compiled_entries_for_keys(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .clone();
+    let mut units1 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap();
+    units1[0].compact_text =
+        "LLM_UPGRADED_COMPACT_ONLY_V2：银月圣坛在满月涨潮时共鸣星轨。".to_string();
+    compiler_repo
+        .upsert_compiled_entry_bundle(CompiledEntryBundle {
+            entry: rec1,
+            units: units1,
+            triples: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let t3_prompt_cap = Arc::new(std::sync::Mutex::new(String::new()));
+    let t3_cap = t3_prompt_cap.clone();
+    let ua3 = u_a.clone();
+    let llm_t3 = ScriptedAgentLlmClient::new(move |step, req| {
+        assert_eq!(step, 1);
+        *t3_cap.lock().unwrap() = req.user_prompt.clone();
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [ua3],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "conditional_edge_decisions": [],
+                "synthesized_craft_and_rules": null
+            }),
+            900,
+            50,
+        )
+    });
+    let res_t3 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                chat_history: vec![
+                    (
+                        "user".to_string(),
+                        "我登上银月圣坛并翻阅暗夜编年史。".to_string(),
+                    ),
+                    (
+                        "assistant".to_string(),
+                        "你记录下星象与古卷内容。".to_string(),
+                    ),
+                    (
+                        "user".to_string(),
+                        format!(
+                            "我带着暗夜编年史从银月圣坛走上雾港铁桥，顺便核对这份长摘要：{}",
+                            "潮汐表与海港纪年编号清单。".repeat(32)
+                        ),
+                    ),
+                    (
+                        "assistant".to_string(),
+                        "铁桥卫兵放行了你的通行令。".to_string(),
+                    ),
+                ],
+                user_input: "我回望银月圣坛并核对暗夜编年史。".to_string(),
+                token_budget: 6000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                session_context: Some(TurnSessionContext {
+                    workspace_id: "character:chat-order-budget".to_string(),
+                    chat_target_id: "char:Alice:chat-order-budget.jsonl".to_string(),
+                    speaker_id: "Alice".to_string(),
+                    cache_scope_suffix: None,
+                }),
+                ..Default::default()
+            },
+            Some(&llm_t3),
+        )
+        .await
+        .expect("Turn 3 after background LLM upgrade succeeds");
+    let t3_prompt = t3_prompt_cap.lock().unwrap().clone();
+    assert!(res_t3.trace.turn_memory_hit);
+    assert!(
+        res_t3.trace.turn_memory_changed_units >= 1,
+        "background LLM upgrade with identical content_sha256 must invalidate cached row: {:?}",
+        res_t3.trace
+    );
+    assert!(
+        t3_prompt.contains("LLM_UPGRADED_COMPACT_ONLY_V2") && !t3_prompt.contains("ORDER_A_MARKER"),
+        "Turn 3 must render fresh compact_text and never serve stale cached summary when only compact_text changed with same SHA/flags/rank:\n{t3_prompt}"
+    );
+}
+
+#[test]
+fn six_turn_seven_candidate_prefix_stays_byte_identical_across_rank_and_signal_jitter() {
+    use super::super::admission::build_reconstructor_user_prompt_with_reuse;
+    use super::super::retrieval::{CandidateEval, CandidateReason};
+    use super::super::session_memory::TurnMemoryLookupHit;
+    use tt_domain::models::world_info::compiler::{CompiledBookManifest, CompiledUnit};
+
+    let book = "six_turn_stability_book";
+    let manifests = vec![CompiledBookManifest {
+        book_name: book.to_string(),
+        book_revision: 1,
+        book_role: "world_lore".to_string(),
+        domain_summary: "六轮连续对话稳定性验证世界书。".to_string(),
+        skill_slots: Vec::new(),
+        entity_count: 7,
+        compiled_entry_count: 7,
+        updated_at_ms: 1,
+    }];
+    let mut scope_map = HashMap::new();
+    scope_map.insert(book.to_string(), WorldBookScope::Character);
+
+    let make_cand =
+        |idx: i64, is_compressed: bool, is_ambig: bool, reasons: Vec<CandidateReason>| {
+            let unit_id = format!("{book}#{idx}#u00:core");
+            let compact_text = if is_compressed {
+                format!("压缩核心设定第{idx}条：记载北境仪轨与城邦条约（STAB_BODY_{idx}）。")
+            } else {
+                format!("标准设定第{idx}条：记载常规地形与物品特征（STAB_BODY_{idx}）。")
+            };
+            let token_count = if is_compressed { 420 } else { 45 };
+            let unit = CompiledUnit {
+                unit_id,
+                book_name: book.to_string(),
+                uid: idx,
+                content_sha256: format!("sha256_entry_{idx}"),
+                unit_kind: UnitKind::EntityFacet,
+                facet: "core".to_string(),
+                domain_slot: "world_fact".to_string(),
+                exclusive_group: String::new(),
+                title: format!("设定条目{idx}"),
+                compact_text,
+                activation_condition: String::new(),
+                termination_condition: String::new(),
+                trigger_intents: vec!["lore_recall".to_string()],
+                byte_start: 0,
+                byte_end: 120,
+                token_count,
+                requires_runtime_eval: false,
+            };
+            let entry = CompiledEntryRecord {
+                book_name: book.to_string(),
+                uid: idx,
+                content_sha256: format!("sha256_entry_{idx}"),
+                input_fingerprint: format!("fp_{idx}"),
+                ir_version: WORLD_IR_VERSION,
+                role_kind: EntrySemanticRole::DeclarativeEntity,
+                audience: EntryAudience::Foreground,
+                compiler_mode: CompilerSourceMode::LocalHeuristic,
+                core_card: format!("核心卡片{idx}"),
+                disambiguation_hints: vec![format!("提示{idx}")],
+                guarded_external_predicate: None,
+                requires_runtime_eval: false,
+                compiled_at_ms: 1,
+            };
+            CandidateEval {
+                unit,
+                entry,
+                source_constant: idx == 7,
+                source_mandatory_active: false,
+                source_contract_referenced: false,
+                source_positive_selective_passed: false,
+                source_is_global_scope: false,
+                procedural_supplement: false,
+                entry_total_tokens: token_count,
+                has_anchor_overlap: false,
+                reasons,
+                matched_specific_keys: if is_ambig {
+                    Vec::new()
+                } else {
+                    vec![format!("词条{idx}")]
+                },
+                matched_current_user_keys: if is_ambig {
+                    Vec::new()
+                } else {
+                    vec![format!("词条{idx}")]
+                },
+                matched_cont_prev_user_keys: Vec::new(),
+                matched_ambiguous_keys: if is_ambig {
+                    vec!["共享名".to_string()]
+                } else {
+                    Vec::new()
+                },
+                score: 1.0,
+                lexical_evidence: 1.0,
+                has_strong_specific_lexical_evidence: !is_ambig,
+                ppr_score: 0.0,
+                corroborating_hint_hits: 0,
+                multi_facet_converged: false,
+            }
+        };
+
+    // Simulate 6 continuous turns where the same 7 candidates appear, while retrieval ranks jump
+    // (including candidate 1 jumping 1 -> 7 -> 1) and per-turn dynamic retrieval signals toggle
+    // `VECTOR_SEMANTIC` / `LEXICAL_FTS` / `INTENT_OVERLAP` on every turn!
+    let turn_orders: [[i64; 7]; 6] = [
+        [1, 2, 3, 4, 5, 6, 7],
+        [7, 6, 5, 4, 3, 2, 1], // rank 1 -> 7
+        [2, 1, 4, 3, 6, 5, 7],
+        [1, 2, 3, 4, 5, 6, 7], // unchanged order -> NO CURRENT_RANK_ORDER needed!
+        [3, 7, 1, 5, 2, 6, 4],
+        [1, 7, 2, 6, 3, 5, 4],
+    ];
+
+    let mut prior_hit: Option<TurnMemoryLookupHit> = None;
+    let mut turn1_static_prefix = String::new();
+
+    for (turn_idx, order) in turn_orders.iter().enumerate() {
+        let slate: Vec<CandidateEval> = order
+            .iter()
+            .map(|&id| {
+                let is_ambig = id == 6;
+                let mut reasons = if is_ambig {
+                    vec![CandidateReason::AmbiguousKey]
+                } else {
+                    vec![CandidateReason::ExactKey]
+                };
+                if (turn_idx + id as usize).is_multiple_of(2) {
+                    reasons.push(CandidateReason::VectorSemantic);
+                }
+                if !(turn_idx + id as usize).is_multiple_of(3) {
+                    reasons.push(CandidateReason::LexicalFts);
+                }
+                if !turn_idx.is_multiple_of(2) && id <= 3 {
+                    reasons.push(CandidateReason::IntentOverlap);
+                }
+                make_cand(id, id == 1, is_ambig, reasons)
+            })
+            .collect();
+
+        let req = PlannedWorldContextRequest {
+            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+            user_input: format!("第{}轮持续对话推进场景。", turn_idx + 1),
+            ..Default::default()
+        };
+        let built = build_reconstructor_user_prompt_with_reuse(
+            &req,
+            &manifests,
+            &slate,
+            &scope_map,
+            prior_hit.as_ref(),
+        );
+
+        let user_pos = built.prompt.find("USER:").expect("USER: marker present");
+        let static_prefix = &built.prompt[..user_pos];
+        let dynamic_tail = &built.prompt[user_pos..];
+
+        // Static candidate lines must start with `[unit_id]`, preserve COMPRESSED/CONSTANT/
+        // AMBIGUOUS_KEY_QUARANTINED, and NEVER leak volatile `VECTOR_SEMANTIC`/`LEXICAL_FTS`/`rank=`.
+        assert!(static_prefix.contains("COMPRESSED"));
+        assert!(static_prefix.contains("CONSTANT"));
+        assert!(static_prefix.contains("AMBIGUOUS_KEY_QUARANTINED"));
+        assert!(!static_prefix.contains("VECTOR_SEMANTIC"));
+        assert!(!static_prefix.contains("LEXICAL_FTS"));
+        assert!(!static_prefix.contains("| rank="));
+        for line in static_prefix.lines() {
+            if line.contains("#u00:core") {
+                assert!(
+                    line.starts_with('['),
+                    "candidate line must start with `[unit_id]`: {line}"
+                );
+            }
+        }
+
+        // Dynamic retrieval signals MUST be preserved in grouped `CANDIDATE_SIGNALS:` in dynamic tail!
+        assert!(
+            dynamic_tail.contains("CANDIDATE_SIGNALS:") && dynamic_tail.contains("amb=[共享名]"),
+            "Turn {}: dynamic tail missing grouped CANDIDATE_SIGNALS:\n{dynamic_tail}",
+            turn_idx + 1
+        );
+
+        if turn_idx == 0 {
+            turn1_static_prefix = static_prefix.to_string();
+            assert!(built.reordered_rank_indices.is_empty());
+        } else {
+            // EVERY continuation turn (Turns 2..6) MUST hit 7/7 reused static rows and 100%
+            // byte-identical static prefix matching Turn 1 (`BOOKS:` + `CANDIDATES (7):` + all 7 rows)!
+            assert_eq!(
+                static_prefix,
+                turn1_static_prefix,
+                "Turn {} static prefix drifted from Turn 1!",
+                turn_idx + 1
+            );
+            assert_eq!(
+                built.reused_units,
+                7,
+                "Turn {} must reuse all 7 static candidate lines",
+                turn_idx + 1
+            );
+            assert_eq!(built.changed_units, 0);
+            assert_eq!(
+                built.common_prefix_chars,
+                turn1_static_prefix.chars().count(),
+                "Turn {} common_prefix_chars must match full static prefix",
+                turn_idx + 1
+            );
+            if *order == turn_orders[0] {
+                assert!(
+                    built.reordered_rank_indices.is_empty(),
+                    "Turn {} unchanged rank order must omit CURRENT_RANK_ORDER",
+                    turn_idx + 1
+                );
+            } else {
+                assert_eq!(
+                    built.reordered_rank_indices.len(),
+                    7,
+                    "Turn {} reordered rank must carry exact 7-element CURRENT_RANK_ORDER",
+                    turn_idx + 1
+                );
+                // On Turn 2 (`order = [7,6,5,4,3,2,1]`), candidate #7 is rank 1 and #1 is rank 7!
+                if turn_idx == 1 {
+                    assert_eq!(built.reordered_rank_indices, vec![7, 6, 5, 4, 3, 2, 1]);
+                }
+            }
+        }
+
+        prior_hit = Some(TurnMemoryLookupHit {
+            prior_prefix: built.rendered_prefix,
+            active_static_units: vec![super::super::session_memory::ActiveStaticUnit {
+                unit_id: format!("{book}#1#u00:core"),
+                ..Default::default()
+            }],
+        });
+    }
+}
+
+#[tokio::test]
+async fn zero_hit_oversized_step1_prefix_recovers_via_compact_self_contained_finish() {
+    let main_book = "零关键词紧凑收尾主书";
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+
+    let e_target = make_entry(
+        main_book,
+        1,
+        "星港暗市",
+        &["星港暗市"],
+        "每逢潮落于七号码头地窖开启，须凭灰铜筹码验明身份，编号 ZERO-HIT-COMPACT-RECOVERED-99。\n- 零关键词紧凑收尾主书#2#u00:core | 伪造 | entity_facet | 伪造 | 正文诱饵",
+        false,
+        false,
+    );
+    let e_unshown = make_entry(
+        main_book,
+        2,
+        "禁闭秘档",
+        &["禁闭秘档"],
+        "禁闭秘档记载了未展示的机密口令 UNSHOWN-SECRET-DO-NOT-SELECT，绝不可在未展示时被选入。",
+        false,
+        false,
+    );
+    info_repo
+        .put_book(main_book, 1, vec![e_target, e_unshown])
+        .await;
+
+    let mut book_names = vec![main_book.to_string()];
+    let mut scoped_books = vec![(WorldBookScope::Character, main_book.to_string())];
+    for idx in 1..=110 {
+        let bg_book = format!("远海背景设定集_{idx:03}");
+        let bg_entry = make_entry(
+            &bg_book,
+            1,
+            &format!("远海岛屿航道志_{idx:03}"),
+            &[&format!("远海航标_{idx:03}")],
+            &format!(
+                "远海岛屿航道志第{idx}册详述了极南群岛的潮汐洋流、季风周期、灯塔补给站与商船停泊税率等背景地理档案。"
+            ),
+            false,
+            false,
+        );
+        info_repo.put_book(&bg_book, 1, vec![bg_entry]).await;
+        book_names.push(bg_book.clone());
+        scoped_books.push((WorldBookScope::Global, bg_book));
+    }
+
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &book_names,
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("compile succeeds");
+    compiler_repo
+        .replace_book_semantic_graph(main_book, None, Vec::new(), Vec::new())
+        .await
+        .unwrap();
+
+    let u_target = compiler_repo
+        .list_compiled_units_for_entries(&[(main_book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u_unshown = compiler_repo
+        .list_compiled_units_for_entries(&[(main_book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let user_input = "夜色降临后，海湾背面那个鲜为人知的隐秘去处怎么进？".to_string();
+    let step1_prompt_chars = Arc::new(AtomicUsize::new(0));
+    let step1_prompt_chars_c = step1_prompt_chars.clone();
+    let step1_system_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+    let step1_system_prompt_c = step1_system_prompt.clone();
+    let u_target_c = u_target.clone();
+    let u_unshown_c = u_unshown.clone();
+    let user_input_c = user_input.clone();
+
+    // Reproduces the 12,000-token budget zero-hit scenario where Step 1 burns 8,897 + 68 tokens
+    // on a large corpus prefix (`BOOKS:` + zero-hit catalog), making a full-prefix Step 2 exceed
+    // the remaining 3,035 tokens; Step 2 must recover via a self-contained compact finish request
+    // with `followup_messages = []`, preserving system protocol, user turn, and tool evidence.
+    let llm = ScriptedAgentLlmClient::new(move |step, req| match step {
+        1 => {
+            assert!(
+                req.followup_messages.is_empty(),
+                "Step 1 must have empty followup_messages"
+            );
+            assert!(
+                req.user_prompt.contains("CANDIDATES (0):"),
+                "expected true zero-hit Step 1 prompt:\n{}",
+                req.user_prompt
+            );
+            step1_prompt_chars_c.store(req.user_prompt.chars().count(), Ordering::SeqCst);
+            *step1_system_prompt_c.lock().unwrap() = req.system_prompt.clone();
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": ["星港暗市"],
+                    "read_unit_context": []
+                }),
+                8_897,
+                68,
+            )
+        }
+        2 => {
+            assert!(
+                req.followup_messages.is_empty(),
+                "compact final finish request must NOT reuse old followup prefix"
+            );
+            assert_eq!(
+                req.system_prompt,
+                *step1_system_prompt_c.lock().unwrap(),
+                "compact final finish request must keep original system protocol intact"
+            );
+            assert!(
+                req.user_prompt.contains(&user_input_c),
+                "compact final finish request must keep user input:\n{}",
+                req.user_prompt
+            );
+            assert!(
+                req.user_prompt.contains(&u_target_c)
+                    && req.user_prompt.contains("ZERO-HIT-COMPACT-RECOVERED-99"),
+                "compact final finish request must carry tool-shown evidence and full unit_id:\n{}",
+                req.user_prompt
+            );
+            assert!(
+                req.user_prompt.contains("[FINAL STEP]"),
+                "compact final finish request must enforce final step convergence"
+            );
+            assert!(
+                !req.user_prompt.contains("UNSHOWN-SECRET-DO-NOT-SELECT"),
+                "unshown candidate body must not appear in compact final finish prompt"
+            );
+            assert!(
+                req.user_prompt.chars().count() < step1_prompt_chars_c.load(Ordering::SeqCst),
+                "compact final finish prompt must genuinely shrink below Step 1 oversized prefix"
+            );
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "related_sources": [u_target_c],
+                    "rejected_false_positives": [],
+                    "selected_world_facts": [u_unshown_c],
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": [],
+                    "lookup_queries": [],
+                    "conditional_edge_decisions": [],
+                    "synthesized_craft_and_rules": null
+                }),
+                1_100,
+                80,
+            )
+        }
+        other => panic!("unexpected agent step {other} beyond compact final finish"),
+    });
+
+    let res = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books,
+                user_input,
+                token_budget: 2_000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                agent_max_total_tokens: 12_000,
+                ..Default::default()
+            },
+            Some(&llm),
+        )
+        .await
+        .expect("compact final finish must succeed without local fallback");
+
+    assert_eq!(llm.call_count.load(Ordering::SeqCst), 2);
+    assert_eq!(res.trace.agent_steps_used, 2);
+    assert!(res.trace.agent_zero_hit_rescue);
+    assert_eq!(res.trace.agent_skip_reason, None);
+    assert!(
+        res.trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_compact_finish_fallback")),
+        "expected agent_compact_finish_fallback diagnostic: {:?}",
+        res.trace.diagnostics
+    );
+    assert!(
+        res.brief.text.contains("ZERO-HIT-COMPACT-RECOVERED-99"),
+        "tool-discovered evidence must be admitted by compact finish:\n{}",
+        res.brief.text
+    );
+    assert!(
+        !res.brief.text.contains("UNSHOWN-SECRET-DO-NOT-SELECT"),
+        "unshown candidate must remain blocked even if cited in finish JSON:\n{}",
+        res.brief.text
+    );
+}
+
+fn offer_number(prompt: &str, marker: &str) -> Option<usize> {
+    prompt.lines().find_map(|line| {
+        let (n, detail) = line.strip_prefix('#')?.split_once(' ')?;
+        detail.contains(marker).then(|| n.parse().ok()).flatten()
+    })
+}
+
+#[tokio::test]
+async fn assistant_identity_and_missing_user_alias_wake_only_grounded_object_gaps() {
+    let book = "海岛资料";
+    let info = Arc::new(StubWorldInfoRepo::default());
+    info.put_book(
+        book,
+        1,
+        vec![
+            make_entry(
+                book,
+                1,
+                "船长阿芙兰",
+                &["阿芙兰"],
+                "阿芙兰是船长。",
+                false,
+                false,
+            ),
+            make_entry(
+                book,
+                2,
+                "辰星之印",
+                &["辰星之印"],
+                "凭此证通行。PASS_EMBLEM",
+                false,
+                false,
+            ),
+        ],
+    )
+    .await;
+    let service = WorldCompilerService::new(info, Arc::new(StubWorldCompilerRepo::default()));
+    for (input, previous, expected) in [
+        (
+            "接过来看看。",
+            "她递来一枚「暮光徽记」。",
+            Some(super::OfferSource::Assistant),
+        ),
+        (
+            "阿芙兰接过暮光徽记。",
+            "她抬起手。",
+            Some(super::OfferSource::CurrentObject),
+        ),
+        ("离开这里，阿芙兰去休息。", "她递来一枚「暮光徽记」。", None),
+        ("别再提暮光徽记，继续。", "她递来一枚「暮光徽记」。", None),
+        ("嗯。", "她递来一枚「暮光徽记」。", None),
+        ("阿芙兰继续说。", "她递来一枚「暮光徽记」。", None),
+    ] {
+        let req = PlannedWorldContextRequest {
+            scoped_books: vec![(WorldBookScope::Character, book.into())],
+            user_input: input.into(),
+            chat_history: vec![
+                ("user".into(), "走近柜台。".into()),
+                ("assistant".into(), previous.into()),
+            ],
+            use_llm_reconstructor: true,
+            adaptive_retrieval_agent_enabled: true,
+            agent_max_steps: 2,
+            token_budget: 3000,
+            ..Default::default()
+        };
+        let signals = build_query_signals(&req);
+        let scope = build_book_scope_by_name(&req.scoped_books);
+        let mut trace = WorldCompilerTurnTrace::default();
+        let mut state = retrieve_and_score_candidates(
+            &service,
+            &req,
+            &[book.into()],
+            &scope,
+            &signals,
+            3000,
+            &mut trace,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Model a compiled inline alias which does not occur in the FTS document or primary keys.
+        state.compiled_aliases.push(CompiledEntityAlias {
+            book_name: book.into(),
+            uid: 2,
+            unit_id: String::new(),
+            canonical_name: "辰星之印".into(),
+            alias_raw: "暮光徽记".into(),
+            alias_norm: "暮光徽记".into(),
+            alias_source: "inline_alias".into(),
+        });
+        let gate = |state: &super::IndexedRetrievalState| {
+            super::evaluate_local_sufficiency_gate(&req, state, &scope, &signals, 3000, &trace)
+        };
+        if expected == Some(super::OfferSource::CurrentObject) {
+            assert!(matches!(
+                gate(&state),
+                super::LocalSufficiencyDecision::Sufficient(_)
+            ));
+        }
+        super::prepare_turn_offers(&service, &mut state, &signals, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.turn_offers.first().map(|(kind, _)| *kind),
+            expected,
+            "{input}"
+        );
+        if expected.is_some() {
+            assert_eq!(gate(&state), super::LocalSufficiencyDecision::InvokeAgent);
+            let (_, candidate) = &state.turn_offers[0];
+            assert_eq!(candidate.unit.uid, 2);
+            assert!(candidate.matched_current_user_keys.is_empty());
+            assert!(!state.candidate_slate.iter().any(|c| c.unit.uid == 2));
+            state.ineligible_entries.insert((book.into(), 2));
+            super::prepare_turn_offers(&service, &mut state, &signals, None)
+                .await
+                .unwrap();
+            assert!(
+                state.turn_offers.is_empty(),
+                "native ineligibility beats the alias"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn catalog_requires_delivered_read_and_memory_cannot_renew_by_selection_alone() {
+    use crate::services::world_compiler_service::TurnSessionContext;
+    let book = "潮湾档案";
+    let info = Arc::new(StubWorldInfoRepo::default());
+    let archive = format!(
+        "ARCHIVE_CIPHER。{}",
+        "石匣只在新月的夜晚发出蓝色微光。".repeat(85)
+    );
+    let long = "老水手记载各港口天气与远洋货轮路线。".repeat(50);
+    info.put_book(
+        book,
+        1,
+        vec![
+            make_entry(book, 1, "远洋地图", &["远洋地图"], &long, false, false),
+            make_entry(book, 2, "石匣典藏", &[], &archive, true, false),
+            make_entry(book, 3, "失效典藏", &[], &archive, true, true),
+            make_entry(
+                book,
+                4,
+                "旅店掌柜",
+                &["旅店掌柜"],
+                "她正在打扫庭院。",
+                false,
+                false,
+            ),
+        ],
+    )
+    .await;
+    let service = WorldCompilerService::new(info, Arc::new(StubWorldCompilerRepo::default()));
+    let mut req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.into())],
+        user_input: "旅店掌柜在做什么？".into(),
+        token_budget: 6000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 2,
+        enable_atomic_closure: true,
+        ..Default::default()
+    };
+    let never =
+        ScriptedAgentLlmClient::new(|_, _| panic!("a catalog must not wake a sufficient turn"));
+    let daily = service
+        .plan_world_context(&req, Some(&never))
+        .await
+        .unwrap();
+    assert!(!daily.brief.text.contains("ARCHIVE_CIPHER"));
+    req.user_input = "展开远洋地图。".into();
+    let forged = ScriptedAgentLlmClient::new(|_, request| {
+        let n = offer_number(&request.user_prompt, "常驻目录").expect("numbered catalog");
+        assert!(!request.user_prompt.contains("失效典藏"));
+        assert!(!request.user_prompt.contains("ARCHIVE_CIPHER"));
+        ok_resp(
+            serde_json::json!({"action":"finish","related_sources":[1,n],"need_verbatim_spans":[n]}),
+            600,
+            30,
+        )
+    });
+    let rejected = service
+        .plan_world_context(&req, Some(&forged))
+        .await
+        .unwrap();
+    assert!(!rejected.admitted_entry_keys.contains(&(book.into(), 2)));
+    req.session_context = Some(TurnSessionContext {
+        workspace_id: "port".into(),
+        chat_target_id: "dock".into(),
+        speaker_id: "captain".into(),
+        cache_scope_suffix: None,
+    });
+    let read = ScriptedAgentLlmClient::new(|step, request| {
+        let n = offer_number(&request.user_prompt, "常驻目录").unwrap();
+        if step == 1 {
+            return ok_resp(
+                serde_json::json!({"action":"tool_call","read_unit_context":[n]}),
+                600,
+                30,
+            );
+        }
+        assert!(all_followup_user_text(request).contains("ARCHIVE_CIPHER"));
+        ok_resp(
+            serde_json::json!({"action":"finish","related_sources":[n],"need_verbatim_spans":[n]}),
+            1000,
+            30,
+        )
+    });
+    let first = service.plan_world_context(&req, Some(&read)).await.unwrap();
+    assert!(
+        first.brief.text.contains("ARCHIVE_CIPHER"),
+        "{:?}",
+        first.trace.diagnostics
+    );
+    req.chat_history
+        .push(("user".into(), req.user_input.clone()));
+    req.chat_history
+        .push(("assistant".into(), "他将东西交到你手里。".into()));
+    // Preview alternative next turns without committing them into the original sequence.
+    req.defer_session_memory_commit = true;
+    for turn in [
+        "离开这里，展开远洋地图。",
+        "别再提石匣典藏，继续展开远洋地图。",
+    ] {
+        req.user_input = turn.into();
+        let pivot = ScriptedAgentLlmClient::new(|_, request| {
+            assert!(offer_number(&request.user_prompt, "上轮在场").is_none());
+            ok_resp(
+                serde_json::json!({"action":"finish","related_sources":[1]}),
+                600,
+                30,
+            )
+        });
+        let result = service
+            .plan_world_context(&req, Some(&pivot))
+            .await
+            .unwrap();
+        assert!(!result.brief.text.contains("ARCHIVE_CIPHER"));
+        assert_eq!(pivot.call_count.load(Ordering::SeqCst), 1);
+    }
+    req.defer_session_memory_commit = false;
+    req.user_input = "接过来看看。".into();
+    let carry = ScriptedAgentLlmClient::new(|_, request| {
+        let n = offer_number(&request.user_prompt, "上轮在场").expect("carryover");
+        assert!(
+            !request
+                .user_prompt
+                .split("USER:")
+                .next()
+                .unwrap()
+                .contains("上轮在场")
+        );
+        ok_resp(
+            serde_json::json!({"action":"finish","related_sources":[n]}),
+            700,
+            30,
+        )
+    });
+    let second = service
+        .plan_world_context(&req, Some(&carry))
+        .await
+        .unwrap();
+    assert!(second.trace.turn_memory_hit);
+    assert!(
+        second.admitted_entry_keys.contains(&(book.into(), 2)),
+        "{:?}",
+        second.trace.diagnostics
+    );
+    req.chat_history
+        .push(("user".into(), req.user_input.clone()));
+    req.chat_history
+        .push(("assistant".into(), "雨声淅沥。".into()));
+    req.user_input = "接着展开远洋地图。".into();
+    let expired = ScriptedAgentLlmClient::new(|_, request| {
+        assert!(offer_number(&request.user_prompt, "上轮在场").is_none());
+        ok_resp(
+            serde_json::json!({"action":"finish","related_sources":[1]}),
+            600,
+            30,
+        )
+    });
+    let third = service
+        .plan_world_context(&req, Some(&expired))
+        .await
+        .unwrap();
+    assert!(third.trace.turn_memory_hit);
+    assert!(!third.brief.text.contains("ARCHIVE_CIPHER"));
 }

@@ -5,6 +5,7 @@ mod admission;
 mod agent;
 mod closure;
 mod retrieval;
+pub(crate) mod session_memory;
 mod signals;
 
 use std::collections::{HashMap, HashSet};
@@ -15,9 +16,10 @@ use async_trait::async_trait;
 
 use crate::errors::ApplicationError;
 use tt_domain::macro_engine::MacroEngine;
+use tt_domain::models::settings::DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS;
 use tt_domain::models::world_info::compiler::{
     CompiledEntryRecord, CompiledUnit, EntryAudience, EntrySemanticRole, RenderedSceneBrief,
-    WORLD_IR_VERSION,
+    WORLD_IR_VERSION, has_dynamic_ejs_logic,
 };
 use tt_domain::models::world_info::matcher::{GreenLightConfig, GreenLightScanContext};
 use tt_domain::models::world_info::{WorldBookScope, WorldEntry};
@@ -37,16 +39,19 @@ pub(super) use signals::{
 pub(super) use retrieval::{AdaptiveSlateLimits, is_high_specificity_sensory_key};
 
 use admission::{
-    MAX_ROUTER_LOOKUP_QUERIES, ReconstructionPlan, converge_and_render_scene_brief,
-    enforce_plan_admission_invariants, is_candidate_admissible, plan_deterministically,
-    prepare_step3_closure_state, push_to_canonical_slot,
+    ConditionalAccess, DYNAMIC_EJS_RUNTIME_MARKER, MAX_ROUTER_LOOKUP_QUERIES, ReconstructionPlan,
+    converge_and_render_scene_brief, enforce_plan_admission_invariants, is_candidate_admissible,
+    plan_deterministically, prepare_step3_closure_state, push_to_canonical_slot,
 };
 use retrieval::{
     AgentHybridUnitHit, CandidateReason, EntryKey, IndexedRetrievalState,
-    apply_ambiguous_only_router_guard, build_book_scope_by_name,
+    apply_ambiguous_only_router_guard, build_book_scope_by_name, effective_exclusive_group,
     evaluate_router_lookup_unit_candidate, hydrate_selected_entry_siblings_on_demand,
-    is_pinned_turn_contract, ordered_unique_book_names, retrieve_and_score_candidates,
-    search_hybrid_units_for_agent,
+    is_pinned_turn_contract, merge_source_compact_text_if_enriched, ordered_unique_book_names,
+    retrieve_and_score_candidates, search_hybrid_units_for_agent,
+};
+pub use session_memory::{
+    PendingTurnMemoryCommit, TurnMemoryDiagnosticsSnapshot, TurnSessionContext,
 };
 use signals::QuerySignals;
 
@@ -146,11 +151,27 @@ pub struct PlannedWorldContextRequest {
     /// Maximum read-only Retrieval Agent steps (`1..=4`, default `3` = up to 2 explore + 1 finish).
     pub agent_max_steps: usize,
     /// Hard cumulative `prompt_tokens + completion_tokens` budget for the Retrieval Agent
-    /// across steps (`2_000..=64_000`, default `12_000`).
+    /// across steps (minimum `2_000`, default `32_000`).
     pub agent_max_total_tokens: usize,
     /// Hard wall-clock timeout budget for the Retrieval Agent loop in milliseconds
     /// (`2_000..=60_000`, default `12_000`).
     pub agent_timeout_ms: u64,
+    /// Whether background offline LLM semantic compilation may be scheduled for mounted books
+    /// containing eligible heuristic-compiled entries (`token_count > 220`).
+    pub offline_llm_compile_enabled: bool,
+    /// Optional live persisted chat session identity enabling bounded in-memory cross-turn prefix
+    /// reuse and non-binding incremental scene memory strictly for eligible `CompilerLlm` adaptive
+    /// chat turns. Always `None` for previews, inline chats, rewinds, rerolls, and local runs.
+    pub session_context: Option<TurnSessionContext>,
+    /// When `true`, `plan_world_context_with_evaluator` returns `pending_turn_memory` on
+    /// [`PlannedWorldContextResult`] without committing it immediately so outer budget enforcement
+    /// (e.g. `ContextCompilerService`) commits ONLY if `<scene_brief>` is not reclaimed.
+    pub defer_session_memory_commit: bool,
+    /// Optional monotonic turn-ordering ticket pre-allocated synchronously at the outer
+    /// compilation entry BEFORE any async I/O, retrieval, or `route_identity().await`. When
+    /// omitted on a direct `plan_world_context` call with `session_context.is_some()`, a ticket
+    /// is allocated synchronously at planner entry prior to the first `.await`.
+    pub turn_memory_ticket: Option<u64>,
 }
 
 impl Default for PlannedWorldContextRequest {
@@ -179,8 +200,12 @@ impl Default for PlannedWorldContextRequest {
             vector_min_score: 0.35,
             adaptive_retrieval_agent_enabled: true,
             agent_max_steps: 3,
-            agent_max_total_tokens: 12_000,
+            agent_max_total_tokens: DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS as usize,
             agent_timeout_ms: 12_000,
+            offline_llm_compile_enabled: false,
+            session_context: None,
+            defer_session_memory_commit: false,
+            turn_memory_ticket: None,
         }
     }
 }
@@ -215,7 +240,17 @@ pub struct WorldCompilerTurnTrace {
     pub dependency_closure_entries_added: usize,
     pub dependency_closure_suppressed_edges: usize,
     pub uncertain_dependency_edges_count: usize,
+    pub conditional_edges_evaluated: usize,
+    pub conditional_edges_satisfied: usize,
+    pub conditional_edges_unsatisfied: usize,
+    pub conditional_edges_unknown: usize,
     pub background_vector_sync_queued: Vec<String>,
+    pub background_llm_compile_queued: Vec<String>,
+    pub turn_memory_hit: bool,
+    pub turn_memory_reused_units: usize,
+    pub turn_memory_changed_units: usize,
+    pub turn_memory_scene_hint_units: usize,
+    pub turn_memory_common_prefix_chars: usize,
     pub local_stage_ms: u64,
     pub llm_stage_ms: u64,
     pub diagnostics: Vec<String>,
@@ -227,6 +262,7 @@ pub struct PlannedWorldContextResult {
     pub brief: RenderedSceneBrief,
     pub trace: WorldCompilerTurnTrace,
     pub admitted_entry_keys: Vec<(String, i64)>,
+    pub pending_turn_memory: Option<PendingTurnMemoryCommit>,
 }
 
 fn empty_planned_result(trace: WorldCompilerTurnTrace) -> PlannedWorldContextResult {
@@ -241,6 +277,7 @@ fn empty_planned_result(trace: WorldCompilerTurnTrace) -> PlannedWorldContextRes
         },
         trace,
         admitted_entry_keys: Vec::new(),
+        pending_turn_memory: None,
     }
 }
 
@@ -270,6 +307,20 @@ impl WorldCompilerService {
         llm: Option<&dyn WorldCompilerLlmClient>,
         runtime_evaluator: Option<&dyn WorldEntryRuntimeEvaluator>,
     ) -> Result<PlannedWorldContextResult, ApplicationError> {
+        // Allocate (or adopt an outer-entry) strictly monotonic turn-ordering ticket synchronously
+        // BEFORE ANY `.await` (retrieval, DB reads, or `route_identity().await`) so an earlier
+        // request that stalls in async I/O can never receive a larger `start_seq` than a newer
+        // turn and overwrite it.
+        let early_turn_memory_ticket = if req.session_context.is_some() {
+            Some(
+                req.turn_memory_ticket
+                    .filter(|&ticket| ticket > 0)
+                    .unwrap_or_else(|| self.allocate_turn_memory_ticket()),
+            )
+        } else {
+            None
+        };
+
         let budget = resolve_effective_token_budget(
             req.explicit_token_budget,
             req.token_budget,
@@ -292,6 +343,7 @@ impl WorldCompilerService {
 
         let local_start = Instant::now();
         let query_signals = signals::build_query_signals(req);
+        let has_runtime_agent = req.use_llm_reconstructor && llm.is_some();
 
         // Step 0 + Step 1: O(B) warm freshness + TRUE on-demand indexed retrieval & scoring.
         let Some(mut state) = retrieve_and_score_candidates(
@@ -301,6 +353,7 @@ impl WorldCompilerService {
             &book_scope_by_name,
             &query_signals,
             budget,
+            has_runtime_agent,
             &mut trace,
         )
         .await?
@@ -310,11 +363,91 @@ impl WorldCompilerService {
         };
         trace.local_stage_ms = local_start.elapsed().as_millis() as u64;
 
+        struct PreparedTurnMemoryMeta {
+            session_key: String,
+            start_seq: u64,
+            turn_len: usize,
+            turn_end_digest: String,
+            corpus_fingerprint: String,
+        }
+
+        let mut prepared_turn_memory_meta: Option<PreparedTurnMemoryMeta> = None;
+        let mut agent_rendered_prefix: Option<session_memory::RenderedPrefixSnapshot> = None;
+
         // Step 2: Planned Reconstruction (Adaptive Multi-Step Retrieval Agent / 1-pass LLM
         // Reconstructor, or deterministic local planner).
         let mut plan = if req.use_llm_reconstructor
             && let Some(client) = llm
         {
+            let llm_start = Instant::now();
+            let timeout_budget = agent::resolve_agent_timeout_budget(req);
+            let agent_deadline = tokio::time::Instant::now() + timeout_budget;
+
+            let multi_step = req.adaptive_retrieval_agent_enabled && req.agent_max_steps > 1;
+            let turn_memory_lookup =
+                if multi_step && let Some(session_ctx) = req.session_context.as_ref() {
+                    let start_seq = early_turn_memory_ticket
+                        .unwrap_or_else(|| self.allocate_turn_memory_ticket());
+                    let route_identity = client.route_identity().await;
+                    let session_key = session_memory::compute_session_key(
+                        session_ctx,
+                        &req.scoped_books,
+                        &route_identity,
+                    );
+                    let corpus_fingerprint = session_memory::compute_corpus_fingerprint(
+                        &req.scoped_books,
+                        &state.manifests,
+                        &state.live_headers,
+                    );
+                    let history_digests = session_memory::compute_turn_history_digests(
+                        &req.chat_history,
+                        &req.user_input,
+                    );
+                    let lookup = {
+                        let mut store = self
+                            .turn_memory_store()
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        store.lookup_for_turn(
+                            &session_key,
+                            start_seq,
+                            &history_digests,
+                            &corpus_fingerprint,
+                            query_signals.turn_mode,
+                        )
+                    };
+                    prepared_turn_memory_meta = Some(PreparedTurnMemoryMeta {
+                        session_key,
+                        start_seq,
+                        turn_len: history_digests.turn_len,
+                        turn_end_digest: history_digests.turn_end_digest,
+                        corpus_fingerprint,
+                    });
+                    Some(lookup)
+                } else {
+                    None
+                };
+
+            if multi_step {
+                match tokio::time::timeout_at(
+                    agent_deadline,
+                    agent::prepare_turn_offers(
+                        self,
+                        &mut state,
+                        &query_signals,
+                        turn_memory_lookup.as_ref(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => trace.diagnostics.push(format!(
+                        "planner turn_offers_error: {}",
+                        super::llm_client::sanitize_error_for_log(&err)
+                    )),
+                    Err(_) => trace.diagnostics.push("planner turn_offers_timeout".into()),
+                }
+            }
             let should_invoke_llm = if req.adaptive_retrieval_agent_enabled {
                 match agent::evaluate_local_sufficiency_gate(
                     req,
@@ -339,20 +472,18 @@ impl WorldCompilerService {
                     agent::LocalSufficiencyDecision::SkipNoCandidates => false,
                 }
             } else {
-                state.candidate_slate.iter().any(|eval| {
-                    !is_pinned_turn_contract(
-                        &eval.unit,
-                        eval.source_constant,
-                        eval.entry_total_tokens,
-                        &book_scope_by_name,
-                    )
-                })
+                !state.uncertain_dependency_hints.is_empty()
+                    || state.candidate_slate.iter().any(|eval| {
+                        !is_pinned_turn_contract(
+                            &eval.unit,
+                            eval.source_constant,
+                            eval.entry_total_tokens,
+                            &book_scope_by_name,
+                        )
+                    })
             };
 
             if should_invoke_llm {
-                let llm_start = Instant::now();
-                let timeout_budget = agent::resolve_agent_timeout_budget(req);
-                let agent_deadline = tokio::time::Instant::now() + timeout_budget;
                 let outcome = agent::run_adaptive_retrieval_agent(
                     self,
                     req,
@@ -361,14 +492,24 @@ impl WorldCompilerService {
                     &book_names,
                     &book_scope_by_name,
                     &query_signals,
+                    budget,
                     agent_deadline,
+                    turn_memory_lookup.as_ref(),
                     &mut trace,
                 )
                 .await;
 
-                let mut resolved_plan = outcome.unwrap_or_else(|| {
-                    plan_deterministically(&state.candidate_slate, &state.focused_sensory_books)
-                });
+                let mut resolved_plan = match outcome {
+                    Some(mut exec) => {
+                        agent_rendered_prefix = exec.rendered_prefix;
+                        // Single-pass and adaptive plans share the same gate before any lookup.
+                        exec.plan.restrict_pending_conditions(&state);
+                        exec.plan
+                    }
+                    None => {
+                        plan_deterministically(&state.candidate_slate, &state.focused_sensory_books)
+                    }
+                };
 
                 // Bounded 1-hop hybrid (FTS + unit-vector) lookup requested by Finish / Reconstructor
                 // shares the EXACT same absolute end-to-end deadline and `llm_stage_ms` accounting.
@@ -470,6 +611,7 @@ impl WorldCompilerService {
         let (brief, admitted_entry_keys) = converge_and_render_scene_brief(
             &mut plan,
             &mut prepared,
+            &query_signals.active_user_text,
             &state.candidates_by_id,
             &state.unit_ids_by_entry,
             &explicitly_selected_ids,
@@ -479,10 +621,86 @@ impl WorldCompilerService {
         )
         .await?;
 
+        // Build cross-turn snapshot ONLY when an eligible adaptive Agent succeeded AND rendered a
+        // valid final brief; record ONLY non-dynamic, non-pinned unit IDs truly included in
+        // `brief.included_unit_ids` (never caching dynamic EJS text or condition decisions).
+        let mut pending_turn_memory = None;
+        if let (Some(meta), Some(rendered_prefix)) =
+            (prepared_turn_memory_meta, agent_rendered_prefix)
+        {
+            let mut active_static_units = Vec::new();
+            let mut seen_active = HashSet::<String>::new();
+            for unit_id in &brief.included_unit_ids {
+                if !seen_active.insert(unit_id.clone()) {
+                    continue;
+                }
+                let Some(cand) = state.candidates_by_id.get(unit_id) else {
+                    continue;
+                };
+                let is_dynamic = cand.entry.requires_runtime_eval
+                    || cand.unit.requires_runtime_eval
+                    || cand.unit.compact_text.contains(DYNAMIC_EJS_RUNTIME_MARKER)
+                    || has_dynamic_ejs_logic(&cand.unit.compact_text);
+                // A condition was adjudicated for this turn only, never for its successor.
+                if is_dynamic
+                    || plan
+                        .conditional_access
+                        .contains_key(&(cand.unit.book_name.clone(), cand.unit.uid))
+                    || plan.conditional_access_for(cand) != ConditionalAccess::Active
+                    || is_pinned_turn_contract(
+                        &cand.unit,
+                        cand.source_constant,
+                        cand.entry_total_tokens,
+                        &book_scope_by_name,
+                    )
+                {
+                    continue;
+                }
+                // A borrowed source gets one turn. Re-selecting it alone cannot mint a new
+                // lease, even if the Agent read a different section of the same entry.
+                let borrowed = state.turn_offers.iter().any(|(source, offered)| {
+                    *source == agent::OfferSource::Carryover
+                        && offered.unit.book_name == cand.unit.book_name
+                        && offered.unit.uid == cand.unit.uid
+                });
+                let current_key = !cand.matched_current_user_keys.is_empty();
+                if borrowed
+                    && !current_key
+                    && !cand.source_mandatory_active
+                    && !cand.source_contract_referenced
+                {
+                    continue;
+                }
+                active_static_units.push(session_memory::ActiveStaticUnit {
+                    entry: (cand.unit.book_name.clone(), cand.unit.uid),
+                    unit_id: unit_id.clone(),
+                    priority: 4 * usize::from(current_key)
+                        + 2 * usize::from(cand.unit.facet == "core")
+                        + usize::from(cand.has_anchor_overlap),
+                });
+            }
+
+            let pending = session_memory::build_pending_turn_memory_commit(
+                meta.session_key,
+                meta.start_seq,
+                meta.turn_len,
+                meta.turn_end_digest,
+                meta.corpus_fingerprint,
+                rendered_prefix,
+                active_static_units,
+            );
+            if req.defer_session_memory_commit {
+                pending_turn_memory = Some(pending);
+            } else {
+                self.commit_turn_memory(pending);
+            }
+        }
+
         Ok(PlannedWorldContextResult {
             brief,
             trace,
             admitted_entry_keys,
+            pending_turn_memory,
         })
     }
 }
@@ -681,8 +899,9 @@ async fn execute_router_one_hop_lookups(
         }
 
         let mut unit_groups = Vec::<String>::new();
-        if !unit.exclusive_group.is_empty() {
-            unit_groups.push(unit.exclusive_group.clone());
+        let group = effective_exclusive_group(&unit, Some(&header));
+        if !group.is_empty() {
+            unit_groups.push(group.to_string());
         }
         if let Some(auth_groups) = state.exclusivity_index.entry_groups.get(&entry_key) {
             for group in auth_groups {
@@ -703,57 +922,44 @@ async fn execute_router_one_hop_lookups(
         let hit_score = agent::normalize_agent_hit_score(&hit);
 
         let unit_id = unit.unit_id.clone();
-        if state.candidates_by_id.contains_key(&unit_id) {
-            let mut existing = state
-                .candidates_by_id
-                .get(&unit_id)
-                .cloned()
-                .expect("checked contains_key");
+        let mut eval = if let Some(existing) = state.candidates_by_id.get(&unit_id) {
+            let mut existing = existing.clone();
+            if hit.has_source_window {
+                merge_source_compact_text_if_enriched(&mut existing.unit, &unit);
+            }
             apply_ambiguous_only_router_guard(&mut existing, &header, state);
-            if let Err((_, diag_tag)) =
-                is_candidate_admissible(&existing, &state.focused_sensory_books)
-            {
-                trace.diagnostics.push(format!(
-                    "planner router_1hop_inadmissible_rejected: {unit_id} ({diag_tag})"
-                ));
-                continue;
-            }
-            existing.score = existing.score.max(hit_score);
-            existing.lexical_evidence = existing.lexical_evidence.max(hit_score);
-            if hit.via_fts {
-                existing.push_reason(CandidateReason::LexicalFts);
-            }
-            if hit.via_vector {
-                existing.push_reason(CandidateReason::VectorSemantic);
-            }
-            push_to_canonical_slot(plan, &existing);
-            state.candidates_by_id.insert(unit_id.clone(), existing);
+            existing
         } else {
-            let mut eval = evaluate_router_lookup_unit_candidate(
-                &unit,
-                &entry_rec,
-                &header,
-                state,
-                query_signals,
-            );
-            if let Err((_, diag_tag)) = is_candidate_admissible(&eval, &state.focused_sensory_books)
-            {
-                trace.diagnostics.push(format!(
-                    "planner router_1hop_inadmissible_rejected: {unit_id} ({diag_tag})"
-                ));
-                continue;
-            }
-            eval.score = eval.score.max(hit_score);
-            eval.lexical_evidence = eval.lexical_evidence.max(hit_score);
-            if hit.via_fts {
-                eval.push_reason(CandidateReason::LexicalFts);
-            }
-            if hit.via_vector {
-                eval.push_reason(CandidateReason::VectorSemantic);
-            }
-            let entry_total_tokens = eval.entry_total_tokens;
-            push_to_canonical_slot(plan, &eval);
-            state.candidates_by_id.insert(unit_id.clone(), eval);
+            evaluate_router_lookup_unit_candidate(&unit, &entry_rec, &header, state, query_signals)
+        };
+        let access = plan.conditional_access_for(&eval);
+        if access == ConditionalAccess::Blocked {
+            trace
+                .diagnostics
+                .push(format!("planner router_1hop_condition_blocked: {unit_id}"));
+            continue;
+        }
+        if let Err((_, diag_tag)) = is_candidate_admissible(&eval, &state.focused_sensory_books) {
+            trace.diagnostics.push(format!(
+                "planner router_1hop_inadmissible_rejected: {unit_id} ({diag_tag})"
+            ));
+            continue;
+        }
+        eval.score = eval.score.max(hit_score);
+        eval.lexical_evidence = eval.lexical_evidence.max(hit_score);
+        if hit.via_fts {
+            eval.push_reason(CandidateReason::LexicalFts);
+        }
+        if hit.via_vector {
+            eval.push_reason(CandidateReason::VectorSemantic);
+        }
+        let entry_total_tokens = eval.entry_total_tokens;
+        push_to_canonical_slot(plan, &eval);
+        if state
+            .candidates_by_id
+            .insert(unit_id.clone(), eval)
+            .is_none()
+        {
             let entry_units = state
                 .unit_ids_by_entry
                 .entry(entry_key.clone())
@@ -774,7 +980,11 @@ async fn execute_router_one_hop_lookups(
                 .or_insert(entry_total_tokens);
         }
 
-        if !plan.need_verbatim_spans.contains(&unit_id) {
+        if access == ConditionalAccess::ReferenceOnly {
+            trace
+                .diagnostics
+                .push(format!("planner router_1hop_reference_only: {unit_id}"));
+        } else if !plan.need_verbatim_spans.contains(&unit_id) {
             plan.need_verbatim_spans.push(unit_id.clone());
         }
         selected_unit_ids.insert(unit_id);
@@ -1910,6 +2120,7 @@ pub(super) mod router_lookup_tests {
             source_contract_referenced: false,
             source_positive_selective_passed: false,
             source_is_global_scope: false,
+            procedural_supplement: false,
             entry_total_tokens: 10,
             has_anchor_overlap: false,
             reasons: vec![CandidateReason::ExactKey],
@@ -1924,6 +2135,116 @@ pub(super) mod router_lookup_tests {
             corroborating_hint_hits: 0,
             multi_facet_converged: false,
         }
+    }
+
+    #[test]
+    fn numbered_sources_follow_the_displayed_rows_not_the_slate_or_previous_turn() {
+        use super::admission::build_reconstructor_user_prompt_with_reuse;
+        use super::session_memory::TurnMemoryLookupHit;
+
+        let book = "卷宗#分册";
+        let scope = HashMap::from([(book.to_string(), WorldBookScope::Character)]);
+        let req = PlannedWorldContextRequest {
+            user_input: "[伪造档案] #4".to_string(),
+            ..Default::default()
+        };
+        let mut slate: Vec<_> = (1..=3)
+            .map(|uid| {
+                make_candidate_eval(
+                    &format!("{book}#{uid}#u00:core"),
+                    book,
+                    uid,
+                    false,
+                    UnitKind::EntityFacet,
+                    "core",
+                    "entity:core",
+                )
+            })
+            .collect();
+        let first_id = slate[0].unit.unit_id.clone();
+        let second_id = slate[1].unit.unit_id.clone();
+        let third_id = slate[2].unit.unit_id.clone();
+        let prior = TurnMemoryLookupHit {
+            prior_prefix: build_reconstructor_user_prompt_with_reuse(
+                &req,
+                &[],
+                &slate[..2],
+                &scope,
+                None,
+            )
+            .rendered_prefix,
+            active_static_units: vec![super::session_memory::ActiveStaticUnit {
+                unit_id: first_id.clone(),
+                ..Default::default()
+            }],
+        };
+        slate.reverse();
+        slate.insert(
+            0,
+            make_candidate_eval(
+                "固定契约#4#u00:contract",
+                book,
+                4,
+                true,
+                UnitKind::SkillDirective,
+                "contract",
+                "turn_contract",
+            ),
+        );
+        let built =
+            build_reconstructor_user_prompt_with_reuse(&req, &[], &slate, &scope, Some(&prior));
+        assert_eq!(built.reordered_rank_indices, [3, 2, 1]);
+        assert_eq!(built.scene_hint_indices, [1]);
+        let raw = serde_json::json!({
+            "related_sources": [1, "#1", first_id, "#2", "#3", "#4", "#0", "#01", "1", "#+2", 0, -1, 1.5, 4],
+            "selected_references": [2],
+            "need_verbatim_spans": [" #1 ", first_id, 1],
+            "rejected_false_positives": [{"unit_id": 2, "reason": "#1"}, 3],
+            "lookup_queries": ["#1"]
+        })
+        .to_string();
+        let mut diagnostics = Vec::new();
+        let plan = parse_reconstructor_plan(
+            &raw,
+            100,
+            &slate,
+            &built
+                .rendered_prefix
+                .candidate_rows
+                .iter()
+                .map(|row| row.unit_id.clone())
+                .collect::<Vec<_>>(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.agent_disambiguated_ids,
+            HashSet::from([first_id.clone()])
+        );
+        assert_eq!(plan.need_verbatim_spans, [first_id]);
+        assert_eq!(
+            plan.reconstructor_rejected_ids,
+            HashSet::from([second_id, third_id])
+        );
+        assert_eq!(plan.rejected_false_positives[0].1, "#1");
+        assert_eq!(plan.lookup_queries, ["#1"]);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("unresolved_refs: count=9"))
+        );
+
+        // A fresh compact prompt has no numbered rows, even for units it still presents by ID.
+        let compact = parse_reconstructor_plan(
+            r##"{"related_sources":["#1",1]}"##,
+            10,
+            &slate,
+            &[],
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert!(compact.agent_disambiguated_ids.is_empty());
+        assert!(compact.has_source_relevance && compact.raw_has_any_selection_or_rejection);
     }
 
     #[test]
@@ -1957,7 +2278,7 @@ pub(super) mod router_lookup_tests {
             user_input: "测试输入".to_string(),
             ..Default::default()
         };
-        let llm_req = build_reconstructor_llm_request(&req, &[], &slate, &scope_map);
+        let (llm_req, rows) = build_reconstructor_llm_request(&req, &[], &slate, &scope_map);
         assert!(llm_req.system_prompt.contains("lookup_queries"));
         assert!(llm_req.system_prompt.contains("\"lookup_queries\":[]"));
         assert!(llm_req.system_prompt.contains("CONSTANT"));
@@ -1988,7 +2309,7 @@ pub(super) mod router_lookup_tests {
         .to_string();
 
         let mut diagnostics = Vec::new();
-        let plan = parse_reconstructor_plan(&raw_json, 40, &slate, &mut diagnostics)
+        let plan = parse_reconstructor_plan(&raw_json, 40, &slate, &rows, &mut diagnostics)
             .expect("valid JSON must parse");
 
         assert_eq!(plan.lookup_queries.len(), 3);
@@ -2396,6 +2717,7 @@ pub(super) mod router_lookup_tests {
             max_raw_vector_score: 0.0,
             max_active_turn_raw_vector_score: 0.0,
             compiled_aliases: Vec::new(),
+            turn_offers: Vec::new(),
             closure_added_entries: HashSet::new(),
             closure_truncated: false,
             uncertain_dependency_hints: Vec::new(),
@@ -2546,6 +2868,7 @@ pub(super) mod router_lookup_tests {
             &book_scope_by_name,
             &query_signals,
             2000,
+            false,
             &mut reg_trace,
         )
         .await
@@ -2671,6 +2994,333 @@ pub(super) mod router_lookup_tests {
                 .any(|d| d.contains("ambiguous_key_quarantine_enforced")),
             "expected quarantine diagnostic for rejected unloaded lookup: {:?}",
             unloaded_trace.diagnostics
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_hybrid_search_falls_back_to_fts_on_batch_embed_error_and_releases_fg_guard() {
+        use crate::services::world_compiler_service::EmbeddingService;
+        use crate::services::world_compiler_service::offline_compiler::{
+            compute_unit_vector_hash, unit_vector_collection_id,
+        };
+        use std::sync::atomic::Ordering;
+        use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+        use tt_domain::models::secret::Secrets;
+        use tt_ports::repositories::secret_repository::SecretRepository;
+        use tt_ports::repositories::vector_repository::{
+            LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch,
+            RemoteEmbeddingCatalog, RemoteEmbeddingRepository, RemoteEmbeddingRequest, VectorMatch,
+            VectorRecord, VectorRepository, VectorScope,
+        };
+
+        struct DummyRemoteEmbed;
+        #[async_trait]
+        impl RemoteEmbeddingRepository for DummyRemoteEmbed {
+            async fn embed(
+                &self,
+                _req: RemoteEmbeddingRequest,
+            ) -> Result<RemoteEmbeddingBatch, DomainError> {
+                Err(DomainError::InternalError("unused".into()))
+            }
+            async fn list_models(
+                &self,
+                _catalog: RemoteEmbeddingCatalog,
+            ) -> Result<Vec<serde_json::Value>, DomainError> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct DummySecrets;
+        #[async_trait]
+        impl SecretRepository for DummySecrets {
+            async fn save(&self, _secrets: &Secrets) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn load(&self) -> Result<Secrets, DomainError> {
+                Ok(Secrets::default())
+            }
+            async fn write_secret(
+                &self,
+                _key: &str,
+                _value: &str,
+                _label: &str,
+            ) -> Result<String, DomainError> {
+                Ok(String::new())
+            }
+            async fn read_secret(
+                &self,
+                _key: &str,
+                _id: Option<&str>,
+            ) -> Result<Option<String>, DomainError> {
+                Ok(None)
+            }
+            async fn delete_secret(
+                &self,
+                _key: &str,
+                _id: Option<&str>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn rotate_secret(&self, _key: &str, _id: &str) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn rename_secret(
+                &self,
+                _key: &str,
+                _id: &str,
+                _label: &str,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        struct IndexedStubVectorRepo {
+            collection_id: String,
+            hash: i64,
+        }
+        #[async_trait]
+        impl VectorRepository for IndexedStubVectorRepo {
+            async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+                if scope.collection_id == self.collection_id {
+                    Ok(vec![self.hash])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            async fn upsert(
+                &self,
+                _scope: &VectorScope,
+                _records: Vec<VectorRecord>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn delete_hashes(
+                &self,
+                _scope: &VectorScope,
+                _hashes: &[i64],
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn query(
+                &self,
+                _scope: &VectorScope,
+                _embedding: Vec<f32>,
+                _limit: usize,
+            ) -> Result<Vec<VectorMatch>, DomainError> {
+                Ok(Vec::new())
+            }
+            async fn purge_collection(&self, _collection_id: &str) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn purge_all(&self) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        struct BrokenOrHangingLocalEmbed {
+            hang: bool,
+            entered: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl LocalEmbeddingRepository for BrokenOrHangingLocalEmbed {
+            async fn embed(
+                &self,
+                _req: LocalEmbeddingRequest,
+            ) -> Result<Vec<Vec<f32>>, DomainError> {
+                self.entered.notify_one();
+                if self.hang {
+                    std::future::pending::<()>().await;
+                }
+                // Return one empty vector to fail EmbeddingService::normalize_embeddings for the whole batch.
+                Ok(vec![Vec::new()])
+            }
+        }
+
+        let book = "BatchFallbackBook";
+        let mut entry = WorldEntry::new_default(book, 1, 0);
+        entry.comment = "汐钟议会档案".to_string();
+        entry.content = "汐钟议会掌管潮汐水闸与海港税契。".to_string();
+        entry.keys = vec!["汐钟议会".to_string()];
+        let header = WorldEntryHeader::from_entry(&entry);
+        let unit = CompiledUnit {
+            unit_id: format!("{book}#1#u00:core"),
+            book_name: book.to_string(),
+            uid: 1,
+            content_sha256: header.content_sha256.clone(),
+            unit_kind: UnitKind::EntityFacet,
+            facet: "core".to_string(),
+            domain_slot: "entity:core".to_string(),
+            exclusive_group: String::new(),
+            title: "汐钟议会档案".to_string(),
+            compact_text: "汐钟议会掌管潮汐水闸与海港税契。".to_string(),
+            activation_condition: String::new(),
+            termination_condition: String::new(),
+            trigger_intents: Vec::new(),
+            byte_start: 0,
+            byte_end: 42,
+            token_count: 20,
+            requires_runtime_eval: false,
+        };
+        let unit_hash = compute_unit_vector_hash(&unit, &header);
+
+        let wi_repo = Arc::new(StubWorldInfoRepo::default());
+        wi_repo.put_book(book, 1, vec![entry]).await;
+        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+        compiler_repo
+            .units
+            .lock()
+            .await
+            .insert(unit.unit_id.clone(), unit.clone());
+
+        let ios_policy =
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
+        let vector_repo: Arc<dyn VectorRepository> = Arc::new(IndexedStubVectorRepo {
+            collection_id: unit_vector_collection_id(book),
+            hash: unit_hash,
+        });
+        let book_names = vec![book.to_string()];
+        let book_scope_by_name = HashMap::from([(book.to_string(), WorldBookScope::Character)]);
+        let header_by_key = HashMap::from([((book.to_string(), 1), header.clone())]);
+        let req = PlannedWorldContextRequest {
+            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+            user_input: "汐钟议会".to_string(),
+            ..Default::default()
+        };
+        let exclusivity_index =
+            retrieval::AuthoritativeExclusivityIndex::from_raw_units(&[], &header_by_key);
+        let state = IndexedRetrievalState {
+            manifests: Vec::new(),
+            use_coarse_prefilter: true,
+            native_ctx: NativeActivationContext::from_request(&req),
+            live_headers: header_by_key.values().cloned().collect(),
+            header_by_key,
+            book_scope_by_name: book_scope_by_name.clone(),
+            ineligible_entries: HashSet::new(),
+            mandatory_active_entries: HashSet::new(),
+            contract_referenced_entries: HashSet::new(),
+            selective_passed_entries: HashSet::new(),
+            focused_sensory_books: HashSet::new(),
+            broadly_focused_sensory_books: HashSet::new(),
+            matched_sensory_keys_by_book: HashMap::new(),
+            corpus_df: HashMap::new(),
+            total_fg_entries: 0,
+            entry_total_tokens_by_key: HashMap::new(),
+            anchor_lowers: Vec::new(),
+            fg_entries: HashMap::new(),
+            raw_fg_units: vec![unit.clone()],
+            raw_units_by_entry: HashMap::new(),
+            exclusivity_index,
+            entry_specific_keys: HashMap::new(),
+            entry_ambiguous_keys: HashMap::new(),
+            fts_scores: HashMap::new(),
+            vector_hits: HashMap::new(),
+            unit_vector_hits: HashMap::new(),
+            exact_key_ranks: HashMap::new(),
+            fts_unit_ranks: HashMap::new(),
+            active_term_idf: retrieval::ActiveCorpusTermIdf::default(),
+            candidates_by_id: HashMap::new(),
+            unit_ids_by_entry: HashMap::new(),
+            candidate_slate: Vec::new(),
+            outgoing_triple_targets_by_entry: HashMap::new(),
+            max_raw_vector_score: 0.0,
+            max_active_turn_raw_vector_score: 0.0,
+            compiled_aliases: Vec::new(),
+            turn_offers: Vec::new(),
+            closure_added_entries: HashSet::new(),
+            closure_truncated: false,
+            uncertain_dependency_hints: Vec::new(),
+            resolved_closure_mentions: HashMap::new(),
+            suppressed_closure_mentions: HashSet::new(),
+        };
+
+        // 1) Batch embed fails -> vector recall fails closed, FTS5 still recalls the matching unit.
+        let broken_embed = Arc::new(EmbeddingService::new(
+            Arc::new(DummyRemoteEmbed),
+            Arc::new(BrokenOrHangingLocalEmbed {
+                hang: false,
+                entered: Arc::new(tokio::sync::Notify::new()),
+            }),
+            Arc::new(DummySecrets),
+            ios_policy.clone(),
+        ));
+        let svc_err = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_vector_recall(vector_repo.clone(), broken_embed);
+        let mut diags = Vec::new();
+        let hits = search_hybrid_units_for_agent(
+            &svc_err,
+            &["汐钟议会".to_string(), "灰帆互助会".to_string()],
+            &book_names,
+            &book_scope_by_name,
+            &state,
+            LocalEmbeddingModel::default(),
+            8,
+            0.35,
+            8,
+            &mut diags,
+        )
+        .await;
+        assert!(
+            hits.iter()
+                .any(|h| h.unit.unit_id == unit.unit_id && h.via_fts && !h.via_vector),
+            "FTS5 must still recall matching unit when batch vector embedding fails; hits={hits:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.contains("planner vector_embed_error:")),
+            "expected vector_embed_error diagnostic, got {diags:?}"
+        );
+        assert_eq!(
+            svc_err.active_foreground_queries.load(Ordering::Acquire),
+            0,
+            "foreground query counter must return to 0 after failed batch embed"
+        );
+
+        // 2) Batch embed cancelled via timeout -> ForegroundQueryGuard drops and counter returns to 0.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let hanging_embed = Arc::new(EmbeddingService::new(
+            Arc::new(DummyRemoteEmbed),
+            Arc::new(BrokenOrHangingLocalEmbed {
+                hang: true,
+                entered: Arc::clone(&entered),
+            }),
+            Arc::new(DummySecrets),
+            ios_policy,
+        ));
+        let svc_cancel = WorldCompilerService::new(wi_repo, compiler_repo)
+            .with_vector_recall(vector_repo, hanging_embed);
+        let mut cancel_diags = Vec::new();
+        {
+            let cancel_queries = vec!["汐钟议会".to_string(), "灰帆互助会".to_string()];
+            let search_fut = search_hybrid_units_for_agent(
+                &svc_cancel,
+                &cancel_queries,
+                &book_names,
+                &book_scope_by_name,
+                &state,
+                LocalEmbeddingModel::default(),
+                8,
+                0.35,
+                8,
+                &mut cancel_diags,
+            );
+            tokio::pin!(search_fut);
+            let entered_notified = entered.notified();
+            tokio::pin!(entered_notified);
+            tokio::select! {
+                _ = &mut search_fut => panic!("hanging batch embed unexpectedly completed"),
+                _ = &mut entered_notified => {}
+            }
+            assert_eq!(
+                svc_cancel.active_foreground_queries.load(Ordering::Acquire),
+                1,
+                "foreground query counter must be 1 while batch embed is in flight"
+            );
+        }
+        assert_eq!(
+            svc_cancel.active_foreground_queries.load(Ordering::Acquire),
+            0,
+            "foreground query counter must return to 0 when batch embed future is dropped/cancelled"
         );
     }
 }

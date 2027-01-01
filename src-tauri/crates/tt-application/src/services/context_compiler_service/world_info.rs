@@ -5,12 +5,14 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 
 use crate::errors::ApplicationError;
+use crate::services::agent_identity::workspace_id_for_stable_chat_id;
 use crate::services::llm_connection_service::extract_connection_routing_fields;
 use crate::services::prompt_template_service::{TemplateSession, TemplateSessionCheckpoint};
 use crate::services::regex_service::RegexService;
 use crate::services::world_compiler_service::{
-    BriefTokenCount, ChatCompletionCompilerLlmClient, PlannedWorldContextRequest,
-    WorldCompilerLlmClient, WorldEntryRuntimeEvaluator, sanitize_text_for_log,
+    BriefTokenCount, ChatCompletionCompilerLlmClient, PendingTurnMemoryCommit,
+    PlannedWorldContextRequest, TurnSessionContext, WorldCompilerLlmClient, WorldCompilerService,
+    WorldEntryRuntimeEvaluator, sanitize_text_for_log,
 };
 use crate::services::world_info_engine_service::{
     WorldInfoActivationRequest, WorldInfoActivationResult, WorldInfoActivationSession,
@@ -21,11 +23,15 @@ use tt_contracts::observability::{
     ProvenancePieceDto, ProvenanceSegmentKind, ProvenanceSourceKind,
 };
 use tt_domain::macro_engine::MAX_EXPANDED_TEXT_BYTES;
-use tt_domain::models::agent::{AgentModelContentPart, AgentModelMessage, AgentModelRole};
+use tt_domain::models::agent::{
+    AgentChatRef, AgentModelContentPart, AgentModelMessage, AgentModelRole,
+};
 use tt_domain::models::character::Character;
 use tt_domain::models::chat_state::ChatStateVersion;
 use tt_domain::models::regex_script::{RegexExecutionOptions, RegexPlacement, RegexScript};
-use tt_domain::models::settings::WorldCompilerSettings;
+use tt_domain::models::settings::{
+    WorldCompilerApi, WorldCompilerEmbeddingSource, WorldCompilerSettings,
+};
 use tt_domain::models::world_info::inject::{
     InjectTargetMessage, WorldInfoInjectRole, WorldInfoInjectSpec, collect_world_info_injects,
     resolve_world_info_inject_index,
@@ -52,10 +58,19 @@ pub(super) struct PendingCompilerPlanCommit {
     pub(super) brief_tokens: usize,
     pub(super) effective_wi_budget: usize,
     pub(super) diagnostics: Vec<String>,
+    pub(super) pending_turn_memory: Option<(Arc<WorldCompilerService>, PendingTurnMemoryCommit)>,
 }
 
 impl PendingCompilerPlanCommit {
-    pub(super) fn commit(self, world_info_session: &mut WorldInfoActivationSession) {
+    pub(super) fn commit(mut self, world_info_session: &mut WorldInfoActivationSession) {
+        if let Some((world_compiler, pending_memory)) = self.pending_turn_memory.take() {
+            let committed = world_compiler.commit_turn_memory(pending_memory);
+            if !committed {
+                self.diagnostics.push(
+                    "world_compiler: turn_memory stale_concurrent_commit_rejected".to_string(),
+                );
+            }
+        }
         world_info_session.record_compiler_plan_result(
             &self.admitted_entry_keys,
             self.brief_tokens,
@@ -70,8 +85,11 @@ impl PendingCompilerPlanCommit {
         reclaimed_tokens: usize,
         rolled_back_ejs: bool,
     ) {
+        // Drop deferred cross-turn memory without committing so reclaimed briefs never pollute
+        // subsequent turns.
+        let skipped_memory = self.pending_turn_memory.take().is_some();
         self.diagnostics.push(format!(
-            "world_compiler: reclaimed scene_brief ({reclaimed_tokens} tokens) during budget enforcement to protect latest turn (admitted_entries_dropped={}, ejs_rolled_back={rolled_back_ejs})",
+            "world_compiler: reclaimed scene_brief ({reclaimed_tokens} tokens) during budget enforcement to protect latest turn (admitted_entries_dropped={}, ejs_rolled_back={rolled_back_ejs}, turn_memory_reclaimed_skipped={skipped_memory})",
             self.admitted_entry_keys.len()
         ));
         world_info_session.record_compiler_plan_result(
@@ -107,6 +125,7 @@ pub(crate) struct WorldCompilerRuntimePlan {
     pub(crate) connection_routing_override: Option<Map<String, Value>>,
     pub(crate) preloaded_headers: Option<Arc<Vec<WorldEntryHeader>>>,
     pub(crate) local_embedding_model: LocalEmbeddingModel,
+    pub(crate) embedding_source: WorldCompilerEmbeddingSource,
     pub(crate) auto_vector_index_enabled: bool,
     pub(crate) vector_top_k: usize,
     pub(crate) vector_min_score: f32,
@@ -115,6 +134,10 @@ pub(crate) struct WorldCompilerRuntimePlan {
     pub(crate) agent_max_total_tokens: usize,
     pub(crate) agent_timeout_ms: u64,
     pub(crate) agent_model_override: Option<String>,
+    pub(crate) api: Option<WorldCompilerApi>,
+    pub(crate) offline_llm_compile_enabled: bool,
+    pub(crate) session_context: Option<TurnSessionContext>,
+    pub(crate) turn_memory_ticket: Option<u64>,
 }
 
 struct TemplateSessionRuntimeEvaluator<'a> {
@@ -468,6 +491,7 @@ impl ContextCompilerService {
         compiler_mode: WorldInfoCompilerMode,
         use_world_compiler: bool,
         preloaded_headers: Option<Arc<Vec<WorldEntryHeader>>>,
+        turn_memory_ticket: Option<u64>,
     ) -> Result<WorldInfoActivationSession, ApplicationError> {
         if !request.include_world_info {
             return Ok(WorldInfoActivationSession::empty(
@@ -576,7 +600,8 @@ impl ContextCompilerService {
                 hard_token_cap,
                 tokenizer_model: context_limits.tokenizer_model.clone(),
                 enable_fts: enable_hybrid_recall,
-                enable_vector: enable_hybrid_recall,
+                enable_vector: enable_hybrid_recall
+                    && wc_settings.embedding_source == WorldCompilerEmbeddingSource::Local,
                 enable_graph: enable_hybrid_recall,
                 local_embedding_model,
                 ..Default::default()
@@ -633,9 +658,20 @@ impl ContextCompilerService {
                     0.35
                 };
                 let agent_max_steps = usize::from(wc_settings.agent_max_steps).clamp(1, 4);
-                let agent_max_total_tokens =
-                    (wc_settings.agent_max_total_tokens as usize).clamp(2_000, 64_000);
+                let agent_max_total_tokens = wc_settings
+                    .agent_max_total_tokens
+                    .max(tt_domain::models::settings::MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS)
+                    as usize;
                 let agent_timeout_ms = u64::from(wc_settings.agent_timeout_ms).clamp(2_000, 60_000);
+                let session_context = build_eligible_turn_session_context(
+                    request,
+                    effective_read_only_preview,
+                    compiler_mode,
+                    wc_settings.adaptive_retrieval_agent_enabled,
+                    agent_max_steps,
+                    raw_messages,
+                    character,
+                )?;
                 session.set_compiler_runtime_plan(WorldCompilerRuntimePlan {
                     compiler_mode,
                     effective_read_only_preview,
@@ -654,6 +690,7 @@ impl ContextCompilerService {
                     connection_routing_override,
                     preloaded_headers,
                     local_embedding_model,
+                    embedding_source: wc_settings.embedding_source,
                     auto_vector_index_enabled: wc_settings.auto_vector_index_enabled,
                     vector_top_k,
                     vector_min_score,
@@ -662,6 +699,14 @@ impl ContextCompilerService {
                     agent_max_total_tokens,
                     agent_timeout_ms,
                     agent_model_override: wc_settings.agent_model_override.clone(),
+                    api: if compiler_mode == WorldInfoCompilerMode::CompilerLlm {
+                        wc_settings.api.clone()
+                    } else {
+                        None
+                    },
+                    offline_llm_compile_enabled: wc_settings.offline_llm_compile_enabled,
+                    session_context,
+                    turn_memory_ticket,
                 });
             }
 
@@ -956,7 +1001,7 @@ impl ContextCompilerService {
     #[allow(clippy::too_many_arguments)]
     async fn plan_compiled_ephemeral_world_info_section(
         &self,
-        plan_ctx: WorldCompilerRuntimePlan,
+        mut plan_ctx: WorldCompilerRuntimePlan,
         world_info_session: &WorldInfoActivationSession,
         template_session: &TemplateSession,
         regex_scripts: &[RegexScript],
@@ -968,6 +1013,31 @@ impl ContextCompilerService {
         let Some(world_compiler) = self.world_compiler.as_ref() else {
             return Ok(None);
         };
+        if let Some(api) = &mut plan_ctx.api {
+            api.normalize()?;
+            if api.secret_id.is_empty() {
+                return Err(ApplicationError::ValidationError(
+                    "World compiler API key missing".into(),
+                ));
+            }
+        }
+        let scoped = Arc::new(world_compiler.for_embedding_source(
+            plan_ctx.embedding_source,
+            plan_ctx.api.as_ref(),
+            plan_ctx.effective_read_only_preview,
+        ));
+        let world_compiler = &scoped;
+        let embedding_model = match plan_ctx.embedding_source {
+            WorldCompilerEmbeddingSource::Local => plan_ctx.local_embedding_model.id(),
+            WorldCompilerEmbeddingSource::Remote => plan_ctx
+                .api
+                .as_ref()
+                .and_then(|api| api.embedding_model.as_deref())
+                .unwrap_or("unconfigured"),
+        };
+        let auto_vector_index = plan_ctx.auto_vector_index_enabled
+            && !plan_ctx.effective_read_only_preview
+            && world_compiler.embedding_service().is_some();
 
         let joint_available_tokens = compute_joint_world_info_available_tokens(
             assembly,
@@ -1010,6 +1080,17 @@ impl ContextCompilerService {
         };
         let use_llm_reconstructor = want_llm && llm_client_holder.is_some();
         let llm_opt = llm_client_holder.as_deref();
+        let mounted_book_names: Vec<String> = {
+            let mut seen = HashSet::<String>::new();
+            let mut names = Vec::new();
+            for (_, book) in &plan_ctx.scoped_books {
+                let trimmed = book.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    names.push(trimmed.to_string());
+                }
+            }
+            names
+        };
 
         let plan_req = PlannedWorldContextRequest {
             scoped_books: plan_ctx.scoped_books,
@@ -1029,7 +1110,7 @@ impl ContextCompilerService {
             pre_evaluated_entries: HashMap::new(),
             preloaded_headers: plan_ctx.preloaded_headers,
             local_embedding_model: plan_ctx.local_embedding_model,
-            auto_vector_index_enabled: plan_ctx.auto_vector_index_enabled,
+            auto_vector_index_enabled: auto_vector_index,
             sync_unit_vectors_inline: false,
             vector_top_k: plan_ctx.vector_top_k,
             vector_min_score: plan_ctx.vector_min_score,
@@ -1037,6 +1118,10 @@ impl ContextCompilerService {
             agent_max_steps: plan_ctx.agent_max_steps,
             agent_max_total_tokens: plan_ctx.agent_max_total_tokens,
             agent_timeout_ms: plan_ctx.agent_timeout_ms,
+            offline_llm_compile_enabled: plan_ctx.offline_llm_compile_enabled,
+            session_context: plan_ctx.session_context,
+            defer_session_memory_commit: true,
+            turn_memory_ticket: plan_ctx.turn_memory_ticket,
         };
 
         let tpl_evaluator = TemplateSessionRuntimeEvaluator {
@@ -1048,9 +1133,25 @@ impl ContextCompilerService {
             checkpoints: Mutex::new(Vec::new()),
         };
 
-        let planned = world_compiler
+        let mut planned = world_compiler
             .plan_world_context_with_evaluator(&plan_req, llm_opt, Some(&tpl_evaluator))
             .await?;
+
+        if plan_ctx.compiler_mode == WorldInfoCompilerMode::CompilerLlm
+            && !plan_ctx.effective_read_only_preview
+            && plan_ctx.offline_llm_compile_enabled
+            && let Some(llm_arc) = llm_client_holder.as_ref()
+        {
+            let queued = world_compiler
+                .maybe_schedule_background_llm_compile(
+                    &mounted_book_names,
+                    plan_ctx.local_embedding_model,
+                    Arc::clone(llm_arc),
+                    &mut extra_diagnostics,
+                )
+                .await;
+            planned.trace.background_llm_compile_queued = queued;
+        }
 
         let (brief_tokens, admitted_entry_keys): (usize, Vec<(String, i64)>) =
             if !planned.brief.text.trim().is_empty() {
@@ -1082,8 +1183,15 @@ impl ContextCompilerService {
             .map(|book| sanitize_text_for_log(book))
             .collect::<Vec<_>>()
             .join(",");
+        let bg_llm_compile = planned
+            .trace
+            .background_llm_compile_queued
+            .iter()
+            .map(|book| sanitize_text_for_log(book))
+            .collect::<Vec<_>>()
+            .join(",");
         diagnostics.push(format!(
-            "world_compiler: mode={:?} llm={} brief_tokens={} brief_budget={} total_wi_budget={} already_consumed_wi_tokens={} joint_available={} ceiling={} units={} entries={} embedding_model={} auto_vec={} vec_top_k={} vec_min_score={:.2} adaptive_agent={} agent_max_steps={} agent_max_total_tokens={} agent_timeout_ms={} agent_steps={} agent_tools={} agent_discovered={} agent_skipped_sufficient={} agent_zero_hit_rescue={} agent_budget_capped={} agent_prompt_tok={} agent_completion_tok={} llm_ms={} bg_vec_sync=[{}]",
+            "world_compiler: mode={:?} llm={} brief_tokens={} brief_budget={} total_wi_budget={} already_consumed_wi_tokens={} joint_available={} ceiling={} units={} entries={} embedding_model={} auto_vec={} vec_top_k={} vec_min_score={:.2} vec_hits={} adaptive_agent={} agent_max_steps={} agent_max_total_tokens={} agent_timeout_ms={} agent_steps={} agent_tools={} agent_discovered={} agent_skipped_sufficient={} agent_zero_hit_rescue={} agent_budget_capped={} agent_prompt_tok={} agent_completion_tok={} llm_ms={} offline_llm_compile={} cond_eval={} cond_sat={} cond_unsat={} cond_unk={} turn_mem_hit={} turn_mem_reused={} turn_mem_changed={} turn_mem_hint={} turn_mem_prefix_chars={} bg_vec_sync=[{}] bg_llm_compile=[{}]",
             plan_ctx.compiler_mode,
             use_llm_reconstructor,
             brief_tokens,
@@ -1094,10 +1202,11 @@ impl ContextCompilerService {
             planned.trace.effective_token_ceiling,
             planned.brief.included_unit_ids.len(),
             admitted_entry_keys.len(),
-            plan_ctx.local_embedding_model.id(),
-            plan_ctx.auto_vector_index_enabled,
+            embedding_model,
+            auto_vector_index,
             plan_ctx.vector_top_k,
             plan_ctx.vector_min_score,
+            planned.trace.unit_vector_hits_count,
             plan_ctx.adaptive_retrieval_agent_enabled,
             plan_ctx.agent_max_steps,
             plan_ctx.agent_max_total_tokens,
@@ -1111,7 +1220,18 @@ impl ContextCompilerService {
             planned.trace.reconstructor_prompt_tokens,
             planned.trace.reconstructor_completion_tokens,
             planned.trace.llm_stage_ms,
+            plan_ctx.offline_llm_compile_enabled,
+            planned.trace.conditional_edges_evaluated,
+            planned.trace.conditional_edges_satisfied,
+            planned.trace.conditional_edges_unsatisfied,
+            planned.trace.conditional_edges_unknown,
+            planned.trace.turn_memory_hit,
+            planned.trace.turn_memory_reused_units,
+            planned.trace.turn_memory_changed_units,
+            planned.trace.turn_memory_scene_hint_units,
+            planned.trace.turn_memory_common_prefix_chars,
             bg_vec_sync,
+            bg_llm_compile,
         ));
         diagnostics.extend(planned.trace.diagnostics);
 
@@ -1120,6 +1240,9 @@ impl ContextCompilerService {
             brief_tokens,
             effective_wi_budget,
             diagnostics,
+            pending_turn_memory: planned
+                .pending_turn_memory
+                .map(|pending| (Arc::clone(world_compiler), pending)),
         }))
     }
 
@@ -1139,6 +1262,16 @@ impl ContextCompilerService {
             );
             return None;
         };
+
+        if let Some(api) = &plan_ctx.api {
+            return Some(Arc::new(
+                ChatCompletionCompilerLlmClient::from_compiler_api(
+                    Arc::clone(chat_completion),
+                    Arc::clone(&self.settings_repository),
+                    api,
+                ),
+            ));
+        }
 
         let configured_override = plan_ctx
             .agent_model_override
@@ -1429,6 +1562,89 @@ impl ContextCompilerService {
         }
         Ok(outcome)
     }
+}
+
+fn build_eligible_turn_session_context(
+    request: &CompileChatContextInput,
+    effective_read_only_preview: bool,
+    compiler_mode: WorldInfoCompilerMode,
+    adaptive_retrieval_agent_enabled: bool,
+    agent_max_steps: usize,
+    raw_messages: &[Value],
+    character: Option<&Character>,
+) -> Result<Option<TurnSessionContext>, ApplicationError> {
+    let gen_type_norm = request.generation_type.trim().to_ascii_lowercase();
+    if effective_read_only_preview
+        || compiler_mode != WorldInfoCompilerMode::CompilerLlm
+        || !adaptive_retrieval_agent_enabled
+        || agent_max_steps <= 1
+        || request.up_to_message_count.is_some()
+        || request.inline_messages.is_some()
+        || request.continue_mode
+        || !matches!(gen_type_norm.as_str(), "" | "normal" | "group_chat")
+    {
+        return Ok(None);
+    }
+
+    let Some(chat_ref) = request.chat_ref.as_ref() else {
+        return Ok(None);
+    };
+    let stable_chat_id = request.stable_chat_id.trim();
+    if stable_chat_id.is_empty() || stable_chat_id.eq_ignore_ascii_case("inline") {
+        return Ok(None);
+    }
+
+    let has_user_turn = raw_messages.iter().any(|msg| {
+        let mes = msg.get("mes").and_then(Value::as_str).unwrap_or("").trim();
+        if mes.is_empty() {
+            return false;
+        }
+        let explicit_user = msg
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("user"));
+        let is_user = msg.get("is_user").and_then(Value::as_bool).unwrap_or(false);
+        explicit_user || is_user
+    });
+    if !has_user_turn {
+        return Ok(None);
+    }
+
+    let workspace_id = workspace_id_for_stable_chat_id(chat_ref, stable_chat_id)?;
+    let chat_target_id = match chat_ref {
+        AgentChatRef::Character {
+            character_id,
+            file_name,
+        } => format!("char:{}:{}", character_id.trim(), file_name.trim()),
+        AgentChatRef::Group { chat_id } => format!("group:{}", chat_id.trim()),
+    };
+    let speaker_id = request
+        .character_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            request
+                .active_character_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| character.map(|c| c.name.trim()).filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_string();
+
+    Ok(Some(TurnSessionContext {
+        workspace_id,
+        chat_target_id,
+        speaker_id,
+        cache_scope_suffix: request
+            .cache_scope_suffix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    }))
 }
 
 fn extract_compiler_chat_turns(raw_messages: &[Value]) -> (Vec<(String, String)>, String) {

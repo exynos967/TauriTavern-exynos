@@ -628,7 +628,7 @@ fn vector_evidence_and_rrf_respect_global_skill_gate_and_enable_semantic_recall(
     let strong_lore = evaluate_unit_candidate(
         &lore_unit,
         &lore_rec,
-        false,
+        Some(&make_header("LoreBook", 10, false)),
         false,
         false,
         false,
@@ -665,7 +665,7 @@ fn vector_evidence_and_rrf_respect_global_skill_gate_and_enable_semantic_recall(
     let high_cosine_tail = evaluate_unit_candidate(
         &tail_unit,
         &lore_rec,
-        false,
+        Some(&make_header("LoreBook", 10, false)),
         false,
         false,
         false,
@@ -691,7 +691,7 @@ fn vector_evidence_and_rrf_respect_global_skill_gate_and_enable_semantic_recall(
     let weak_neighbor = evaluate_unit_candidate(
         &lore_unit,
         &lore_rec,
-        false,
+        Some(&make_header("LoreBook", 10, false)),
         false,
         false,
         false,
@@ -739,7 +739,7 @@ fn vector_evidence_and_rrf_respect_global_skill_gate_and_enable_semantic_recall(
     let weak_global_mech = evaluate_unit_candidate(
         &global_mech_unit,
         &global_mech_rec,
-        true,
+        Some(&make_header("GlobalMech", 1, true)),
         false,
         false,
         false,
@@ -1234,5 +1234,380 @@ async fn unit_level_below_threshold_max_raw_vector_score_requires_fresh_hash() {
         *loaded_mixed.lock().unwrap(),
         vec![(book.to_string(), 2)],
         "below-threshold candidate surpassed by verified hit must not trigger extra reads"
+    );
+}
+
+#[tokio::test]
+async fn batch_vector_recall_embeds_multi_query_agent_search_in_one_call_and_preserves_hits() {
+    use std::sync::Mutex;
+
+    struct RecordingBatchLocalEmbed {
+        recorded_batches: Arc<Mutex<Vec<(Vec<String>, bool)>>>,
+        truncate_count: bool,
+    }
+    #[async_trait]
+    impl LocalEmbeddingRepository for RecordingBatchLocalEmbed {
+        async fn embed(
+            &self,
+            request: LocalEmbeddingRequest,
+        ) -> Result<Vec<Vec<f32>>, DomainError> {
+            self.recorded_batches
+                .lock()
+                .unwrap()
+                .push((request.texts.clone(), request.is_query));
+            let count = if self.truncate_count {
+                request.texts.len().saturating_sub(1)
+            } else {
+                request.texts.len()
+            };
+            Ok((0..count)
+                .map(|i| {
+                    let mut v = vec![0.0_f32; 4];
+                    v[i % 4] = 1.0;
+                    v
+                })
+                .collect())
+        }
+    }
+
+    struct BatchMockVectorRepo {
+        indexed_hashes: HashMap<String, Vec<i64>>,
+        matches_by_slot: Vec<VectorMatch>,
+        list_hashes_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl VectorRepository for BatchMockVectorRepo {
+        async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            self.list_hashes_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .indexed_hashes
+                .get(&scope.collection_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+        async fn upsert(
+            &self,
+            _scope: &VectorScope,
+            _records: Vec<VectorRecord>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete_hashes(
+            &self,
+            _scope: &VectorScope,
+            _hashes: &[i64],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn query(
+            &self,
+            _scope: &VectorScope,
+            embedding: Vec<f32>,
+            limit: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            let slot = embedding
+                .iter()
+                .position(|&x| x > 0.5)
+                .unwrap_or(0)
+                .min(self.matches_by_slot.len().saturating_sub(1));
+            Ok(vec![self.matches_by_slot[slot].clone()]
+                .into_iter()
+                .take(limit)
+                .collect())
+        }
+        async fn purge_collection(&self, _collection_id: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    let book = "BatchSearchBook";
+    let unit_collection = unit_vector_collection_id(book);
+    let mut header_by_key = HashMap::new();
+    let mut units = Vec::new();
+    let mut hashes = Vec::new();
+    let mut matches_by_slot = Vec::new();
+    for idx in 1..=4_i64 {
+        let mut hdr = make_header(book, idx, false);
+        hdr.content_sha256 = format!("sha-batch-{idx}");
+        let unit = CompiledUnit {
+            unit_id: format!("{book}#{idx}#u00:core"),
+            book_name: book.to_string(),
+            uid: idx,
+            content_sha256: hdr.content_sha256.clone(),
+            unit_kind: UnitKind::EntityFacet,
+            facet: "core".to_string(),
+            domain_slot: "entity:core".to_string(),
+            exclusive_group: String::new(),
+            title: format!("派系条目{idx}"),
+            compact_text: format!("正文内容{idx}"),
+            activation_condition: String::new(),
+            termination_condition: String::new(),
+            trigger_intents: Vec::new(),
+            byte_start: 0,
+            byte_end: 24,
+            token_count: 16,
+            requires_runtime_eval: false,
+        };
+        let hash = compute_unit_vector_hash(&unit, &hdr);
+        hashes.push(hash);
+        matches_by_slot.push(VectorMatch {
+            metadata: VectorMetadata {
+                hash,
+                text: unit.unit_id.clone(),
+                index: idx,
+            },
+            score: 0.78,
+        });
+        header_by_key.insert((book.to_string(), idx), hdr);
+        units.push(unit);
+    }
+
+    let recorded_batches = Arc::new(Mutex::new(Vec::new()));
+    let ios_policy =
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
+    let embed_service = EmbeddingService::new(
+        Arc::new(StubRemoteEmbed),
+        Arc::new(RecordingBatchLocalEmbed {
+            recorded_batches: Arc::clone(&recorded_batches),
+            truncate_count: false,
+        }),
+        Arc::new(StubSecrets),
+        ios_policy.clone(),
+    );
+    let list_hashes_calls = Arc::new(AtomicUsize::new(0));
+    let vector_repo = BatchMockVectorRepo {
+        indexed_hashes: HashMap::from([(unit_collection, hashes)]),
+        matches_by_slot,
+        list_hashes_calls: Arc::clone(&list_hashes_calls),
+    };
+    struct CountingBatchCompilerRepo {
+        units: Vec<CompiledUnit>,
+        loaded_keys: Arc<Mutex<Vec<EntryKey>>>,
+    }
+    #[async_trait]
+    impl WorldCompilerRepository for CountingBatchCompilerRepo {
+        async fn list_compiled_entries(
+            &self,
+            _book_names: &[String],
+        ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_compiled_units(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            let allowed: HashSet<&str> = book_names.iter().map(String::as_str).collect();
+            Ok(self
+                .units
+                .iter()
+                .filter(|u| allowed.contains(u.book_name.as_str()))
+                .cloned()
+                .collect())
+        }
+        async fn list_compiled_units_for_entries(
+            &self,
+            entry_keys: &[(String, i64)],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            self.loaded_keys
+                .lock()
+                .unwrap()
+                .extend(entry_keys.iter().cloned());
+            let wanted: HashSet<(&str, i64)> =
+                entry_keys.iter().map(|(b, u)| (b.as_str(), *u)).collect();
+            Ok(self
+                .units
+                .iter()
+                .filter(|u| wanted.contains(&(u.book_name.as_str(), u.uid)))
+                .cloned()
+                .collect())
+        }
+        async fn get_compiled_unit(
+            &self,
+            unit_id: &str,
+        ) -> Result<Option<CompiledUnit>, DomainError> {
+            Ok(self.units.iter().find(|u| u.unit_id == unit_id).cloned())
+        }
+        async fn list_compiled_triples(
+            &self,
+            _book_names: &[String],
+        ) -> Result<Vec<CompiledTriple>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_book_manifests(
+            &self,
+            _book_names: &[String],
+        ) -> Result<Vec<CompiledBookManifest>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn upsert_compiled_entry_bundle(
+            &self,
+            _bundle: tt_domain::models::world_info::compiler::CompiledEntryBundle,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn upsert_compiled_book_bundles(
+            &self,
+            _bundles: Vec<tt_domain::models::world_info::compiler::CompiledEntryBundle>,
+            _manifest: Option<CompiledBookManifest>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn prune_stale_book_ir(
+            &self,
+            _book_name: &str,
+            _live_entries: &[(i64, String)],
+        ) -> Result<usize, DomainError> {
+            Ok(0)
+        }
+        async fn publish_compiled_book_snapshot(
+            &self,
+            _book_name: &str,
+            _expected_book_revision: Option<i64>,
+            _live_entries: &[(i64, String)],
+            _bundles: Vec<tt_domain::models::world_info::compiler::CompiledEntryBundle>,
+            _manifest: tt_ports::repositories::world_compiler_repository::BookManifestUpdate,
+        ) -> Result<usize, DomainError> {
+            Ok(0)
+        }
+        async fn delete_book_ir(&self, _book_name: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn search_units_fts(
+            &self,
+            _query: &str,
+            _book_names: &[String],
+            _limit: usize,
+        ) -> Result<
+            Vec<tt_ports::repositories::world_compiler_repository::CompiledUnitFtsHit>,
+            DomainError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    let loaded_keys = Arc::new(Mutex::new(Vec::new()));
+    let compiler_repo = CountingBatchCompilerRepo {
+        units: units.clone(),
+        loaded_keys: Arc::clone(&loaded_keys),
+    };
+
+    let empty_ineligible = HashSet::new();
+    let mut diags = Vec::new();
+    // 5th non-empty query ("汐钟议会补充") wraps back to slot 0 (`uid=1`) to verify the
+    // cross-query freshness cache loads `(book, 1)` only once across the batch.
+    let queries = [
+        "汐钟议会",
+        " ",
+        "灰帆互助会",
+        "白灯修道院",
+        "三大派系",
+        "汐钟议会补充",
+    ];
+    let outputs = query_vector_recall_batch_with_deps_and_epochs(
+        &vector_repo,
+        &embed_service,
+        &compiler_repo,
+        None,
+        &[book.to_string()],
+        &queries,
+        LocalEmbeddingModel::default(),
+        16,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut diags,
+    )
+    .await;
+
+    assert_eq!(outputs.len(), queries.len());
+    {
+        let batches = recorded_batches.lock().unwrap();
+        assert_eq!(
+            batches.len(),
+            1,
+            "multi-query search must issue a single batched embed call"
+        );
+        assert_eq!(
+            batches[0].0,
+            vec![
+                "汐钟议会",
+                "灰帆互助会",
+                "白灯修道院",
+                "三大派系",
+                "汐钟议会补充"
+            ]
+        );
+        assert!(batches[0].1, "query embeddings must set is_query=true");
+    }
+    assert!(
+        list_hashes_calls.load(Ordering::SeqCst) <= 2,
+        "book index metadata must be scanned once per batch, not once per query"
+    );
+    assert!(outputs[0].hits.unit_hits.contains_key(&units[0].unit_id));
+    assert!(
+        outputs[1].hits.unit_hits.is_empty(),
+        "blank query preserves empty slot"
+    );
+    assert!(outputs[2].hits.unit_hits.contains_key(&units[1].unit_id));
+    assert!(outputs[3].hits.unit_hits.contains_key(&units[2].unit_id));
+    assert!(outputs[4].hits.unit_hits.contains_key(&units[3].unit_id));
+    assert!(outputs[5].hits.unit_hits.contains_key(&units[0].unit_id));
+    {
+        let loaded = loaded_keys.lock().unwrap();
+        let entry1_loads = loaded
+            .iter()
+            .filter(|(b, uid)| b == book && *uid == 1)
+            .count();
+        assert_eq!(
+            entry1_loads, 1,
+            "shared batch freshness cache must load entry (book, 1) only once across overlapping queries"
+        );
+    }
+
+    // When the provider returns fewer vectors than requested, EmbeddingService::normalize_embeddings
+    // rejects the batch with an InternalError before any partial vector results can leak;
+    // batch recall fails closed with empty hits and logs `planner vector_embed_error: ...`.
+    let bad_embed_service = EmbeddingService::new(
+        Arc::new(StubRemoteEmbed),
+        Arc::new(RecordingBatchLocalEmbed {
+            recorded_batches: Arc::new(Mutex::new(Vec::new())),
+            truncate_count: true,
+        }),
+        Arc::new(StubSecrets),
+        ios_policy,
+    );
+    let mut mismatch_diags = Vec::new();
+    let mismatch_out = query_vector_recall_batch_with_deps_and_epochs(
+        &vector_repo,
+        &bad_embed_service,
+        &compiler_repo,
+        None,
+        &[book.to_string()],
+        &["q1", "q2"],
+        LocalEmbeddingModel::default(),
+        16,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut mismatch_diags,
+    )
+    .await;
+    assert_eq!(mismatch_out.len(), 2);
+    assert!(mismatch_out.iter().all(|o| o.hits.unit_hits.is_empty()));
+    assert!(
+        mismatch_diags.iter().any(|d| {
+            d.contains("planner vector_embed_error:")
+                && d.contains("returned 1 vectors for 2 inputs")
+        }),
+        "expected fail-closed vector_embed_error diagnostic for truncated batch, got: {mismatch_diags:?}"
     );
 }

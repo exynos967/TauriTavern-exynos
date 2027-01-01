@@ -215,6 +215,26 @@ impl ContextCompilerService {
         let request = request.into();
         let is_group = is_group_compile_request(&request);
 
+        // Allocate a strictly monotonic turn-ordering ticket synchronously BEFORE ANY `.await`
+        // (preset/history I/O, retrieval, `route_identity().await`) for potentially eligible live
+        // chat compilations so a slower earlier request can never out-order a newer turn's
+        // cross-turn session memory snapshot.
+        let turn_memory_ticket = if !request.read_only_preview
+            && request.up_to_message_count.is_none()
+            && request.inline_messages.is_none()
+            && !request.continue_mode
+            && request.chat_ref.is_some()
+            && matches!(
+                request.generation_type.trim().to_ascii_lowercase().as_str(),
+                "" | "normal" | "group_chat"
+            ) {
+            self.world_compiler
+                .as_ref()
+                .map(|wc| wc.allocate_turn_memory_ticket())
+        } else {
+            None
+        };
+
         // 1. Load Preset projection & generation parameters.
         let (preset_name, preset_doc) = self
             .load_preset_document(
@@ -439,6 +459,7 @@ impl ContextCompilerService {
                 compiler_mode,
                 use_world_compiler,
                 preloaded_headers,
+                turn_memory_ticket,
             )
             .await?;
 
@@ -527,7 +548,7 @@ impl ContextCompilerService {
             Finalized(Box<WorldInfoActivationResult>),
             CompilerPending {
                 session: Box<WorldInfoActivationSession>,
-                pending_commit: Option<PendingCompilerPlanCommit>,
+                pending_commit: Option<Box<PendingCompilerPlanCommit>>,
                 ejs_checkpoint: Box<TemplateSessionCheckpoint>,
             },
         }
@@ -592,7 +613,7 @@ impl ContextCompilerService {
 
             DeferredWorldInfo::CompilerPending {
                 session: Box::new(world_info_session),
-                pending_commit,
+                pending_commit: pending_commit.map(Box::new),
                 ejs_checkpoint: Box::new(wi_ejs_checkpoint),
             }
         } else {
@@ -651,7 +672,7 @@ impl ContextCompilerService {
                 ejs_checkpoint,
             } => finalize_compiler_world_info_after_budget(
                 *session,
-                pending_commit,
+                pending_commit.map(|commit| *commit),
                 *ejs_checkpoint,
                 &template_session,
                 budget_outcome,
@@ -3510,6 +3531,7 @@ mod tests {
 
     struct TestCompilerHarness {
         compiler: ContextCompilerService,
+        world_compiler: Arc<WorldCompilerService>,
         wi_repo: Arc<TestWorldInfoRepo>,
         compiler_repo: Arc<TestWorldCompilerRepo>,
         settings_repo: Arc<TestSettingsRepo>,
@@ -3594,7 +3616,7 @@ mod tests {
             tokenization_service,
             llm_connection_service,
         )
-        .with_world_compiler(world_compiler);
+        .with_world_compiler(world_compiler.clone());
         if let Some((chat_repo, secret_repo)) = chat_completion_override {
             let chat_service = Arc::new(ChatCompletionService::new(
                 chat_repo,
@@ -3614,6 +3636,7 @@ mod tests {
 
         TestCompilerHarness {
             compiler,
+            world_compiler,
             wi_repo,
             compiler_repo,
             settings_repo,
@@ -4501,6 +4524,11 @@ mod tests {
             agent_max_total_tokens: 12_000,
             agent_timeout_ms: 12_000,
             agent_model_override: None,
+            embedding_source: Default::default(),
+            api: None,
+            offline_llm_compile_enabled: true,
+            session_context: None,
+            turn_memory_ticket: None,
         };
         let mut diag_probe = Vec::new();
         assert!(
@@ -8311,6 +8339,7 @@ mod tests {
                 WorldInfoCompilerMode::CompilerLocal,
                 true,
                 Some(headers),
+                None,
             )
             .await
             .expect("begin_world_info_for_chat succeeds");
@@ -8918,12 +8947,15 @@ mod tests {
                 auto_vector_index_enabled: true,
                 local_embedding_model: LocalEmbeddingModel::HarrierOss270M.id().to_string(),
                 adaptive_retrieval_agent_enabled: false,
+                offline_llm_compile_enabled: true,
                 agent_max_steps: 9,             // clamps to 4
-                agent_max_total_tokens: 99_999, // clamps to 64_000
+                agent_max_total_tokens: 99_999, // preserve explicit large budgets
                 agent_timeout_ms: 99_999,       // clamps to 60_000
                 vector_top_k: 200,              // clamps to 128
                 vector_min_score: 0.99,         // clamps to 0.90
                 agent_model_override: Some("  deepseek-flash  ".to_string()),
+                embedding_source: tt_domain::models::settings::WorldCompilerEmbeddingSource::Local,
+                api: None,
             },
             ..Default::default()
         };
@@ -8971,7 +9003,7 @@ mod tests {
                     && d.contains("vec_min_score=0.90")
                     && d.contains("adaptive_agent=false")
                     && d.contains("agent_max_steps=4")
-                    && d.contains("agent_max_total_tokens=64000")
+                    && d.contains("agent_max_total_tokens=99999")
                     && d.contains("agent_timeout_ms=60000")
                     && d.contains("agent_steps=")
                     && d.contains("agent_tools=")
@@ -9118,12 +9150,15 @@ mod tests {
                 auto_vector_index_enabled: false,
                 local_embedding_model: "unknown/invalid-model".to_string(),
                 adaptive_retrieval_agent_enabled: true,
+                offline_llm_compile_enabled: false,
                 agent_max_steps: 0,          // clamps to 1
                 agent_max_total_tokens: 500, // clamps to 2_000
                 agent_timeout_ms: 500,       // clamps to 2_000
                 vector_top_k: 2,             // clamps to 8
                 vector_min_score: f32::NAN,  // falls back to 0.35
                 agent_model_override: None,
+                embedding_source: tt_domain::models::settings::WorldCompilerEmbeddingSource::Local,
+                api: None,
             },
             ..Default::default()
         };
@@ -9182,12 +9217,15 @@ mod tests {
                 auto_vector_index_enabled: false,
                 local_embedding_model: LocalEmbeddingModel::Qwen3Embedding06B.id().to_string(),
                 adaptive_retrieval_agent_enabled: true,
+                offline_llm_compile_enabled: true,
                 agent_max_steps: 4,
                 agent_max_total_tokens: 16_000,
                 agent_timeout_ms: 15_000,
                 vector_top_k: 48,
                 vector_min_score: 0.40,
                 agent_model_override: None,
+                embedding_source: Default::default(),
+                api: None,
             },
             ..Default::default()
         };
@@ -9225,5 +9263,1400 @@ mod tests {
             "expected in-range vNext.9 knobs to pass through verbatim: {:?}",
             exact_trace.diagnostics
         );
+    }
+
+    #[tokio::test]
+    async fn vnext13_offline_llm_compile_plumbing_and_conditional_edge_evaluation_through_context_compiler()
+     {
+        struct ConditionalAndCompileMockLlm {
+            status_for_e1: Mutex<String>,
+            agent_calls: AtomicUsize,
+            compile_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl WorldCompilerLlmClient for ConditionalAndCompileMockLlm {
+            async fn complete(
+                &self,
+                req: CompilerLlmRequest,
+            ) -> Result<CompilerLlmResponse, ApplicationError> {
+                if req.user_prompt.contains("CANDIDATES (") {
+                    self.agent_calls.fetch_add(1, Ordering::SeqCst);
+                    let status = self.status_for_e1.lock().await.clone();
+                    let first_unit_id = req
+                        .user_prompt
+                        .lines()
+                        .find_map(|line| {
+                            let rest = line.strip_prefix('[')?;
+                            let end = rest.find(']')?;
+                            Some(rest[..end].to_string())
+                        })
+                        .unwrap_or_default();
+                    let body = json!({
+                        "action": "finish",
+                        "rejected_false_positives": [],
+                        "selected_world_facts": [first_unit_id],
+                        "selected_characters": [],
+                        "selected_skills": [],
+                        "selected_references": [],
+                        "need_verbatim_spans": [first_unit_id],
+                        "lookup_queries": [],
+                        "conditional_edge_decisions": [
+                            { "edge_id": "E1", "status": status, "reason": "context_compiler_test" }
+                        ],
+                        "synthesized_craft_and_rules": null
+                    });
+                    return Ok(CompilerLlmResponse {
+                        text: body.to_string(),
+                        prompt_tokens: 150,
+                        completion_tokens: 45,
+                    });
+                }
+
+                // Background offline LLM semantic compile request: return valid minimal compiler JSON.
+                self.compile_calls.fetch_add(1, Ordering::SeqCst);
+                let compile_json = json!({
+                    "role_kind": "declarative_entity",
+                    "core_card": "银月短刃：仅在满月之夜触发月蚀仪式。",
+                    "disambiguation_hints": ["银月短刃", "满月"],
+                    "units": [
+                        {
+                            "title": "银月短刃",
+                            "unit_kind": "entity_facet",
+                            "facet": "core",
+                            "domain_slot": "entity:core",
+                            "compact_text": "银月短刃（CTX_DAGGER_01）只有在满月之夜才会触发【月蚀仪式】。",
+                            "activation_condition": "When 银月短刃 is present in scene",
+                            "trigger_intents": ["银月短刃"]
+                        }
+                    ],
+                    "triples": [],
+                    "dependencies": [
+                        {
+                            "target_mention": "月蚀仪式",
+                            "relation": "triggers",
+                            "polarity": "positive",
+                            "activation_confidence": 0.95,
+                            "activation_condition": "只有在满月之夜"
+                        }
+                    ]
+                });
+                Ok(CompilerLlmResponse {
+                    text: compile_json.to_string(),
+                    prompt_tokens: 200,
+                    completion_tokens: 80,
+                })
+            }
+        }
+
+        let book = "V13ContextCompilerBook";
+        let mock_llm = Arc::new(ConditionalAndCompileMockLlm {
+            status_for_e1: Mutex::new("unsatisfied".to_string()),
+            agent_calls: AtomicUsize::new(0),
+            compile_calls: AtomicUsize::new(0),
+        });
+        let harness = build_test_harness(
+            json!({
+                "world_info_settings": {
+                    "world_info_compiler_mode": "compiler_llm"
+                }
+            }),
+            Some(mock_llm.clone()),
+        );
+
+        // Long foreground entry (> 220 tokens) so `maybe_schedule_background_llm_compile` finds
+        // an eligible `LocalHeuristic` upgrade candidate when `offline_llm_compile_enabled = true`.
+        let long_dagger_body = format!(
+            "银月短刃（CTX_DAGGER_01）是银月议会以星铁打造的祭仪短刀。银月短刃只有在满月之夜才会触发【月蚀仪式】。\n{}",
+            "这柄短刃平时收藏在静谧礼拜堂的黑曜石陈列盒中，护手雕有双翼弯月徽记，刃身镌刻古老历法刻度，守夜学者定期使用松节油保养以维持光泽。".repeat(8)
+        );
+        let dagger = make_entry(book, 1, "银月短刃", &["银月短刃"], &long_dagger_body, false);
+        assert!(
+            dagger.token_count > 220,
+            "fixture must exceed 220-token LLM upgrade threshold, got {}",
+            dagger.token_count
+        );
+        let eclipse = make_entry(
+            book,
+            2,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "月蚀仪式（CTX_ECLIPSE_02）会立刻唤醒受术者体内的【赤月血脉】。",
+            false,
+        );
+        let bloodline = make_entry(
+            book,
+            3,
+            "赤月血脉",
+            &["赤月血脉"],
+            "赤月血脉（CTX_BLOODLINE_03）赋予红月凝滞之力。",
+            false,
+        );
+        harness
+            .wi_repo
+            .put_book(book, vec![dagger, eclipse, bloodline])
+            .await;
+
+        // Part A: `offline_llm_compile_enabled = false`, new moon (`E1: unsatisfied`).
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-v13-cond-a" } }),
+            json!({ "is_user": true, "mes": "今天是新月，不是满月。我拿起银月短刃。" }),
+        ];
+        harness
+            .settings_repo
+            .save_tauritavern_settings(&TauriTavernSettings {
+                world_compiler: WorldCompilerSettings {
+                    mode: Some("compiler_llm".to_string()),
+                    auto_vector_index_enabled: false,
+                    adaptive_retrieval_agent_enabled: true,
+                    offline_llm_compile_enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("save settings with offline_llm_compile_enabled=false");
+
+        let compiled_unsat = harness
+            .compiler
+            .compile_chat_context(CompileChatContextInput {
+                chat_ref: Some(AgentChatRef::Character {
+                    character_id: "Alice".to_string(),
+                    file_name: "chat-v13-cond-a.jsonl".to_string(),
+                }),
+                stable_chat_id: "chat-v13-cond-a".to_string(),
+                inline_preset: Some(simple_preset("你是旁白。")),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                include_world_info: true,
+                read_only_preview: false,
+                ..Default::default()
+            })
+            .await
+            .expect("Part A compile succeeds");
+
+        assert_eq!(
+            mock_llm.agent_calls.load(Ordering::SeqCst),
+            1,
+            "Part A must invoke Agent once to adjudicate conditional edge E1"
+        );
+        let tail_unsat = join_segment_texts(
+            &compiled_unsat,
+            compiled_unsat.history_end_index..compiled_unsat.messages.len(),
+        );
+        assert!(
+            tail_unsat.contains("CTX_DAGGER_01"),
+            "Part A must keep source unit:\n{tail_unsat}"
+        );
+        assert!(
+            !tail_unsat.contains("CTX_ECLIPSE_02") && !tail_unsat.contains("CTX_BLOODLINE_03"),
+            "Part A unsatisfied E1 must block downstream:\n{tail_unsat}"
+        );
+        let trace_a = compiled_unsat
+            .provenance
+            .world_info_trace
+            .as_ref()
+            .expect("Part A trace present");
+        assert!(
+            trace_a.diagnostics.iter().any(|d| {
+                d.contains("llm=true")
+                    && d.contains("offline_llm_compile=false")
+                    && d.contains("cond_eval=1")
+                    && d.contains("cond_unsat=1")
+                    && d.contains("bg_llm_compile=[]")
+            }),
+            "Part A must record llm=true, offline_llm_compile=false, cond_unsat=1, empty bg_llm_compile: {:?}",
+            trace_a.diagnostics
+        );
+        assert_eq!(
+            mock_llm.compile_calls.load(Ordering::SeqCst),
+            0,
+            "offline_llm_compile_enabled=false must never spawn background LLM compile"
+        );
+
+        // Part B: `offline_llm_compile_enabled = true`, full moon (`E1: satisfied`).
+        *mock_llm.status_for_e1.lock().await = "satisfied".to_string();
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-v13-cond-b" } }),
+            json!({ "is_user": true, "mes": "今晚是满月之夜。我拿起银月短刃。" }),
+        ];
+        harness
+            .settings_repo
+            .save_tauritavern_settings(&TauriTavernSettings {
+                world_compiler: WorldCompilerSettings {
+                    mode: Some("compiler_llm".to_string()),
+                    auto_vector_index_enabled: false,
+                    adaptive_retrieval_agent_enabled: true,
+                    offline_llm_compile_enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("save settings with offline_llm_compile_enabled=true");
+
+        let compiled_sat = harness
+            .compiler
+            .compile_chat_context(CompileChatContextInput {
+                chat_ref: Some(AgentChatRef::Character {
+                    character_id: "Alice".to_string(),
+                    file_name: "chat-v13-cond-b.jsonl".to_string(),
+                }),
+                stable_chat_id: "chat-v13-cond-b".to_string(),
+                inline_preset: Some(simple_preset("你是旁白。")),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                include_world_info: true,
+                read_only_preview: false,
+                ..Default::default()
+            })
+            .await
+            .expect("Part B compile succeeds");
+
+        assert_eq!(
+            mock_llm.agent_calls.load(Ordering::SeqCst),
+            2,
+            "Part B must invoke Agent once (total 2 agent calls)"
+        );
+        let tail_sat = join_segment_texts(
+            &compiled_sat,
+            compiled_sat.history_end_index..compiled_sat.messages.len(),
+        );
+        for expected in ["CTX_DAGGER_01", "CTX_ECLIPSE_02", "CTX_BLOODLINE_03"] {
+            assert!(
+                tail_sat.contains(expected),
+                "Part B satisfied E1 must deliver full chain `{expected}`:\n{tail_sat}"
+            );
+        }
+        let trace_b = compiled_sat
+            .provenance
+            .world_info_trace
+            .as_ref()
+            .expect("Part B trace present");
+        assert!(
+            trace_b.diagnostics.iter().any(|d| {
+                d.contains("llm=true")
+                    && d.contains("offline_llm_compile=true")
+                    && d.contains("cond_eval=1")
+                    && d.contains("cond_sat=1")
+                    && d.contains(&format!("bg_llm_compile=[{book}]"))
+            }),
+            "Part B must queue background LLM compile and report cond_sat=1: {:?}",
+            trace_b.diagnostics
+        );
+
+        // Wait briefly for the spawned background LLM compile task to finish upgrading uid 1.
+        for _ in 0..40 {
+            if mock_llm.compile_calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            mock_llm.compile_calls.load(Ordering::SeqCst) >= 1,
+            "background LLM compile task must execute offline LLM upgrade"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_compiler_llm_chat_background_invalid_json_governs_untriggered_entry_without_blocking_or_agent_budget_leak()
+     {
+        use crate::services::world_compiler_service::{
+            BackgroundLlmGovernanceConfig, CompilerLlmRequest, CompilerLlmResponse,
+        };
+        use std::sync::atomic::AtomicI64;
+
+        struct ChatBgInvalidJsonMockLlm {
+            route: std::sync::Mutex<String>,
+            invalid_uids: std::sync::Mutex<HashSet<i64>>,
+            compile_calls_by_uid: std::sync::Mutex<HashMap<i64, usize>>,
+            agent_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl WorldCompilerLlmClient for ChatBgInvalidJsonMockLlm {
+            async fn complete(
+                &self,
+                req: CompilerLlmRequest,
+            ) -> Result<CompilerLlmResponse, ApplicationError> {
+                if req.system_prompt.contains("offline WorldInfo IR compiler") {
+                    let parsed: Value =
+                        serde_json::from_str(&req.user_prompt).unwrap_or(Value::Null);
+                    let uid = parsed["uid"].as_i64().unwrap_or(-1);
+                    *self
+                        .compile_calls_by_uid
+                        .lock()
+                        .unwrap()
+                        .entry(uid)
+                        .or_default() += 1;
+                    if self.invalid_uids.lock().unwrap().contains(&uid) {
+                        return Ok(CompilerLlmResponse {
+                            text: "invalid-json SECRET_CHAT_BODY_991 sk-live-secret-do-not-log"
+                                .to_string(),
+                            prompt_tokens: 506,
+                            completion_tokens: 18,
+                        });
+                    }
+                    let unit_id = parsed["units"][0]["unit_id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    return Ok(CompilerLlmResponse {
+                        text: json!({
+                            "core_card": format!("核心摘要#{uid}"),
+                            "units": [{
+                                "unit_id": unit_id,
+                                "title": format!("条目#{uid}"),
+                                "compact_text": "已离线语义编译。"
+                            }],
+                            "triples": [],
+                            "dependencies": []
+                        })
+                        .to_string(),
+                        prompt_tokens: 506,
+                        completion_tokens: 40,
+                    });
+                }
+
+                self.agent_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(CompilerLlmResponse {
+                    text: json!({
+                        "action": "finish",
+                        "selected_world_facts": [],
+                        "selected_characters": [],
+                        "selected_skills": [],
+                        "selected_references": [],
+                        "need_verbatim_spans": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 120,
+                    completion_tokens: 24,
+                })
+            }
+
+            async fn route_identity(&self) -> String {
+                self.route.lock().unwrap().clone()
+            }
+        }
+
+        let mock_llm = Arc::new(ChatBgInvalidJsonMockLlm {
+            route: std::sync::Mutex::new("chat-route-alpha".to_string()),
+            invalid_uids: std::sync::Mutex::new([1].into_iter().collect()),
+            compile_calls_by_uid: std::sync::Mutex::new(HashMap::new()),
+            agent_calls: AtomicUsize::new(0),
+        });
+        let clock_ms = Arc::new(AtomicI64::new(2_000_000));
+        let clock_clone = Arc::clone(&clock_ms);
+
+        let mut harness = build_test_harness(
+            json!({
+                "world_info_settings": {
+                    "world_info_compiler_mode": "compiler_llm"
+                }
+            }),
+            Some(mock_llm.clone()),
+        );
+        let governed_wc = Arc::new(
+            WorldCompilerService::new(harness.wi_repo.clone(), harness.compiler_repo.clone())
+                .with_background_llm_governance_and_clock(
+                    BackgroundLlmGovernanceConfig {
+                        max_entry_attempts: 3,
+                        base_backoff_ms: 60_000,
+                        max_backoff_ms: 300_000,
+                        ..Default::default()
+                    },
+                    Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+                ),
+        );
+        harness.world_compiler = governed_wc.clone();
+        harness.compiler = harness.compiler.with_world_compiler(governed_wc);
+
+        // Default CompilerLlm settings (offline_llm_compile_enabled defaults to true).
+        harness
+            .settings_repo
+            .save_tauritavern_settings(&TauriTavernSettings {
+                world_compiler: WorldCompilerSettings {
+                    mode: Some("compiler_llm".to_string()),
+                    auto_vector_index_enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("save default compiler_llm settings");
+
+        // Untriggered ~506-token foreground entry (keyword "深海遗迹" never appears in chat).
+        let book = "未触发五百Token治理书";
+        let untriggered_body = "深海遗迹是沉没于极北海渊下的古文明观测站，内部记载潮汐历法、秘银星轨与远古守望者规约，正文刻意保持在五百 token 左右。".repeat(14);
+        let entry_506 = make_entry(book, 1, "深海遗迹", &["深海遗迹"], &untriggered_body, false);
+        assert!(
+            entry_506.token_count >= 450,
+            "expected ~506-token untriggered entry, got {}",
+            entry_506.token_count
+        );
+        harness
+            .wi_repo
+            .put_book(book, vec![entry_506.clone()])
+            .await;
+
+        // 3 consecutive normal chat turns with non-matching casual text: MUST incur 1/0/0 calls!
+        let mut per_turn_bg_calls = Vec::new();
+        for turn in 0..3 {
+            clock_ms.store(2_000_000 + turn * 5_000, Ordering::SeqCst);
+            *harness.basic_repos.persisted_chat.lock().await = vec![
+                json!({ "chat_metadata": { "integrity": format!("chat-bg-gov-{turn}") } }),
+                json!({ "is_user": true, "mes": "今天天气真好，我们去集市买点面包吧。" }),
+            ];
+            let before = *mock_llm
+                .compile_calls_by_uid
+                .lock()
+                .unwrap()
+                .get(&1)
+                .unwrap_or(&0);
+            let compiled = harness
+                .compiler
+                .compile_chat_context(CompileChatContextInput {
+                    chat_ref: Some(AgentChatRef::Character {
+                        character_id: "Alice".to_string(),
+                        file_name: format!("chat-bg-gov-{turn}.jsonl"),
+                    }),
+                    stable_chat_id: format!("chat-bg-gov-{turn}"),
+                    inline_preset: Some(simple_preset("你是旁白。")),
+                    extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                    include_world_info: true,
+                    read_only_preview: false,
+                    ..Default::default()
+                })
+                .await
+                .expect("chat compile succeeds without blocking");
+            harness
+                .world_compiler
+                .wait_for_background_llm_compiles()
+                .await;
+            let after = *mock_llm
+                .compile_calls_by_uid
+                .lock()
+                .unwrap()
+                .get(&1)
+                .unwrap_or(&0);
+            per_turn_bg_calls.push(after - before);
+
+            let trace = compiled
+                .provenance
+                .world_info_trace
+                .as_ref()
+                .expect("trace present");
+            // Background governance must never leak raw body/secrets into diagnostics,
+            // nor charge online Agent token counters.
+            for diag in &trace.diagnostics {
+                assert!(
+                    !diag.contains("SECRET_CHAT_BODY_991") && !diag.contains("sk-live-secret"),
+                    "chat diagnostics leaked body/secret: {diag}"
+                );
+            }
+            assert!(
+                trace
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("agent_prompt_tok=0")
+                        && d.contains("agent_completion_tok=0")),
+                "background offline LLM compile tokens MUST NOT charge online Agent budget: {:?}",
+                trace.diagnostics
+            );
+        }
+        assert_eq!(
+            per_turn_bg_calls,
+            vec![1, 0, 0],
+            "reproduced 506-token invalid-json entry must drop from 1/1/1 to 1/0/0"
+        );
+
+        // Read-only preview MUST remain completely unaffected and incur 0 background calls.
+        let before_preview = *mock_llm
+            .compile_calls_by_uid
+            .lock()
+            .unwrap()
+            .get(&1)
+            .unwrap_or(&0);
+        let preview = harness
+            .compiler
+            .compile_chat_context(CompileChatContextInput {
+                chat_ref: Some(AgentChatRef::Character {
+                    character_id: "Alice".to_string(),
+                    file_name: "chat-bg-gov-preview.jsonl".to_string(),
+                }),
+                stable_chat_id: "chat-bg-gov-preview".to_string(),
+                inline_preset: Some(simple_preset("你是旁白。")),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                include_world_info: true,
+                read_only_preview: true,
+                ..Default::default()
+            })
+            .await
+            .expect("read_only_preview succeeds");
+        harness
+            .world_compiler
+            .wait_for_background_llm_compiles()
+            .await;
+        assert_eq!(
+            *mock_llm
+                .compile_calls_by_uid
+                .lock()
+                .unwrap()
+                .get(&1)
+                .unwrap_or(&0),
+            before_preview
+        );
+        assert!(
+            preview
+                .provenance
+                .world_info_trace
+                .as_ref()
+                .is_some_and(|t| t
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("read_only_preview")))
+        );
+
+        // Adding a sibling untriggered entry uid=2 in the same book schedules the book, upgrades
+        // uid=2, and NEVER bypasses uid=1's cooldown!
+        let sibling_2 = make_entry(
+            book,
+            2,
+            "苍穹星图",
+            &["苍穹星图"],
+            &format!("苍穹星图记录极光与星潮。{untriggered_body}"),
+            false,
+        );
+        harness
+            .wi_repo
+            .put_book(book, vec![entry_506, sibling_2])
+            .await;
+        clock_ms.store(2_000_000 + 15_000, Ordering::SeqCst);
+        let _ = harness
+            .compiler
+            .compile_chat_context(CompileChatContextInput {
+                chat_ref: Some(AgentChatRef::Character {
+                    character_id: "Alice".to_string(),
+                    file_name: "chat-bg-gov-sib.jsonl".to_string(),
+                }),
+                stable_chat_id: "chat-bg-gov-sib".to_string(),
+                inline_preset: Some(simple_preset("你是旁白。")),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                include_world_info: true,
+                read_only_preview: false,
+                ..Default::default()
+            })
+            .await
+            .expect("sibling chat compile succeeds");
+        harness
+            .world_compiler
+            .wait_for_background_llm_compiles()
+            .await;
+        assert_eq!(
+            *mock_llm
+                .compile_calls_by_uid
+                .lock()
+                .unwrap()
+                .get(&1)
+                .unwrap_or(&0),
+            1,
+            "uid=1 MUST NOT be called when sibling uid=2 triggers same-book scheduling"
+        );
+        assert_eq!(
+            *mock_llm
+                .compile_calls_by_uid
+                .lock()
+                .unwrap()
+                .get(&2)
+                .unwrap_or(&0),
+            1,
+            "sibling uid=2 MUST upgrade normally"
+        );
+
+        let snap = harness.world_compiler.background_llm_governance_snapshot();
+        assert_eq!(snap.total_llm_calls, 2);
+        assert_eq!(snap.total_succeeded_entries, 1);
+        assert_eq!(snap.total_failed_entries, 1);
+        assert_eq!(snap.reported_prompt_tokens, 1012);
+        assert_eq!(snap.reported_completion_tokens, 58);
+        assert!(!snap.accounting_has_estimates);
+    }
+
+    #[tokio::test]
+    async fn compile_chat_context_cross_turn_memory_stable_prefix_conditional_flip_and_isolation() {
+        use crate::services::world_compiler_service::{CompilerLlmRequest, CompilerLlmResponse};
+        use tt_domain::models::world_info::WorldEntry;
+
+        struct CrossTurnScriptedLlm {
+            route: std::sync::Mutex<String>,
+            fail_next: std::sync::Mutex<bool>,
+            decision_status: std::sync::Mutex<String>,
+            captured_prompts: std::sync::Mutex<Vec<CompilerLlmRequest>>,
+        }
+
+        #[async_trait]
+        impl WorldCompilerLlmClient for CrossTurnScriptedLlm {
+            async fn complete(
+                &self,
+                req: CompilerLlmRequest,
+            ) -> Result<CompilerLlmResponse, ApplicationError> {
+                if req.system_prompt.contains("offline WorldInfo IR compiler") {
+                    return Ok(CompilerLlmResponse {
+                        text: "{}".to_string(),
+                        prompt_tokens: 100,
+                        completion_tokens: 10,
+                    });
+                }
+                self.captured_prompts.lock().unwrap().push(req.clone());
+                if *self.fail_next.lock().unwrap() {
+                    return Err(ApplicationError::Transient(
+                        "simulated upstream timeout".to_string(),
+                    ));
+                }
+                // Extract the first presented candidate unit_id from `CANDIDATES (...)` (`[unit_id] #1 ...`).
+                let first_unit_id = req
+                    .user_prompt
+                    .lines()
+                    .find_map(|line| {
+                        let rest = line.strip_prefix('[')?;
+                        let (id, tail) = rest.split_once("] #1 ")?;
+                        (!tail.is_empty()).then(|| id.to_string())
+                    })
+                    .unwrap_or_default();
+                let has_e1 = req.user_prompt.contains("id=E1");
+                let status = self.decision_status.lock().unwrap().clone();
+                let cond_decisions = if has_e1 {
+                    json!([{ "edge_id": "E1", "status": status, "reason": "按本轮实时上下文裁决" }])
+                } else {
+                    json!([])
+                };
+                let selected = if first_unit_id.is_empty() {
+                    json!([])
+                } else {
+                    json!([first_unit_id])
+                };
+                Ok(CompilerLlmResponse {
+                    text: json!({
+                        "action": "finish",
+                        "rejected_false_positives": [],
+                        "selected_world_facts": selected,
+                        "selected_characters": [],
+                        "selected_skills": [],
+                        "selected_references": [],
+                        "need_verbatim_spans": [],
+                        "lookup_queries": [],
+                        "conditional_edge_decisions": cond_decisions,
+                        "synthesized_craft_and_rules": null
+                    })
+                    .to_string(),
+                    prompt_tokens: 520,
+                    completion_tokens: 55,
+                })
+            }
+
+            async fn route_identity(&self) -> String {
+                self.route.lock().unwrap().clone()
+            }
+        }
+
+        let llm = Arc::new(CrossTurnScriptedLlm {
+            route: std::sync::Mutex::new("route-alpha".to_string()),
+            fail_next: std::sync::Mutex::new(false),
+            decision_status: std::sync::Mutex::new("unsatisfied".to_string()),
+            captured_prompts: std::sync::Mutex::new(Vec::new()),
+        });
+
+        let harness = build_test_harness(
+            json!({
+                "world_info_settings": {
+                    "world_info_compiler_mode": "compiler_llm"
+                }
+            }),
+            Some(llm.clone()),
+        );
+        harness
+            .settings_repo
+            .save_tauritavern_settings(&TauriTavernSettings {
+                world_compiler: WorldCompilerSettings {
+                    mode: Some("compiler_llm".to_string()),
+                    auto_vector_index_enabled: false,
+                    offline_llm_compile_enabled: false,
+                    adaptive_retrieval_agent_enabled: true,
+                    agent_max_steps: 3,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("save compiler_llm settings");
+
+        let book = "跨回合场景记忆测试书";
+        let make_chain_entry = |uid: i64, comment: &str, keys: &[&str], content: &str| {
+            let mut e: WorldEntry = make_entry(book, uid, comment, keys, content, false);
+            e.prevent_recursion = true;
+            if (2..=4).contains(&uid) {
+                e.exclude_recursion = true;
+            }
+            e
+        };
+        let hop1 = make_chain_entry(
+            1,
+            "滴血银匕",
+            &["银匕首"],
+            "滴血银匕：一柄仪祭短刃，刃身中央有一道血槽；每当凹槽沾染鲜血时，立刻唤醒月蚀仪式（HOP1_SILVER_DAGGER）。",
+        );
+        let hop2 = make_chain_entry(
+            2,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "月蚀仪式：禁忌共鸣术式，三息内强制唤醒赤月血脉（HOP2_ECLIPSE_RITUAL）。",
+        );
+        let hop3 = make_chain_entry(
+            3,
+            "赤月血脉",
+            &["赤月血脉"],
+            "赤月血脉：守夜人后裔血统，必然引动血脉觉醒检定（HOP3_CRIMSON_BLOODLINE）。",
+        );
+        let hop4 = make_chain_entry(
+            4,
+            "血脉觉醒检定",
+            &["血脉觉醒检定"],
+            "血脉觉醒检定｜玩法判定规则：检定公式 2d6 + 意志 >= 9，失败陷入红月狂化（HOP4_AWAKENING_CHECK）。",
+        );
+        let tavern = make_chain_entry(
+            5,
+            "旧港口酒馆",
+            &["旧港口酒馆", "热麦酒"],
+            "旧港口酒馆：雾港石阶尽头的老木屋，招牌热麦酒 3 铜币（SIMPLE_TAVERN_FACT）。",
+        );
+        let dyn_entry = make_chain_entry(
+            6,
+            "动态天气石",
+            &["银匕首"],
+            "<% if (getvar('rain')) { %>暴雨<% } else { %>晴朗<% } %> 动态天气石（DYN_STONE_6）。",
+        );
+        harness
+            .wi_repo
+            .put_book(
+                book,
+                vec![
+                    hop1.clone(),
+                    hop2.clone(),
+                    hop3.clone(),
+                    hop4.clone(),
+                    tavern.clone(),
+                    dyn_entry.clone(),
+                ],
+            )
+            .await;
+
+        let brief_text = |ctx: &CompiledContext| -> String {
+            ctx.messages
+                .iter()
+                .map(super::messages::message_plain_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let diags = |ctx: &CompiledContext| -> Vec<String> {
+            ctx.provenance
+                .world_info_trace
+                .as_ref()
+                .map(|t| t.diagnostics.clone())
+                .unwrap_or_default()
+        };
+
+        // Helper boxing each compile call so sequential `.await` calls in tests never bloat one
+        // single debug-mode async stack frame.
+        fn run_compile<'a>(
+            compiler: &'a ContextCompilerService,
+            input: CompileChatContextInput,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<CompiledContext, ApplicationError>> + 'a>,
+        > {
+            Box::pin(compiler.compile_chat_context(input))
+        }
+
+        // 1. Forward continuous turns: Turn 1 observe (`unsatisfied` -> 1/4) -> Turn 2 blood trigger
+        //    (`satisfied` -> 4/4). Verifies stable prefix, non-binding scene hint, dynamic exclusion,
+        //    and fresh condition re-evaluation without caching `unsatisfied`.
+        let chat_a = AgentChatRef::Character {
+            character_id: "Alice".to_string(),
+            file_name: "chat-cross-turn-a.jsonl".to_string(),
+        };
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-cross-turn-a" } }),
+            json!({ "is_user": true, "mes": "我隔着玻璃柜远观那柄银匕首。" }),
+        ];
+        {
+            let t1 = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("Turn 1 succeeds");
+            let t1_text = brief_text(&t1);
+            assert!(t1_text.contains("HOP1_SILVER_DAGGER"));
+            assert!(!t1_text.contains("HOP2_ECLIPSE_RITUAL"));
+            assert!(
+                diags(&t1).iter().any(
+                    |d| d.contains("planner turn_memory: status=miss reason=no_prior_snapshot")
+                ),
+                "Turn 1 diagnostics: {:?}",
+                diags(&t1)
+            );
+        }
+        let t1_prompt = llm
+            .captured_prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .user_prompt
+            .clone();
+        assert!(
+            t1_prompt.find("BOOKS:").unwrap() < t1_prompt.find("CANDIDATES (").unwrap()
+                && t1_prompt.find("CANDIDATES (").unwrap() < t1_prompt.find("USER:").unwrap(),
+            "stable prefix must place BOOKS + CANDIDATES before USER:\n{t1_prompt}"
+        );
+        assert!(!t1_prompt.contains("PREV_SCENE_HINT"));
+
+        // Turn 2: immediate continuation (assistant reply + new user blood-trigger turn).
+        *llm.decision_status.lock().unwrap() = "satisfied".to_string();
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-cross-turn-a" } }),
+            json!({ "is_user": true, "mes": "我隔着玻璃柜远观那柄银匕首。" }),
+            json!({ "is_user": false, "mes": "银匕首在灯光下泛着冷冽微光。" }),
+            json!({ "is_user": true, "mes": "我打开展柜，划破指尖把血滴在银匕首凹槽上。" }),
+        ];
+        {
+            let t2 = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("Turn 2 succeeds");
+            let t2_text = brief_text(&t2);
+            for marker in [
+                "HOP1_SILVER_DAGGER",
+                "HOP2_ECLIPSE_RITUAL",
+                "HOP3_CRIMSON_BLOODLINE",
+                "HOP4_AWAKENING_CHECK",
+            ] {
+                assert!(
+                    t2_text.contains(marker),
+                    "Turn 2 must freshly recall full 4/4 chain ({marker}):\n{t2_text}"
+                );
+            }
+            assert!(
+                diags(&t2).iter().any(|d| d
+                    .contains("planner turn_memory: status=hit reason=continued_turn")
+                    && d.contains("reused_units=1")
+                    && d.contains("scene_hint_units=1")
+                    && !d.contains("common_prefix_chars=0")),
+                "Turn 2 must hit turn memory with reused unit, scene hint & common prefix: {:?}",
+                diags(&t2)
+            );
+        }
+        let t2_prompt = llm
+            .captured_prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .user_prompt
+            .clone();
+        assert!(
+            t2_prompt.contains("PREV_SCENE_HINT (non-binding cue") && t2_prompt.contains(": #1\n"),
+            "Turn 2 must include non-binding #1 scene hint (excluding dynamic uid=6):\n{t2_prompt}"
+        );
+        assert!(
+            t2_prompt.find("USER:").unwrap() < t2_prompt.find("PREV_SCENE_HINT").unwrap(),
+            "PREV_SCENE_HINT must sit AFTER USER so BOOKS+CANDIDATES prefix stays stable"
+        );
+        // Verify real byte-identical shared prefix between Turn 1 and Turn 2 prompts.
+        let shared_prefix_chars = t1_prompt
+            .chars()
+            .zip(t2_prompt.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert!(
+            shared_prefix_chars >= t1_prompt.find("USER:").unwrap().min(100),
+            "Turn 1 & Turn 2 prompts must share a substantial byte-identical prefix (got {shared_prefix_chars})"
+        );
+
+        // 2. Duplicate reroll of Turn 2 (identical messages) -> MUST MISS (`duplicate_turn`).
+        {
+            let t2_reroll = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("Turn 2 reroll succeeds");
+            assert!(
+                diags(&t2_reroll)
+                    .iter()
+                    .any(|d| d.contains("planner turn_memory: status=miss reason=duplicate_turn")),
+                "Duplicate reroll must NOT reuse Turn 2 snapshot: {:?}",
+                diags(&t2_reroll)
+            );
+        }
+
+        // 3. Reverse continuous turn on Turn 3: Turn 2 had 4/4 (`satisfied`) -> Turn 3 puts dagger
+        //    away and merely observes (`unsatisfied`) -> MUST hit Turn 2, NOT leak hop2..hop4!
+        *llm.decision_status.lock().unwrap() = "unsatisfied".to_string();
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-cross-turn-a" } }),
+            json!({ "is_user": true, "mes": "我隔着玻璃柜远观那柄银匕首。" }),
+            json!({ "is_user": false, "mes": "银匕首在灯光下泛着冷冽微光。" }),
+            json!({ "is_user": true, "mes": "我打开展柜，划破指尖把血滴在银匕首凹槽上。" }),
+            json!({ "is_user": false, "mes": "暗红月环散去后你擦干了匕首。" }),
+            json!({ "is_user": true, "mes": "我把擦净的银匕首放回柜子，只静静看着它。" }),
+        ];
+        {
+            let t3_rev = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("Turn 3 reverse succeeds");
+            let t3_text = brief_text(&t3_rev);
+            assert!(t3_text.contains("HOP1_SILVER_DAGGER"));
+            assert!(
+                !t3_text.contains("HOP2_ECLIPSE_RITUAL")
+                    && !t3_text.contains("HOP3_CRIMSON_BLOODLINE")
+                    && !t3_text.contains("HOP4_AWAKENING_CHECK"),
+                "Reverse turn unsatisfied must NOT leak Turn 2 downstream:\n{t3_text}"
+            );
+            assert!(
+                diags(&t3_rev).iter().any(|d| d
+                    .contains("planner turn_memory: status=hit reason=continued_turn")
+                    && !d.contains("scene_hint_units=0")),
+                "Turn 3 reverse must hit Turn 2 with non-empty legal-candidate intersection hint while leaking zero hop2..4: {:?}",
+                diags(&t3_rev)
+            );
+        }
+
+        // 4. Isolation checks: different chat, different speaker, different route, different
+        //    `cache_scope_suffix` -> ALL MISS!
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-cross-turn-b" } }),
+            json!({ "is_user": true, "mes": "我隔着玻璃柜远观那柄银匕首。" }),
+            json!({ "is_user": false, "mes": "银匕首在灯光下泛着冷冽微光。" }),
+            json!({ "is_user": true, "mes": "我打开展柜，划破指尖把血滴在银匕首凹槽上。" }),
+            json!({ "is_user": false, "mes": "暗红月环散去后你擦干了匕首。" }),
+            json!({ "is_user": true, "mes": "我把擦净的银匕首放回柜子，只静静看着它。" }),
+            json!({ "is_user": false, "mes": "展柜重新锁上。" }),
+            json!({ "is_user": true, "mes": "我再次望向银匕首。" }),
+        ];
+        {
+            let other_chat = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(AgentChatRef::Character {
+                        character_id: "Alice".to_string(),
+                        file_name: "chat-cross-turn-b.jsonl".to_string(),
+                    }),
+                    stable_chat_id: "chat-cross-turn-b".to_string(),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("Chat B succeeds");
+            assert!(
+                diags(&other_chat).iter().any(
+                    |d| d.contains("planner turn_memory: status=miss reason=no_prior_snapshot")
+                ),
+                "Different stable_chat_id must be isolated: {:?}",
+                diags(&other_chat)
+            );
+        }
+
+        // Route, speaker, and `cache_scope_suffix` isolation on Chat A -> ALL MISS!
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-cross-turn-a" } }),
+            json!({ "is_user": true, "mes": "我隔着玻璃柜远观那柄银匕首。" }),
+            json!({ "is_user": false, "mes": "银匕首在灯光下泛着冷冽微光。" }),
+            json!({ "is_user": true, "mes": "我打开展柜，划破指尖把血滴在银匕首凹槽上。" }),
+            json!({ "is_user": false, "mes": "暗红月环散去后你擦干了匕首。" }),
+            json!({ "is_user": true, "mes": "我把擦净的银匕首放回柜子，只静静看着它。" }),
+            json!({ "is_user": false, "mes": "展柜重新锁上。" }),
+            json!({ "is_user": true, "mes": "我顺便检查银匕首的纹路。" }),
+        ];
+        *llm.route.lock().unwrap() = "route-beta".to_string();
+        {
+            let route_switch = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("route switch succeeds");
+            assert!(
+                diags(&route_switch).iter().any(
+                    |d| d.contains("planner turn_memory: status=miss reason=no_prior_snapshot")
+                ),
+                "Switching LLM route must isolate turn memory: {:?}",
+                diags(&route_switch)
+            );
+        }
+        *llm.route.lock().unwrap() = "route-alpha".to_string();
+
+        {
+            let speaker_switch = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    active_character_name: Some("BobSpeaker".to_string()),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("speaker switch succeeds");
+            assert!(
+                diags(&speaker_switch).iter().any(
+                    |d| d.contains("planner turn_memory: status=miss reason=no_prior_snapshot")
+                ),
+                "Switching speaker must isolate turn memory: {:?}",
+                diags(&speaker_switch)
+            );
+        }
+
+        {
+            let suffix_switch = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    cache_scope_suffix: Some("branch-alt".to_string()),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("cache_scope_suffix switch succeeds");
+            assert!(
+                diags(&suffix_switch).iter().any(
+                    |d| d.contains("planner turn_memory: status=miss reason=no_prior_snapshot")
+                ),
+                "Different cache_scope_suffix must isolate turn memory: {:?}",
+                diags(&suffix_switch)
+            );
+        }
+
+        // 5. History edit (modifying an earlier turn's text while keeping same turn count) ->
+        //    MUST MISS (`history_mismatch`), never guessing by length!
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-cross-turn-a" } }),
+            json!({ "is_user": true, "mes": "【已编辑】我隔着玻璃柜远观那柄银匕首。" }),
+            json!({ "is_user": false, "mes": "银匕首在灯光下泛着冷冽微光。" }),
+            json!({ "is_user": true, "mes": "我打开展柜，划破指尖把血滴在银匕首凹槽上。" }),
+            json!({ "is_user": false, "mes": "暗红月环散去后你擦干了匕首。" }),
+            json!({ "is_user": true, "mes": "我把擦净的银匕首放回柜子，只静静看着它。" }),
+            json!({ "is_user": false, "mes": "展柜重新锁上。" }),
+            json!({ "is_user": true, "mes": "我再次端详银匕首。" }),
+        ];
+        {
+            let edited_hist = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("edited history succeeds");
+            assert!(
+                diags(&edited_hist)
+                    .iter()
+                    .any(|d| d.contains("planner turn_memory: status=miss reason=history_mismatch")),
+                "Editing prior history text must fail continuation digest check: {:?}",
+                diags(&edited_hist)
+            );
+        }
+
+        // 6. Book edit -> MUST MISS (`corpus_changed`) and reflect updated content!
+        let mut hop1_v2 = hop1.clone();
+        hop1_v2.content = "滴血银匕（改版V2）：一柄仪祭短刃，刃身中央有一道血槽；每当凹槽沾染鲜血时，立刻唤醒月蚀仪式（HOP1_SILVER_DAGGER_V2）。".to_string();
+        harness
+            .wi_repo
+            .put_book(book, vec![hop1_v2, hop2, hop3, hop4, tavern, dyn_entry])
+            .await;
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-cross-turn-a" } }),
+            json!({ "is_user": true, "mes": "【已编辑】我隔着玻璃柜远观那柄银匕首。" }),
+            json!({ "is_user": false, "mes": "银匕首在灯光下泛着冷冽微光。" }),
+            json!({ "is_user": true, "mes": "我打开展柜，划破指尖把血滴在银匕首凹槽上。" }),
+            json!({ "is_user": false, "mes": "暗红月环散去后你擦干了匕首。" }),
+            json!({ "is_user": true, "mes": "我把擦净的银匕首放回柜子，只静静看着它。" }),
+            json!({ "is_user": false, "mes": "展柜重新锁上。" }),
+            json!({ "is_user": true, "mes": "我再次端详银匕首。" }),
+            json!({ "is_user": false, "mes": "你记下了它的新铭文。" }),
+            json!({ "is_user": true, "mes": "我继续核对银匕首。" }),
+        ];
+        {
+            let book_edited = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("book edited turn succeeds");
+            assert!(
+                diags(&book_edited)
+                    .iter()
+                    .any(|d| d.contains("planner turn_memory: status=miss reason=corpus_changed")),
+                "Editing mounted book must invalidate prior snapshot: {:?}",
+                diags(&book_edited)
+            );
+            assert!(brief_text(&book_edited).contains("HOP1_SILVER_DAGGER_V2"));
+        }
+
+        // 7. Topic pivot -> MUST MISS (`topic_pivot`) and emit zero PREV_SCENE_HINT!
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-cross-turn-a" } }),
+            json!({ "is_user": true, "mes": "【已编辑】我隔着玻璃柜远观那柄银匕首。" }),
+            json!({ "is_user": false, "mes": "银匕首在灯光下泛着冷冽微光。" }),
+            json!({ "is_user": true, "mes": "我打开展柜，划破指尖把血滴在银匕首凹槽上。" }),
+            json!({ "is_user": false, "mes": "暗红月环散去后你擦干了匕首。" }),
+            json!({ "is_user": true, "mes": "我把擦净的银匕首放回柜子，只静静看着它。" }),
+            json!({ "is_user": false, "mes": "展柜重新锁上。" }),
+            json!({ "is_user": true, "mes": "我再次端详银匕首。" }),
+            json!({ "is_user": false, "mes": "你记下了它的新铭文。" }),
+            json!({ "is_user": true, "mes": "我继续核对银匕首。" }),
+            json!({ "is_user": false, "mes": "展柜渐渐远去。" }),
+            json!({ "is_user": true, "mes": "算了，换个话题，我去旧港口酒馆点一杯热麦酒，顺便问老板娘关于银匕首的传闻。" }),
+        ];
+        {
+            let pivoted = run_compile(
+                &harness.compiler,
+                CompileChatContextInput {
+                    chat_ref: Some(chat_a.clone()),
+                    stable_chat_id: "chat-cross-turn-a".to_string(),
+                    inline_preset: Some(simple_preset("你是GM。")),
+                    extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                    include_world_info: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("topic pivot succeeds");
+            assert!(
+                diags(&pivoted)
+                    .iter()
+                    .any(|d| d.contains("planner turn_memory: status=miss reason=topic_pivot")),
+                "Topic pivot must skip cross-turn scene memory: {:?}",
+                diags(&pivoted)
+            );
+        }
+        assert!(
+            !llm.captured_prompts
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .user_prompt
+                .contains("PREV_SCENE_HINT")
+        );
+
+        // 8. Preview / inline / swipe / up_to_message_count / LLM failure MUST NEVER hit or
+        //    commit snapshots!
+        let snap_before_blocked = harness.world_compiler.turn_memory_diagnostics_snapshot();
+
+        let _ = run_compile(
+            &harness.compiler,
+            CompileChatContextInput {
+                chat_ref: Some(chat_a.clone()),
+                stable_chat_id: "chat-cross-turn-a".to_string(),
+                inline_preset: Some(simple_preset("你是GM。")),
+                extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                include_world_info: true,
+                read_only_preview: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("preview succeeds");
+
+        let _ = run_compile(
+            &harness.compiler,
+            CompileChatContextInput {
+                chat_ref: Some(chat_a.clone()),
+                stable_chat_id: "chat-cross-turn-a".to_string(),
+                inline_messages: Some(vec![json!({ "is_user": true, "mes": "inline 银匕首" })]),
+                inline_preset: Some(simple_preset("你是GM。")),
+                extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                include_world_info: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("inline succeeds");
+
+        let _ = run_compile(
+            &harness.compiler,
+            CompileChatContextInput {
+                chat_ref: Some(chat_a.clone()),
+                stable_chat_id: "chat-cross-turn-a".to_string(),
+                generation_type: "swipe".to_string(),
+                inline_preset: Some(simple_preset("你是GM。")),
+                extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                include_world_info: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("swipe succeeds");
+
+        let _ = run_compile(
+            &harness.compiler,
+            CompileChatContextInput {
+                chat_ref: Some(chat_a.clone()),
+                stable_chat_id: "chat-cross-turn-a".to_string(),
+                up_to_message_count: Some(3),
+                inline_preset: Some(simple_preset("你是GM。")),
+                extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                include_world_info: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("rewind succeeds");
+
+        // Agent failure fallback MUST NOT commit a polluted snapshot!
+        *llm.fail_next.lock().unwrap() = true;
+        *harness.basic_repos.persisted_chat.lock().await = vec![
+            json!({ "chat_metadata": { "integrity": "chat-cross-turn-a" } }),
+            json!({ "is_user": true, "mes": "【已编辑】我隔着玻璃柜远观那柄银匕首。" }),
+            json!({ "is_user": false, "mes": "银匕首在灯光下泛着冷冽微光。" }),
+            json!({ "is_user": true, "mes": "我打开展柜，划破指尖把血滴在银匕首凹槽上。" }),
+            json!({ "is_user": false, "mes": "暗红月环散去后你擦干了匕首。" }),
+            json!({ "is_user": true, "mes": "我把擦净的银匕首放回柜子，只静静看着它。" }),
+            json!({ "is_user": false, "mes": "展柜重新锁上。" }),
+            json!({ "is_user": true, "mes": "我再次端详银匕首。" }),
+            json!({ "is_user": false, "mes": "你记下了它的新铭文。" }),
+            json!({ "is_user": true, "mes": "我继续核对银匕首。" }),
+            json!({ "is_user": false, "mes": "展柜渐渐远去。" }),
+            json!({ "is_user": true, "mes": "算了，换个话题，我去旧港口酒馆点一杯热麦酒，顺便问老板娘关于银匕首的传闻。" }),
+            json!({ "is_user": false, "mes": "老板娘擦了擦杯子。" }),
+            json!({ "is_user": true, "mes": "我再看一眼银匕首。" }),
+        ];
+        let _ = run_compile(
+            &harness.compiler,
+            CompileChatContextInput {
+                chat_ref: Some(chat_a),
+                stable_chat_id: "chat-cross-turn-a".to_string(),
+                inline_preset: Some(simple_preset("你是GM。")),
+                extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+                include_world_info: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("agent failure gracefully falls back");
+        *llm.fail_next.lock().unwrap() = false;
+
+        let snap_after_blocked = harness.world_compiler.turn_memory_diagnostics_snapshot();
+        assert_eq!(
+            snap_after_blocked.commits, snap_before_blocked.commits,
+            "preview, inline, swipe, rewind, and Agent failure must NEVER commit snapshots"
+        );
+
+        // 9. Reclaimed scene_brief (`finalize_compiler_world_info_after_budget` ->
+        //    `PendingCompilerPlanCommit::commit_reclaimed`) MUST drop pending turn memory without
+        //    publishing it into `TurnMemoryStore`!
+        let commits_before_reclaim = harness
+            .world_compiler
+            .turn_memory_diagnostics_snapshot()
+            .commits;
+        let fake_pending =
+            crate::services::world_compiler_service::PendingTurnMemoryCommit::test_stub(
+                "reclaim-test-session",
+                99_999,
+            );
+        let mut reclaim_session =
+            crate::services::world_info_engine_service::WorldInfoActivationSession::empty(
+                tt_domain::models::chat_state::TimedWorldInfoState::default(),
+            );
+        let reclaim_commit = world_info::PendingCompilerPlanCommit {
+            admitted_entry_keys: vec![(book.to_string(), 1)],
+            brief_tokens: 180,
+            effective_wi_budget: 512,
+            diagnostics: Vec::new(),
+            pending_turn_memory: Some((Arc::clone(&harness.world_compiler), fake_pending)),
+        };
+        reclaim_commit.commit_reclaimed(&mut reclaim_session, 180, false);
+        let finalized_reclaim = reclaim_session.finalize();
+        assert!(
+            finalized_reclaim
+                .trace
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("turn_memory_reclaimed_skipped=true")),
+            "commit_reclaimed must log skipped turn memory: {:?}",
+            finalized_reclaim.trace.diagnostics
+        );
+        assert_eq!(
+            harness
+                .world_compiler
+                .turn_memory_diagnostics_snapshot()
+                .commits,
+            commits_before_reclaim,
+            "reclaimed scene_brief MUST NEVER publish pending turn memory"
+        );
+
+        assert!(snap_after_blocked.hits >= 2);
+        assert!(snap_after_blocked.total_reused_units >= 2);
+        assert!(snap_after_blocked.total_scene_hint_units >= 2);
     }
 }

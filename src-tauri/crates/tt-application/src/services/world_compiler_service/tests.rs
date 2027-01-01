@@ -3405,7 +3405,126 @@ async fn chat_completion_llm_client_resolves_custom_oai_settings_retries_respons
 }
 
 #[tokio::test]
-async fn llm_reconstructor_filters_quarantined_false_positives_and_synthesizes_craft_rules() {
+async fn mixed_rule_brief_preserves_selected_charter_tail_and_table_rows_before_optional_guidance()
+{
+    let wi = Arc::new(InMemoryWorldInfoRepo::default());
+    let ir = Arc::new(InMemoryWorldCompilerRepo::default());
+    let book = "港口文风与记录";
+    let charter = format!(
+        "## 一、场景色调\n{}\n\n## 二、语言风格\n{}\n\n## 三、视角禁则\n{}\nRESTRICTED_POV_TAIL",
+        "只写环境光影的变化，精简冗余修饰语。".repeat(18),
+        "句式聚焦听觉和动作，行文节奏舒缓。".repeat(18),
+        "除非已被告知，不得让人物知晓未曾亲历的片段。".repeat(18),
+    );
+    // Both the procedural supplement and the charter have the legacy prose_style slot.
+    let mut witness = make_entry(
+        book,
+        3,
+        "个人见闻与叙事视角",
+        &["水闸名录"],
+        "守门员只能指认当班时亲眼见过的船只。WITNESS_LEDGER",
+        true,
+    );
+    witness.extra_raw_json = r#"{"world_compiler_policy":"style"}"#.to_string();
+    refresh_entry_derived_fields(&mut witness, false);
+    let mut entries = vec![
+        witness,
+        make_entry(book, 1, "文风宪章", &["文风"], &charter, true),
+        make_entry(
+            book,
+            2,
+            "水闸名录",
+            &["水闸名录"],
+            "|序号|地点|条件|\r\n|---|---|---|\r\n|A7|灯塔|涨潮|\r\n|B9|码头|退潮|\n<READING_GUIDE>注</READING_GUIDE>",
+            false,
+        ),
+    ];
+    // Exercise the indexed path, where the first two sections alone used to reach the Agent.
+    entries.extend(
+        (10..280).map(|i| make_entry(book, i, &format!("桅杆{i}"), &[], "造船厂旧记录。", false)),
+    );
+    wi.put_book(book, 1, entries).await;
+    let service = WorldCompilerService::new(wi, ir);
+    let llm = MockCompilerLlm::new(|request| {
+        let mut chosen: Vec<_> = request
+            .user_prompt
+            .lines()
+            .filter(|line| {
+                line.contains("视角禁则") || line.contains("水闸名录") || line.contains("个人见闻")
+            })
+            .flat_map(extract_slate_unit_ids)
+            .collect();
+        // A short procedural rule can outrank a chapter the Agent wants verbatim.
+        chosen.sort_by_key(|id| !id.contains("#3#"));
+        let charter = chosen.iter().find(|id| id.contains("#1#")).unwrap();
+        Ok(CompilerLlmResponse {
+            text: json!({"action":"finish", "related_sources":chosen, "need_verbatim_spans":[charter]}).to_string(),
+            prompt_tokens: 1000,
+            completion_tokens: 60,
+        })
+    });
+    let request = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "向守门员出示水闸名录。".to_string(),
+        token_budget: 8_000,
+        use_llm_reconstructor: true,
+        ..Default::default()
+    };
+    let result = service
+        .plan_world_context(&request, Some(&llm))
+        .await
+        .unwrap();
+    let text = &result.brief.text;
+    assert!(text.contains("WITNESS_LEDGER"), "{text}");
+    assert!(text.contains("RESTRICTED_POV_TAIL"), "{text}");
+    assert!(text.find("WITNESS_LEDGER") < text.find("RESTRICTED_POV_TAIL"));
+    assert!(!text.contains("环境光影") && !text.contains("行文节奏"));
+    assert!(text.lines().any(|s| s.trim() == "|A7|灯塔|涨潮|"));
+    assert!(text.lines().any(|s| s.trim() == "|B9|码头|退潮|"));
+    assert_eq!(
+        text.to_ascii_lowercase().matches("<reading_guide>").count(),
+        1
+    );
+    assert_eq!(estimate_tokens_fast(text), result.brief.estimated_tokens);
+
+    let meter = TransactionalMockEvaluator::new(
+        HashMap::new(),
+        |t, _| t.to_string(),
+        Some(Box::new(|text| {
+            BriefTokenCount::Exact(if text.contains("<reading_guide>") {
+                8_001
+            } else {
+                7_990
+            })
+        })),
+    );
+    let tight = service
+        .plan_world_context_with_evaluator(&request, Some(&llm), Some(&meter))
+        .await
+        .unwrap();
+    assert_eq!(
+        tight.brief.included_unit_ids,
+        result.brief.included_unit_ids
+    );
+    assert_eq!(tight.brief.estimated_tokens, 7_990);
+    assert!(tight.brief.text.contains("RESTRICTED_POV_TAIL"));
+    assert!(
+        !tight
+            .brief
+            .text
+            .to_ascii_lowercase()
+            .contains("<reading_guide>")
+    );
+    assert_eq!(
+        meter.finalize_calls.load(Ordering::SeqCst),
+        tight.brief.included_unit_ids.len()
+    );
+}
+
+async fn planned_style_pair(
+    style_text: &str,
+    dialogue: &str,
+) -> super::planner::PlannedWorldContextResult {
     let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
     let compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
     seed_nian_and_mechanics_world(&wi_repo, &compiler_repo).await;
@@ -3469,7 +3588,7 @@ async fn llm_reconstructor_filters_quarantined_false_positives_and_synthesizes_c
         6,
         "文风规范：环境留白节奏",
         &["节奏"],
-        "对话之间穿插环境声响与肢体停顿，避免连续大段说明文。",
+        style_text,
         true,
     );
     wi_repo
@@ -3502,7 +3621,7 @@ async fn llm_reconstructor_filters_quarantined_false_positives_and_synthesizes_c
             domain_slot: "prose_style".to_string(),
             exclusive_group: String::new(),
             title: "环境留白节奏".to_string(),
-            compact_text: "对话之间穿插环境声响与肢体停顿，避免连续大段说明文。".to_string(),
+            compact_text: style_text.to_string(),
             activation_condition: "对话与场景推进时启用".to_string(),
             termination_condition: String::new(),
             trigger_intents: vec!["对话".to_string(), "节奏".to_string()],
@@ -3544,15 +3663,40 @@ async fn llm_reconstructor_filters_quarantined_false_positives_and_synthesizes_c
 
     let req = PlannedWorldContextRequest {
         scoped_books: vec![(WorldBookScope::Character, "融合世界".to_string())],
-        user_input: "今年冬夜，我盘膝运转灵力准备突破境界。".to_string(),
+        user_input: dialogue.to_string(),
         use_llm_reconstructor: true,
         ..Default::default()
     };
-
-    let result = service
+    service
         .plan_world_context(&req, Some(&llm))
         .await
-        .expect("llm plan succeeds");
+        .expect("llm plan succeeds")
+}
+
+#[tokio::test]
+async fn concrete_style_survives_lossy_synthesis_and_guide_follows_the_player() {
+    for rule in [
+        "保持第三人称限知视角",
+        "对话格式：用「」标注；禁用词：仿佛、宛若。",
+        "正例：“潮水退了。”反例：“命运的齿轮开始转动。”",
+        "Keep the dialogue in first person",
+    ] {
+        let result = planned_style_pair(rule, "I close my eyes and focus on my breathing.").await;
+        let text = result.brief.text;
+        assert!(text.contains(rule), "{text}");
+        assert!(!text.contains("电影镜头笔法"));
+        assert!(text.contains("<reading_guide>Specific profiles"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn llm_reconstructor_filters_quarantined_false_positives_and_synthesizes_craft_rules() {
+    let result = planned_style_pair(
+        "对话之间穿插环境声响与肢体停顿，避免连续大段说明文。",
+        "今年冬夜，我盘膝运转灵力准备突破境界。",
+    )
+    .await;
+    assert!(result.brief.text.contains("<reading_guide>专档优先"));
 
     assert!(
         result
@@ -4424,7 +4568,13 @@ async fn planner_compact_reconstructor_prompt_and_per_entry_quarantine_cap() {
         .clone()
         .expect("reconstructor must be called");
 
-    assert_eq!(sent.max_tokens, 1400);
+    assert!(sent.max_tokens > 1_400);
+    assert!(
+        sent.max_tokens as usize
+            + estimate_tokens_fast(&sent.system_prompt)
+            + estimate_tokens_fast(&sent.user_prompt)
+            <= req.agent_max_total_tokens
+    );
     assert!(
         !sent.user_prompt.trim_start().starts_with('{'),
         "reconstructor user_prompt must use compact structured text instead of JSON"
@@ -7647,10 +7797,11 @@ async fn safe_verbatim_promotion_admits_selected_entry_sibling_while_blocking_ad
     prose_a_entry.inclusion_group = "skill:prose_style".to_string();
     refresh_entry_derived_fields(&mut prose_a_entry, false);
 
+    // A user-authored group takes precedence even for a title with no prose profile label.
     let mut prose_b_entry = make_entry(
         "碧蓝航线加强版",
         439,
-        "文风规范B",
+        "独白口吻B",
         &["文风B"],
         "【文风规则B】繁复华丽抒情独白「ADVERSARIAL_PROSE_B_CONFLICT」。",
         true,
@@ -7863,7 +8014,7 @@ async fn safe_verbatim_promotion_admits_selected_entry_sibling_while_blocking_ad
                 facet: "rule".to_string(),
                 domain_slot: "prose_style".to_string(),
                 exclusive_group: "skill:prose_style".to_string(),
-                title: "文风规范B".to_string(),
+                title: "独白口吻B".to_string(),
                 compact_text: prose_b_entry.content.clone(),
                 activation_condition: "常驻文风B".to_string(),
                 termination_condition: String::new(),
@@ -17513,6 +17664,44 @@ async fn v6_full_first_hydration_exceeds_six_spans_when_budget_allows_and_degrad
     assert_eq!(generous_res.trace.degraded_to_compact_count, 0);
     assert_eq!(generous_res.trace.degraded_to_pointer_count, 0);
     assert!(generous_res.brief.estimated_tokens <= 8_000);
+
+    // Related background remains present, but an Agent's focused reading list should not
+    // silently become a request to expand every file just because the budget allows it.
+    let llm = MockCompilerLlm::new(|request| {
+        let related = extract_slate_unit_ids(&request.user_prompt);
+        let focus = related.iter().find(|id| id.contains("#1#")).unwrap();
+        Ok(CompilerLlmResponse {
+            text:
+                json!({"action":"finish","related_sources":related,"need_verbatim_spans":[focus]})
+                    .to_string(),
+            prompt_tokens: 1000,
+            completion_tokens: 60,
+        })
+    });
+    let mut agent_request = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Global, "全量优先书".to_string())],
+        user_input: format!("比较{}，以星舰档案01为主。", query_mentions.join("、")),
+        token_budget: 8_000,
+        use_llm_reconstructor: true,
+        enable_atomic_closure: true,
+        ..Default::default()
+    };
+    let focused = service
+        .plan_world_context(&agent_request, Some(&llm))
+        .await
+        .unwrap();
+    assert!(focused.brief.text.contains("V6_FF_TAIL_01"));
+    assert!(focused.brief.text.contains("星舰档案10"));
+    assert!(!focused.brief.text.contains("V6_FF_TAIL_10"));
+    assert_eq!(focused.brief.included_unit_ids.len(), 10);
+    assert!(focused.brief.estimated_tokens < generous_res.brief.estimated_tokens);
+
+    agent_request.user_input = format!("逐份核对{}的型号和参数。", query_mentions.join("、"));
+    let details = service
+        .plan_world_context(&agent_request, Some(&llm))
+        .await
+        .unwrap();
+    assert_eq!(details.brief.text.matches("V6_FF_TAIL_").count(), 10);
 
     // 2. Tight budget (1,400): smoothly triggers LoD degradation and strictly respects <= 1,400.
     let tight_res = service
@@ -28255,7 +28444,7 @@ async fn r3_p2_scope_contraction_abc_to_ab_to_abc_restores_unique_closure_with_z
                 1,
                 "星海预言",
                 &["星海预言"],
-                "当星潮汇聚之时，必须前往【星辰圣殿】完成契约校验。",
+                "星海预言明确记载必须前往【星辰圣殿】完成契约校验。",
                 false,
             )],
         )
@@ -29956,7 +30145,7 @@ async fn v12_mega_entry_15_units_source_isolation_and_unit_to_unit_target_precis
         ));
     }
     weapons_sections.push(format!(
-        "## 赤色长剑\n赤色长剑「V12_MEGA_SWORD_U14」是绯红圣殿封存的古老祭剑，剑脊铭刻血色符文。每当挥动赤色长剑沾染鲜血时，便会立刻触发【月蚀仪式】。{}",
+        "## 赤色长剑\n赤色长剑「V12_MEGA_SWORD_U14」是绯红圣殿封存的古老祭剑，剑脊铭刻血色符文。赤色长剑的血色符文会立刻触发【月蚀仪式】。{}",
         "持剑者必须牢记赤色长剑的猩红共鸣特性，切勿在未准备防护结界时让剑锋染血。".repeat(3)
     ));
     let weapons_content = weapons_sections.join("\n\n");
@@ -29965,7 +30154,7 @@ async fn v12_mega_entry_15_units_source_isolation_and_unit_to_unit_target_precis
     // uncompressed (< 220 tokens) while u01/u02 push total entry length over 650 tokens so
     // `compile_entry_locally` compiles it into 3 clean units (`u00`, `u01`, `u02`).
     let ritual_u00 = format!(
-        "## 月蚀仪式\n月蚀仪式「V12_MEGA_ECLIPSE_U00」是绯红教团于血月凌空之际执行的高阶血祭秘仪，仪轨开启后会立刻唤醒受术者体内的【赤月血脉】。{}",
+        "## 月蚀仪式\n月蚀仪式「V12_MEGA_ECLIPSE_U00」是绯红教团于血月凌空之际执行的高阶血祭秘仪，仪轨会立刻唤醒受术者体内的【赤月血脉】。{}",
         "月蚀仪式需在黑曜石祭台摆放银质刻刀与血晶灯盏，所有观礼成员必须立于白垩界线之外。"
             .repeat(2)
     );
@@ -30919,7 +31108,7 @@ async fn inactive_cached_scope_background_relink_cannot_replace_shared_intra_gra
                     1,
                     "暗影罗盘",
                     &["暗影罗盘"],
-                    "暗影罗盘启动时会触发【古老星图密约】，并激活【远境回响】以响应共鸣。",
+                    "暗影罗盘会直接触发【古老星图密约】，并激活【远境回响】以响应共鸣。",
                     false,
                 ),
                 make_entry(
@@ -31522,7 +31711,7 @@ async fn precise_target_unit_closure_promotes_ungrounded_vector_slate_candidate_
         1,
         "武器大百科",
         &["赤色长剑"],
-        "### 赤色长剑\n绯红长剑饮血后会立刻唤醒月蚀仪式，展开血脉结算（SW_TRIGGER）。",
+        "### 赤色长剑\n绯红长剑必然立刻唤醒月蚀仪式，展开血脉结算（SW_TRIGGER）。",
         false,
     );
     let ritual_content = [
@@ -31836,7 +32025,7 @@ async fn delayed_background_model_task_cannot_rebind_to_new_active_scope_and_ove
                     1,
                     "暗影罗盘",
                     &["暗影罗盘"],
-                    "暗影罗盘启动时会触发【古老星图密约】，并激活【远境回响】以响应共鸣。",
+                    "暗影罗盘会直接触发【古老星图密约】，并激活【远境回响】以响应共鸣。",
                     false,
                 ),
                 make_entry(
@@ -32671,7 +32860,7 @@ async fn warm_model_reclaim_after_final_background_check_must_reject_stale_publi
                     1,
                     "暗影罗盘",
                     &["暗影罗盘"],
-                    "暗影罗盘启动时会触发【古老星图密约】，并激活【远境回响】以响应共鸣。",
+                    "暗影罗盘会直接触发【古老星图密约】，并激活【远境回响】以响应共鸣。",
                     false,
                 ),
                 make_entry(
@@ -33440,7 +33629,7 @@ async fn stale_inline_foreground_compile_cannot_reclaim_newer_model_ownership() 
                     1,
                     "暗影罗盘",
                     &["暗影罗盘"],
-                    "暗影罗盘启动时会触发【古老星图密约】，并激活【远境回响】以响应共鸣。",
+                    "暗影罗盘会直接触发【古老星图密约】，并激活【远境回响】以响应共鸣。",
                     false,
                 ),
                 make_entry(

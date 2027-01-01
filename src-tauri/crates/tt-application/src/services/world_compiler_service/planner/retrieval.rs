@@ -10,11 +10,12 @@ use crate::services::embedding_service::{EmbeddingService, EmbeddingSourceContex
 use crate::services::world_info_engine_service::entry_vector_hash;
 use tt_domain::errors::DomainError;
 use tt_domain::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroEngine};
+use tt_domain::models::world_info::compiler::local_compiler::PROSE_PROFILE_CUES;
 use tt_domain::models::world_info::compiler::{
     CompiledBookGraphState, CompiledBookManifest, CompiledBookScopeView, CompiledDependencyEdge,
     CompiledEntityAlias, CompiledEntryRecord, CompiledTriple, CompiledUnit, EntryAudience,
     EntrySemanticRole, KeyQuality, PprConfig, PprEdge, UnitKind, WORLD_IR_VERSION, classify_key,
-    compute_scope_hash, deduplicate_skill_units, is_generic_everyday_term,
+    compute_scope_hash, deduplicate_skill_units, has_dynamic_ejs_logic, is_generic_everyday_term,
     run_personalized_pagerank, split_compound_world_key, strip_acu_meta_comment,
 };
 use tt_domain::models::world_info::matcher::{
@@ -28,7 +29,7 @@ use tt_ports::repositories::vector_repository::{
     LocalEmbeddingModel, VectorRepository, VectorScope,
 };
 use tt_ports::repositories::world_compiler_repository::{
-    BookIrFreshnessSummary, WorldCompilerRepository,
+    BookIrFreshnessSummary, CompiledUnitFtsHit, WorldCompilerRepository,
 };
 use tt_ports::repositories::world_info_repository::WorldEntryHeader;
 
@@ -43,8 +44,9 @@ use super::admission::{
 };
 use super::signals::{
     ASCII_STOP_WORDS, CJK_STOP_NGRAMS, QuerySignals, SYNTHETIC_FACET_INTENT_LABELS,
-    TurnContinuityMode, contains_any_cue, contains_cjk, extract_meaningful_terms, is_cjk_char,
-    is_cjk_hard_function_char, is_verbatim_detail_question, split_cjk_content_chunks,
+    TurnContinuityMode, build_source_fts_terms, build_source_fts_terms_for_turn,
+    contains_any_boundary_cue, contains_any_cue, contains_cjk, extract_meaningful_terms,
+    is_cjk_char, is_cjk_hard_function_char, is_verbatim_detail_question, split_cjk_content_chunks,
 };
 use super::{PlannedWorldContextRequest, WorldCompilerTurnTrace};
 
@@ -52,6 +54,7 @@ pub(super) const DEFAULT_SENSORY_EXCLUSIVE_GROUP: &str = "skill:sensory_craft";
 pub(super) const LARGE_CONSTANT_ENCYCLOPEDIA_TOKEN_THRESHOLD: usize = 450;
 pub(super) const COARSE_PREFILTER_UNIT_THRESHOLD: usize = 250;
 pub(super) const FTS_SEARCH_LIMIT: usize = 60;
+const SOURCE_FTS_SEARCH_LIMIT: usize = 24;
 pub(super) const BASELINE_SLOT_LIMIT_PER_SLOT: usize = 64;
 pub(super) const GIANT_ENTRY_UNIT_THRESHOLD: usize = 24;
 pub(super) const GIANT_ENTRY_INITIAL_UNITS: usize = 16;
@@ -97,6 +100,7 @@ pub(super) struct AgentHybridUnitHit {
     pub(super) score: f32,
     pub(super) via_fts: bool,
     pub(super) via_vector: bool,
+    pub(super) has_source_window: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -312,6 +316,7 @@ pub(super) struct CandidateEval {
     pub(super) source_contract_referenced: bool,
     pub(super) source_positive_selective_passed: bool,
     pub(super) source_is_global_scope: bool,
+    pub(super) procedural_supplement: bool,
     pub(super) entry_total_tokens: usize,
     pub(super) has_anchor_overlap: bool,
     pub(super) reasons: Vec<CandidateReason>,
@@ -344,6 +349,19 @@ impl CandidateEval {
             && !self.source_mandatory_active
     }
 
+    /// Returns `true` when this quarantined candidate matched at least one inherently specific
+    /// keyword (`classify_key(key, 1, 1) == KeyQuality::Specific`) that was only downgraded to
+    /// `AmbiguousKey` because multiple corpus entries share that keyword (high document
+    /// frequency), as opposed to intrinsically ambiguous single-char or everyday generic
+    /// stop-word bombs (`黑`, `手`, `风`, `night`, etc.).
+    pub(super) fn is_shared_specific_ambiguous(&self) -> bool {
+        self.is_quarantined_ambiguous()
+            && self
+                .matched_ambiguous_keys
+                .iter()
+                .any(|k| classify_key(k, 1, 1) == KeyQuality::Specific)
+    }
+
     pub(super) fn is_sensory_skill(&self) -> bool {
         is_sensory_skill_unit(&self.unit)
     }
@@ -361,6 +379,31 @@ pub(super) struct SpecificKeyMatch {
     pub(super) current_user_keys: Vec<String>,
     pub(super) cont_prev_user_keys: Vec<String>,
     pub(super) weight: f32,
+}
+
+/// Stored IR uses prose_style as a catch-all for otherwise unclassified procedures.
+/// Only named style profiles compete by default; an author's group always takes precedence.
+pub(super) fn effective_exclusive_group<'a>(
+    unit: &'a CompiledUnit,
+    header: Option<&WorldEntryHeader>,
+) -> &'a str {
+    if unit.exclusive_group == "skill:prose_style"
+        && is_style_rule_unit(unit)
+        && let Some(header) = header
+        && header.inclusion_group.trim().is_empty()
+    {
+        // A mixed book's name is not evidence that every named entry is a style alternative.
+        let comment = strip_acu_meta_comment(&header.comment);
+        let label = if comment.trim().is_empty() {
+            &unit.book_name
+        } else {
+            &comment
+        };
+        if !contains_any_boundary_cue(&label.to_lowercase(), PROSE_PROFILE_CUES) {
+            return "";
+        }
+    }
+    &unit.exclusive_group
 }
 
 pub(super) struct AuthoritativeExclusivityIndex {
@@ -392,12 +435,16 @@ impl AuthoritativeExclusivityIndex {
                 continue;
             }
             let entry_key = (unit.book_name.clone(), unit.uid);
+            let group = effective_exclusive_group(unit, header_by_key.get(&entry_key));
+            if group.is_empty() {
+                continue;
+            }
             let groups = self.entry_groups.entry(entry_key.clone()).or_default();
-            if !groups.contains(&unit.exclusive_group) {
-                groups.push(unit.exclusive_group.clone());
+            if !groups.iter().any(|g| g == group) {
+                groups.push(group.to_string());
                 groups.sort();
             }
-            if unit.exclusive_group == DEFAULT_SENSORY_EXCLUSIVE_GROUP {
+            if group == DEFAULT_SENSORY_EXCLUSIVE_GROUP {
                 let has_no_explicit_group = header_by_key
                     .get(&entry_key)
                     .is_some_and(|hdr| hdr.inclusion_group.trim().is_empty());
@@ -549,6 +596,8 @@ pub(super) struct IndexedRetrievalState {
     pub(super) candidates_by_id: HashMap<String, CandidateEval>,
     pub(super) unit_ids_by_entry: HashMap<EntryKey, Vec<String>>,
     pub(super) candidate_slate: Vec<CandidateEval>,
+    // Optional, turn-local choices. Never part of the deterministic slate or cached prefix.
+    pub(super) turn_offers: Vec<(super::agent::OfferSource, CandidateEval)>,
     pub(super) outgoing_triple_targets_by_entry: HashMap<EntryKey, Vec<String>>,
     pub(super) max_raw_vector_score: f32,
     pub(super) max_active_turn_raw_vector_score: f32,
@@ -619,16 +668,28 @@ pub(super) fn is_pinned_turn_contract(
     entry_total_tokens: usize,
     book_scope_by_name: &HashMap<String, WorldBookScope>,
 ) -> bool {
-    if !is_turn_contract_unit(unit) || !source_constant {
-        return false;
-    }
-    match book_scope_by_name.get(&unit.book_name) {
-        Some(WorldBookScope::Chat | WorldBookScope::Persona | WorldBookScope::Character) => true,
-        Some(WorldBookScope::Global) => {
-            entry_total_tokens.max(unit.token_count) <= GLOBAL_COMPACT_TURN_CONTRACT_MAX_TOKENS
-        }
-        None => false,
-    }
+    book_scope_by_name
+        .get(&unit.book_name)
+        .is_some_and(|scope| {
+            is_pinned_in_scope(
+                unit,
+                source_constant,
+                entry_total_tokens,
+                *scope == WorldBookScope::Global,
+            )
+        })
+}
+
+pub(super) fn is_pinned_in_scope(
+    unit: &CompiledUnit,
+    source_constant: bool,
+    entry_total_tokens: usize,
+    global: bool,
+) -> bool {
+    source_constant
+        && is_turn_contract_unit(unit)
+        && (!global
+            || entry_total_tokens.max(unit.token_count) <= GLOBAL_COMPACT_TURN_CONTRACT_MAX_TOKENS)
 }
 
 pub(super) fn is_gameplay_mechanics_unit(unit: &CompiledUnit) -> bool {
@@ -645,6 +706,84 @@ pub(super) fn is_style_rule_unit(unit: &CompiledUnit) -> bool {
         && !is_sensory_skill_unit(unit)
         && (matches!(unit.domain_slot.as_str(), "prose_backbone" | "prose_style")
             || unit.facet == "style_rule")
+}
+
+/// Similarity and synthesis both lose literal distinctions. Only short, self-contained
+/// prose advice can opt in; never infer paraphrase safety from the style slot alone.
+pub(super) fn is_abstract_style_advice(unit: &CompiledUnit) -> bool {
+    let text = unit.compact_text.trim();
+    if !is_style_rule_unit(unit)
+        || unit.requires_runtime_eval
+        || text.is_empty()
+        || unit.byte_end.checked_sub(unit.byte_start) != Some(text.len())
+        || text.trim_end_matches(['。', '.']).contains(|ch: char| {
+            !(ch.is_alphabetic() || matches!(ch, ' ' | ',' | '，' | '、' | '-'))
+        })
+    {
+        return false;
+    }
+    let lower = format!("{} {}", unit.title, text).to_lowercase();
+    !contains_any_cue(
+        &lower,
+        &[
+            "视角",
+            "人称",
+            "标点",
+            "句法",
+            "句式",
+            "格式",
+            "例句",
+            "示例",
+            "范文",
+            "原文",
+            "禁",
+            "不得",
+            "必须",
+            "pov",
+            "perspective",
+            "person",
+            "punctuation",
+            "syntax",
+            "format",
+            "example",
+            "verbatim",
+            "never",
+            "must",
+            "forbid",
+            "banned",
+        ],
+    ) && contains_any_cue(
+        &text.to_lowercase(),
+        &[
+            "保持",
+            "注重",
+            "偏向",
+            "侧重",
+            "突出",
+            "穿插",
+            "倾向",
+            "prefer ",
+            "emphasize ",
+            "favor ",
+            "keep ",
+        ],
+    )
+}
+
+// A local always-on style charter can put its constraints after the opening examples.
+// Only offer the extra sections to the planner; this never grants them admission.
+fn can_offer_style_sections(
+    unit: &CompiledUnit,
+    constant: bool,
+    global: bool,
+    entry_tokens: usize,
+    full_entry_allowance: usize,
+) -> bool {
+    constant
+        && !global
+        && entry_tokens <= full_entry_allowance
+        && is_style_rule_unit(unit)
+        && !unit.requires_runtime_eval
 }
 
 /// Returns `true` when `cand` is a non-contract `gameplay_mechanics` or `style_rule` unit from a
@@ -2436,7 +2575,7 @@ fn get_or_build_native_entry_haystack<'a>(
 
 /// Propagates dynamic EJS runtime-eval protection across whole entries so legacy or partially
 /// flagged cached slices can never leak static sibling units of a dynamic EJS entry.
-fn propagate_entry_dynamic_ejs_flags(
+pub(super) fn propagate_entry_dynamic_ejs_flags(
     fg_entries: &mut HashMap<EntryKey, CompiledEntryRecord>,
     raw_fg_units: &mut [CompiledUnit],
 ) {
@@ -2760,7 +2899,8 @@ async fn ensure_books_fresh_indexed(
             && service.vector_repository().is_some()
             && service.embedding_service().is_some())
         .then(|| {
-            EmbeddingSourceContext::local_default(compile_options.local_embedding_model)
+            service
+                .embedding_context(compile_options.local_embedding_model)
                 .scope(&unit_vector_collection_id(book_name))
                 .profile
         });
@@ -2895,10 +3035,10 @@ async fn ensure_books_fresh_indexed(
             .collect();
 
         if sync_unit_vectors_inline {
-            let inline_req_profile =
-                EmbeddingSourceContext::local_default(compile_options.local_embedding_model)
-                    .scope("")
-                    .profile;
+            let inline_req_profile = service
+                .embedding_context(compile_options.local_embedding_model)
+                .scope("")
+                .profile;
             let mut warm_books = Vec::<(String, i64, usize)>::new();
             for book_name in book_names {
                 if !live_book_names.contains(book_name) || refreshed_books.contains(book_name) {
@@ -2939,7 +3079,7 @@ async fn ensure_books_fresh_indexed(
                 ));
             }
         } else {
-            let ctx = EmbeddingSourceContext::local_default(compile_options.local_embedding_model);
+            let ctx = service.embedding_context(compile_options.local_embedding_model);
             let live_non_empty_scope_post: Vec<String> = book_names
                 .iter()
                 .filter(|name| live_header_counts.get(name.as_str()).copied().unwrap_or(0) > 0)
@@ -3125,6 +3265,7 @@ pub(super) async fn retrieve_and_score_candidates(
     book_scope_by_name: &HashMap<String, WorldBookScope>,
     query_signals: &QuerySignals,
     budget: usize,
+    has_runtime_agent: bool,
     trace: &mut WorldCompilerTurnTrace,
 ) -> Result<Option<IndexedRetrievalState>, ApplicationError> {
     let compile_options = CompileBooksOptions {
@@ -3177,15 +3318,18 @@ pub(super) async fn retrieve_and_score_candidates(
     let use_small_corpus_exact = total_compiled_units <= COARSE_PREFILTER_UNIT_THRESHOLD
         && live_headers.len() <= COARSE_PREFILTER_UNIT_THRESHOLD;
 
-    // Fetch FTS hits via indexed FTS5 query (<= 60 units).
-    let (fts_hits, fts_scores, fts_ordered_ids) = run_indexed_fts_search(
-        service,
-        &query_signals.fts_query,
-        book_names,
-        &gate_result.ineligible_entries,
-        &mut trace.diagnostics,
-    )
-    .await;
+    // Fetch FTS hits via indexed compact FTS5 + source-content FTS5 merge.
+    let (mut fts_hits, mut fts_scores, mut fts_ordered_ids, mut source_compact_overrides) =
+        run_indexed_fts_search(
+            service,
+            query_signals,
+            &req.active_anchors,
+            book_names,
+            &header_by_key,
+            &gate_result.ineligible_entries,
+            &mut trace.diagnostics,
+        )
+        .await;
 
     // Fetch unit-level dense vector semantic hits from `wi_units:{book}` (with fallback to
     // legacy entry-level `wi:{book}`) using stepped post-filter expansion.
@@ -3320,6 +3464,18 @@ pub(super) async fn retrieve_and_score_candidates(
                 &mut native_haystack_cache,
                 &mut trace.diagnostics,
             );
+            // The original search correctly skipped stale hashes. Re-query after repair so the
+            // edited units can compete in this turn, even without a book revision bump.
+            (_, fts_scores, fts_ordered_ids, source_compact_overrides) = run_indexed_fts_search(
+                service,
+                query_signals,
+                &req.active_anchors,
+                book_names,
+                &header_by_key,
+                &gate_result.ineligible_entries,
+                &mut trace.diagnostics,
+            )
+            .await;
             let headers_vector_changed = prev_header_sigs.len() != header_by_key.len()
                 || header_by_key.iter().any(|(k, h)| {
                     prev_header_sigs
@@ -3432,6 +3588,7 @@ pub(super) async fn retrieve_and_score_candidates(
         }
 
         propagate_entry_dynamic_ejs_flags(&mut fg_entries, &mut raw_fg_units);
+        apply_source_fts_compact_overrides(&mut raw_fg_units, &source_compact_overrides);
 
         let exclusivity_index =
             AuthoritativeExclusivityIndex::from_raw_units(&raw_fg_units, &header_by_key);
@@ -3735,6 +3892,21 @@ pub(super) async fn retrieve_and_score_candidates(
                 &mut native_haystack_cache,
                 &mut trace.diagnostics,
             );
+            (
+                fts_hits,
+                fts_scores,
+                fts_ordered_ids,
+                source_compact_overrides,
+            ) = run_indexed_fts_search(
+                service,
+                query_signals,
+                &req.active_anchors,
+                book_names,
+                &header_by_key,
+                &gate_result.ineligible_entries,
+                &mut trace.diagnostics,
+            )
+            .await;
             let headers_vector_changed = prev_header_sigs.len() != header_by_key.len()
                 || header_by_key.iter().any(|(k, h)| {
                     prev_header_sigs
@@ -4216,6 +4388,7 @@ pub(super) async fn retrieve_and_score_candidates(
         }
 
         propagate_entry_dynamic_ejs_flags(&mut fg_entries, &mut raw_fg_units);
+        apply_source_fts_compact_overrides(&mut raw_fg_units, &source_compact_overrides);
 
         // Authoritative exclusivity index built across ALL units of every hydrated candidate entry.
         let exclusivity_index =
@@ -4423,7 +4596,7 @@ pub(super) async fn retrieve_and_score_candidates(
         let eval = evaluate_unit_candidate_internal(
             unit,
             &fg_entries[&entry_key],
-            header.is_some_and(|h| h.constant),
+            header,
             gate_result.mandatory_active_entries.contains(&entry_key),
             gate_result.contract_referenced_entries.contains(&entry_key),
             source_positive_selective_passed,
@@ -4592,6 +4765,7 @@ pub(super) async fn retrieve_and_score_candidates(
         max_raw_vector_score,
         max_active_turn_raw_vector_score: 0.0,
         compiled_aliases,
+        turn_offers: Vec::new(),
         closure_added_entries: HashSet::new(),
         closure_truncated: false,
         uncertain_dependency_hints: Vec::new(),
@@ -4600,7 +4774,8 @@ pub(super) async fn retrieve_and_score_candidates(
     };
 
     // Bounded local semantic dependency closure over compiled `world_ir_dependencies` so BOTH
-    // `CompilerLocal` and `CompilerLlm` deterministically resolve high-confidence multi-hop chains.
+    // `CompilerLocal` and `CompilerLlm` deterministically resolve high-confidence unconditional
+    // multi-hop chains while gating conditional edges cleanly.
     super::closure::expand_local_dependency_closure(
         service,
         req,
@@ -4608,6 +4783,7 @@ pub(super) async fn retrieve_and_score_candidates(
         book_scope_by_name,
         query_signals,
         budget,
+        has_runtime_agent,
         trace,
     )
     .await?;
@@ -4768,60 +4944,362 @@ fn ingest_compiled_entry_record(
     }
 }
 
+fn is_unit_dynamic_for_source_fts(unit: &CompiledUnit) -> bool {
+    unit.requires_runtime_eval
+        || unit.compact_text.contains(DYNAMIC_EJS_RUNTIME_MARKER)
+        || has_dynamic_ejs_logic(&unit.compact_text)
+}
+
+/// Applies a transient source-content evidence window onto a static in-memory `CompiledUnit`
+/// clone without mutating its `unit_id`, `content_sha256`, or `byte_start..byte_end` span and
+/// without ever touching dynamic EJS units or persisting to storage.
+pub(super) fn merge_source_compact_text_if_enriched(
+    target: &mut CompiledUnit,
+    incoming: &CompiledUnit,
+) -> bool {
+    if target.unit_id != incoming.unit_id
+        || target.content_sha256 != incoming.content_sha256
+        || is_unit_dynamic_for_source_fts(target)
+        || is_unit_dynamic_for_source_fts(incoming)
+        || incoming.compact_text.is_empty()
+        || target.compact_text.ends_with(&incoming.compact_text)
+    {
+        return false;
+    }
+    target.compact_text = incoming.compact_text.clone();
+    true
+}
+
+fn apply_source_fts_compact_overrides(
+    units: &mut [CompiledUnit],
+    overrides: &HashMap<String, (String, String)>,
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    for unit in units {
+        if is_unit_dynamic_for_source_fts(unit) {
+            continue;
+        }
+        if let Some((expected_sha, enriched_text)) = overrides.get(&unit.unit_id)
+            && unit.content_sha256 == *expected_sha
+            && !enriched_text.is_empty()
+            && unit.compact_text != *enriched_text
+            && !enriched_text.contains(DYNAMIC_EJS_RUNTIME_MARKER)
+            && !has_dynamic_ejs_logic(enriched_text)
+        {
+            unit.compact_text = enriched_text.clone();
+        }
+    }
+}
+
+struct MergedFtsUnitHit {
+    hit: CompiledUnitFtsHit,
+    score: f32,
+    has_source_window: bool,
+}
+
+/// Shared merge, deduplication, and bounded multi-cue entry aggregation across compact FTS5
+/// (`search_units_fts`) and source-content trigram FTS5 (`search_source_units_fts`).
+/// Preserves compact-FTS priority, rejects ineligible/disabled/stale/dynamic hits fail-closed,
+/// and retains transient source-window `compact_text` clones in memory only.
+#[allow(clippy::too_many_arguments)]
+async fn search_merged_fts_units(
+    service: &WorldCompilerService,
+    compact_query: &str,
+    source_terms: &[String],
+    book_names: &[String],
+    allowed_books: Option<&HashSet<String>>,
+    header_by_key: Option<&HashMap<EntryKey, WorldEntryHeader>>,
+    ineligible_entries: &HashSet<EntryKey>,
+    compact_limit: usize,
+    source_limit: usize,
+    diag_prefix: &str,
+    diagnostics: &mut Vec<String>,
+) -> Vec<MergedFtsUnitHit> {
+    if book_names.is_empty() || (compact_query.is_empty() && source_terms.is_empty()) {
+        return Vec::new();
+    }
+
+    struct Acc {
+        unit: CompiledUnit,
+        raw_rank: f32,
+        compact_score: f32,
+        source_score: f32,
+        from_compact: bool,
+        from_source: bool,
+        has_source_window: bool,
+        best_rank: usize,
+    }
+
+    let is_unit_allowed = |unit: &CompiledUnit, require_static: bool| -> bool {
+        if let Some(allowed) = allowed_books
+            && !allowed.contains(&unit.book_name)
+        {
+            return false;
+        }
+        let key = (unit.book_name.clone(), unit.uid);
+        if ineligible_entries.contains(&key) {
+            return false;
+        }
+        if let Some(headers) = header_by_key {
+            let Some(header) = headers.get(&key) else {
+                return false;
+            };
+            if header.disabled
+                || (!header.content_sha256.is_empty()
+                    && unit.content_sha256 != header.content_sha256)
+            {
+                return false;
+            }
+        }
+        if require_static && is_unit_dynamic_for_source_fts(unit) {
+            return false;
+        }
+        true
+    };
+
+    let mut merged = HashMap::<String, Acc>::new();
+    let mut compact_hit_count = 0usize;
+    let mut source_hit_count = 0usize;
+
+    if !compact_query.is_empty() && compact_limit > 0 {
+        match service
+            .world_compiler_repository()
+            .search_units_fts(compact_query, book_names, compact_limit)
+            .await
+        {
+            Ok(hits) => {
+                for (rank_idx, hit) in hits.into_iter().enumerate() {
+                    if !is_unit_allowed(&hit.unit, false) {
+                        continue;
+                    }
+                    compact_hit_count = compact_hit_count.saturating_add(1);
+                    let order_score = (1.25 - (rank_idx as f32 * 0.015)).max(0.30);
+                    let idf_rank = if hit.rank.is_finite() {
+                        hit.rank.clamp(0.0, 4.0)
+                    } else {
+                        0.0
+                    };
+                    let idf_bonus = (idf_rank * 0.45).min(1.65);
+                    let score = (order_score + idf_bonus).min(2.8);
+
+                    merged
+                        .entry(hit.unit.unit_id.clone())
+                        .and_modify(|e| {
+                            e.from_compact = true;
+                            e.compact_score = e.compact_score.max(score);
+                            e.raw_rank = e.raw_rank.max(hit.rank);
+                            e.best_rank = e.best_rank.min(rank_idx);
+                        })
+                        .or_insert(Acc {
+                            unit: hit.unit,
+                            raw_rank: hit.rank,
+                            compact_score: score,
+                            source_score: 0.0,
+                            from_compact: true,
+                            from_source: false,
+                            has_source_window: false,
+                            best_rank: rank_idx,
+                        });
+                }
+            }
+            Err(err) => {
+                let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
+                diagnostics.push(format!("{diag_prefix} fts_search_error: {safe_err}"));
+            }
+        }
+    }
+
+    if !source_terms.is_empty() && source_limit > 0 {
+        match service
+            .world_compiler_repository()
+            .search_source_units_fts(source_terms, book_names, source_limit)
+            .await
+        {
+            Ok(hits) => {
+                for (rank_idx, hit) in hits.into_iter().enumerate() {
+                    if !is_unit_allowed(&hit.unit, true) {
+                        continue;
+                    }
+                    source_hit_count = source_hit_count.saturating_add(1);
+                    let source_rank = if hit.rank.is_finite() {
+                        hit.rank.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let order_score = (0.95 - (rank_idx as f32 * 0.012)).max(0.25);
+                    let score = (order_score + source_rank * 1.10).min(2.05);
+
+                    merged
+                        .entry(hit.unit.unit_id.clone())
+                        .and_modify(|e| {
+                            e.from_source = true;
+                            e.source_score = e.source_score.max(score);
+                            if merge_source_compact_text_if_enriched(&mut e.unit, &hit.unit) {
+                                e.has_source_window = true;
+                            }
+                        })
+                        .or_insert(Acc {
+                            unit: hit.unit,
+                            raw_rank: source_rank,
+                            compact_score: 0.0,
+                            source_score: score,
+                            from_compact: false,
+                            from_source: true,
+                            has_source_window: true,
+                            best_rank: compact_limit.saturating_add(rank_idx),
+                        });
+                }
+            }
+            Err(err) => {
+                let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
+                diagnostics.push(format!("{diag_prefix} source_fts_search_error: {safe_err}"));
+            }
+        }
+    }
+
+    if merged.is_empty() {
+        return Vec::new();
+    }
+
+    // Bounded multi-cue entry aggregation: entries corroborated across multiple distinct units
+    // and/or both compact & source channels get a capped boost while staying under the 2.8 ceiling.
+    let mut entry_stats = HashMap::<EntryKey, (usize, bool, bool)>::new();
+    for item in merged.values() {
+        let key = (item.unit.book_name.clone(), item.unit.uid);
+        entry_stats
+            .entry(key)
+            .and_modify(|(count, any_compact, any_source)| {
+                *count = count.saturating_add(1);
+                *any_compact |= item.from_compact;
+                *any_source |= item.from_source;
+            })
+            .or_insert((1, item.from_compact, item.from_source));
+    }
+
+    let mut multi_cue_boosted_entries = 0usize;
+    let mut entry_bonuses = HashMap::<EntryKey, f32>::new();
+    for (key, (distinct_units, any_compact, any_source)) in entry_stats {
+        if !any_source {
+            continue;
+        }
+        let extra_units = distinct_units.saturating_sub(1).min(3) as f32;
+        let multi_unit_bonus = extra_units * 0.18;
+        let cross_channel_bonus = if any_compact { 0.15 } else { 0.0 };
+        let bonus = (multi_unit_bonus + cross_channel_bonus).min(0.60);
+        if bonus > 0.0 {
+            multi_cue_boosted_entries = multi_cue_boosted_entries.saturating_add(1);
+            entry_bonuses.insert(key, bonus);
+        }
+    }
+
+    let mut results = Vec::<(f32, bool, usize, MergedFtsUnitHit)>::with_capacity(merged.len());
+    for item in merged.into_values() {
+        let key = (item.unit.book_name.clone(), item.unit.uid);
+        let entry_bonus = entry_bonuses.get(&key).copied().unwrap_or(0.0);
+        let dual_unit_bonus = if item.from_compact && item.from_source {
+            0.20
+        } else {
+            0.0
+        };
+        let final_score =
+            (item.compact_score.max(item.source_score) + dual_unit_bonus + entry_bonus).min(2.8);
+        results.push((
+            final_score,
+            item.from_compact,
+            item.best_rank,
+            MergedFtsUnitHit {
+                hit: CompiledUnitFtsHit {
+                    unit: item.unit,
+                    rank: item.raw_rank,
+                },
+                score: final_score,
+                has_source_window: item.has_source_window,
+            },
+        ));
+    }
+
+    results.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.hit.unit.unit_id.cmp(&b.3.hit.unit.unit_id))
+    });
+
+    if source_hit_count > 0 {
+        diagnostics.push(format!(
+            "{diag_prefix} source_fts_merged: terms={} compact_hits={compact_hit_count} source_hits={source_hit_count} merged_hits={} multi_cue_entries={multi_cue_boosted_entries}",
+            source_terms.len(),
+            results.len(),
+        ));
+    }
+
+    results.into_iter().map(|(_, _, _, item)| item).collect()
+}
+
 async fn run_indexed_fts_search(
     service: &WorldCompilerService,
-    fts_query: &str,
+    query_signals: &QuerySignals,
+    active_anchors: &[String],
     book_names: &[String],
+    header_by_key: &HashMap<EntryKey, WorldEntryHeader>,
     ineligible_entries: &HashSet<EntryKey>,
     diagnostics: &mut Vec<String>,
 ) -> (
-    Vec<tt_ports::repositories::world_compiler_repository::CompiledUnitFtsHit>,
+    Vec<CompiledUnitFtsHit>,
     HashMap<String, f32>,
     Vec<String>,
+    HashMap<String, (String, String)>,
 ) {
-    let mut fts_scores = HashMap::<String, f32>::new();
-    let mut fts_ordered_ids = Vec::<String>::new();
-    let mut filtered_hits = Vec::new();
-    if fts_query.is_empty() {
-        return (filtered_hits, fts_scores, fts_ordered_ids);
+    let source_terms = build_source_fts_terms_for_turn(query_signals, active_anchors);
+    let merged = search_merged_fts_units(
+        service,
+        &query_signals.fts_query,
+        &source_terms,
+        book_names,
+        None,
+        Some(header_by_key),
+        ineligible_entries,
+        FTS_SEARCH_LIMIT,
+        SOURCE_FTS_SEARCH_LIMIT,
+        "planner",
+        diagnostics,
+    )
+    .await;
+
+    let mut fts_scores = HashMap::<String, f32>::with_capacity(merged.len());
+    let mut fts_ordered_ids = Vec::<String>::with_capacity(merged.len());
+    let mut filtered_hits = Vec::<CompiledUnitFtsHit>::with_capacity(merged.len());
+    let mut source_compact_overrides = HashMap::<String, (String, String)>::new();
+
+    for item in merged {
+        let uid = item.hit.unit.unit_id.clone();
+        if item.has_source_window && !is_unit_dynamic_for_source_fts(&item.hit.unit) {
+            source_compact_overrides.insert(
+                uid.clone(),
+                (
+                    item.hit.unit.content_sha256.clone(),
+                    item.hit.unit.compact_text.clone(),
+                ),
+            );
+        }
+        if !fts_scores.contains_key(&uid) {
+            fts_ordered_ids.push(uid.clone());
+        }
+        fts_scores
+            .entry(uid)
+            .and_modify(|s| *s = s.max(item.score))
+            .or_insert(item.score);
+        filtered_hits.push(item.hit);
     }
 
-    match service
-        .world_compiler_repository()
-        .search_units_fts(fts_query, book_names, FTS_SEARCH_LIMIT)
-        .await
-    {
-        Ok(hits) => {
-            for (rank_idx, hit) in hits.into_iter().enumerate() {
-                let key = (hit.unit.book_name.clone(), hit.unit.uid);
-                if ineligible_entries.contains(&key) {
-                    continue;
-                }
-                let order_score = (1.25 - (rank_idx as f32 * 0.015)).max(0.30);
-                let idf_rank = if hit.rank.is_finite() {
-                    hit.rank.clamp(0.0, 4.0)
-                } else {
-                    0.0
-                };
-                let idf_bonus = (idf_rank * 0.45).min(1.65);
-                let score = (order_score + idf_bonus).min(2.8);
-                if !fts_scores.contains_key(&hit.unit.unit_id) {
-                    fts_ordered_ids.push(hit.unit.unit_id.clone());
-                }
-                fts_scores
-                    .entry(hit.unit.unit_id.clone())
-                    .and_modify(|s| *s = s.max(score))
-                    .or_insert(score);
-                filtered_hits.push(hit);
-            }
-        }
-        Err(err) => {
-            let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
-            diagnostics.push(format!("planner fts_search_error: {safe_err}"));
-        }
-    }
-
-    (filtered_hits, fts_scores, fts_ordered_ids)
+    (
+        filtered_hits,
+        fts_scores,
+        fts_ordered_ids,
+        source_compact_overrides,
+    )
 }
 
 fn compute_focused_max_raw_vector_score(
@@ -4934,6 +5412,48 @@ fn resolve_unit_vector_hit(
 /// Zero-cost no-op when vector services are not configured, `query_text` is blank, or no
 /// requested book has an existing vector index under `local_embedding_model`.
 #[allow(clippy::too_many_arguments)]
+async fn query_vector_recall_hybrid_batch_internal(
+    service: &WorldCompilerService,
+    book_names: &[String],
+    query_texts: &[&str],
+    local_embedding_model: LocalEmbeddingModel,
+    top_k: usize,
+    min_score: f32,
+    auto_vector_index_enabled: bool,
+    sync_unit_vectors_inline: bool,
+    claimed_model_epochs: Option<&HashMap<String, u64>>,
+    header_by_key: &HashMap<EntryKey, WorldEntryHeader>,
+    ineligible_entries: &HashSet<EntryKey>,
+    diagnostics: &mut Vec<String>,
+) -> Vec<HybridVectorRecallOutput> {
+    let (Some(vector_repo), Some(embedding_service)) =
+        (service.vector_repository(), service.embedding_service())
+    else {
+        return (0..query_texts.len())
+            .map(|_| HybridVectorRecallOutput::default())
+            .collect();
+    };
+    query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo.as_ref(),
+        embedding_service.as_ref(),
+        service.world_compiler_repository().as_ref(),
+        Some(service),
+        book_names,
+        query_texts,
+        local_embedding_model,
+        top_k,
+        min_score,
+        auto_vector_index_enabled,
+        sync_unit_vectors_inline,
+        claimed_model_epochs,
+        header_by_key,
+        ineligible_entries,
+        diagnostics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn query_vector_recall_hybrid_internal(
     service: &WorldCompilerService,
     book_names: &[String],
@@ -4948,18 +5468,10 @@ async fn query_vector_recall_hybrid_internal(
     ineligible_entries: &HashSet<EntryKey>,
     diagnostics: &mut Vec<String>,
 ) -> HybridVectorRecallOutput {
-    let (Some(vector_repo), Some(embedding_service)) =
-        (service.vector_repository(), service.embedding_service())
-    else {
-        return HybridVectorRecallOutput::default();
-    };
-    query_vector_recall_with_deps_and_epochs(
-        vector_repo.as_ref(),
-        embedding_service.as_ref(),
-        service.world_compiler_repository().as_ref(),
-        Some(service),
+    query_vector_recall_hybrid_batch_internal(
+        service,
         book_names,
-        query_text,
+        &[query_text],
         local_embedding_model,
         top_k,
         min_score,
@@ -4971,6 +5483,8 @@ async fn query_vector_recall_hybrid_internal(
         diagnostics,
     )
     .await
+    .pop()
+    .unwrap_or_default()
 }
 
 fn is_unit_vector_match_fresh(
@@ -5027,6 +5541,7 @@ async fn query_vector_recall_with_deps(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn query_vector_recall_with_deps_and_epochs(
     vector_repo: &dyn VectorRepository,
@@ -5045,9 +5560,62 @@ async fn query_vector_recall_with_deps_and_epochs(
     ineligible_entries: &HashSet<EntryKey>,
     diagnostics: &mut Vec<String>,
 ) -> HybridVectorRecallOutput {
-    let trimmed_query = query_text.trim();
-    if trimmed_query.is_empty() || book_names.is_empty() || top_k == 0 {
-        return HybridVectorRecallOutput::default();
+    query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo,
+        embedding_service,
+        compiler_repo,
+        service,
+        book_names,
+        &[query_text],
+        local_embedding_model,
+        top_k,
+        min_score,
+        auto_vector_index_enabled,
+        sync_unit_vectors_inline,
+        claimed_model_epochs,
+        header_by_key,
+        ineligible_entries,
+        diagnostics,
+    )
+    .await
+    .pop()
+    .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_vector_recall_batch_with_deps_and_epochs(
+    vector_repo: &dyn VectorRepository,
+    embedding_service: &EmbeddingService,
+    compiler_repo: &dyn WorldCompilerRepository,
+    service: Option<&WorldCompilerService>,
+    book_names: &[String],
+    query_texts: &[&str],
+    local_embedding_model: LocalEmbeddingModel,
+    top_k: usize,
+    min_score: f32,
+    auto_vector_index_enabled: bool,
+    sync_unit_vectors_inline: bool,
+    claimed_model_epochs: Option<&HashMap<String, u64>>,
+    header_by_key: &HashMap<EntryKey, WorldEntryHeader>,
+    ineligible_entries: &HashSet<EntryKey>,
+    diagnostics: &mut Vec<String>,
+) -> Vec<HybridVectorRecallOutput> {
+    let mut outputs: Vec<HybridVectorRecallOutput> = (0..query_texts.len())
+        .map(|_| HybridVectorRecallOutput::default())
+        .collect();
+    if query_texts.is_empty() || book_names.is_empty() || top_k == 0 {
+        return outputs;
+    }
+    let non_empty: Vec<(usize, String)> = query_texts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, raw)| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| (idx, trimmed.to_string()))
+        })
+        .collect();
+    if non_empty.is_empty() {
+        return outputs;
     }
 
     let base_top_k = clamp_vector_top_k(top_k);
@@ -5062,7 +5630,17 @@ async fn query_vector_recall_with_deps_and_epochs(
         unit_any_hashes: HashSet<i64>,
     }
 
-    let ctx = EmbeddingSourceContext::local_default(local_embedding_model);
+    struct ResolvedBookVectorTarget {
+        book: String,
+        mode: BookVectorIndexMode,
+        scope: VectorScope,
+        partial_entry_fallback: Option<(VectorScope, HashSet<i64>)>,
+    }
+
+    let ctx = service.map_or_else(
+        || EmbeddingSourceContext::local_default(local_embedding_model),
+        |svc| svc.embedding_context(local_embedding_model),
+    );
     let mut indexed_books = Vec::<IndexedBookEntry>::new();
     let mut unindexed_books = Vec::new();
     let mut seen_books = HashSet::<&str>::new();
@@ -5119,41 +5697,56 @@ async fn query_vector_recall_with_deps_and_epochs(
         ));
     }
     if indexed_books.is_empty() {
-        return HybridVectorRecallOutput::default();
+        return outputs;
     }
 
+    // Batch-embed all non-empty queries in a single foreground request so multi-query Agent
+    // searches avoid N sequential remote embedding HTTP round-trips.
     let embed_result = {
         let _fg_query_guard = service.map(WorldCompilerService::begin_foreground_vector_query);
-        embedding_service
-            .embed_local(local_embedding_model, vec![trimmed_query.to_string()], true)
-            .await
-    };
-    let query_vec = match embed_result {
-        Ok(mut vecs) => match vecs.pop() {
-            Some(v) if !v.is_empty() => v,
-            _ => {
-                diagnostics.push("planner vector_embed_empty".to_string());
-                return HybridVectorRecallOutput::default();
+        let texts: Vec<String> = non_empty.iter().map(|(_, q)| q.clone()).collect();
+        match service {
+            Some(svc) => {
+                svc.embed_units(embedding_service, local_embedding_model, texts, true)
+                    .await
             }
-        },
+            None => {
+                embedding_service
+                    .embed_local(local_embedding_model, texts, true)
+                    .await
+            }
+        }
+    };
+    let query_vecs = match embed_result {
+        Ok(vecs) => {
+            if vecs.len() != non_empty.len() {
+                if vecs.is_empty() {
+                    diagnostics.push("planner vector_embed_empty".to_string());
+                } else {
+                    diagnostics.push(format!(
+                        "planner vector_embed_count_mismatch: expected={} got={}",
+                        non_empty.len(),
+                        vecs.len()
+                    ));
+                }
+                return outputs;
+            }
+            vecs
+        }
         Err(err) => {
             let safe_err = sanitize_error_for_log(&err);
             diagnostics.push(format!("planner vector_embed_error: {safe_err}"));
-            return HybridVectorRecallOutput::default();
+            return outputs;
         }
     };
-    let query_dim = query_vec.len();
+    let Some(query_dim) = query_vecs.iter().find(|v| !v.is_empty()).map(Vec::len) else {
+        diagnostics.push("planner vector_embed_empty".to_string());
+        return outputs;
+    };
 
-    let mut all_unit_scores = HashMap::<String, f32>::new();
-    let mut all_entry_scores = HashMap::<EntryKey, f32>::new();
-    let mut unit_hit_entries = HashSet::<EntryKey>::new();
-    let mut unit_to_entry = HashMap::<String, EntryKey>::new();
-    let mut loaded_units_by_entry = HashMap::<EntryKey, HashMap<String, CompiledUnit>>::new();
-    let mut attempted_load_keys = HashSet::<EntryKey>::new();
+    // Resolve per-book dimension partitions and fallback scopes ONCE across the batch.
+    let mut resolved_targets = Vec::<ResolvedBookVectorTarget>::with_capacity(indexed_books.len());
     let mut background_vector_sync_queued = Vec::<String>::new();
-    let mut total_stale_count = 0usize;
-    let mut max_raw_vector_score = 0.0_f32;
-    let mut max_raw_vector_score_by_book = HashMap::<String, f32>::new();
 
     for IndexedBookEntry {
         book,
@@ -5168,7 +5761,7 @@ async fn query_vector_recall_with_deps_and_epochs(
         // vectors are not yet present in `query_dim`.
         let mut partial_entry_fallback: Option<(VectorScope, HashSet<i64>)> = None;
 
-        // Reuse the already-computed `query_vec.len()` to detect same-`LocalEmbeddingModel`
+        // Reuse the already-computed `query_dim` to detect same-`LocalEmbeddingModel`
         // dimension partition mismatches with zero extra warm-check embedding calls.
         if mode == BookVectorIndexMode::UnitLevel {
             let dim_hashes_opt: Option<HashSet<i64>> = match vector_repo
@@ -5317,68 +5910,419 @@ async fn query_vector_recall_with_deps_and_epochs(
             }
         }
 
-        let mut final_limit = base_top_k;
-        let mut book_unit_scores = HashMap::<String, f32>::new();
-        let mut book_unit_entries = HashMap::<String, EntryKey>::new();
-        let mut book_entry_scores = HashMap::<EntryKey, f32>::new();
-        let mut book_max_raw_score = 0.0_f32;
-        let mut filtered_ineligible = 0usize;
-        let mut stale_for_book = 0usize;
-        let mut query_failed = false;
+        resolved_targets.push(ResolvedBookVectorTarget {
+            book,
+            mode,
+            scope,
+            partial_entry_fallback,
+        });
+    }
 
-        for &step_limit in &step_limits {
-            final_limit = step_limit;
-            book_unit_scores.clear();
-            book_unit_entries.clear();
-            book_entry_scores.clear();
-            filtered_ineligible = 0;
-            stale_for_book = 0;
+    // Share SQLite unit-hydration freshness cache across all queries in the batch.
+    let mut loaded_units_by_entry = HashMap::<EntryKey, HashMap<String, CompiledUnit>>::new();
+    let mut attempted_load_keys = HashSet::<EntryKey>::new();
+    let mut pending_bg_sync_queued = Some(background_vector_sync_queued);
 
-            let matches = match vector_repo
-                .query(&scope, query_vec.clone(), step_limit)
-                .await
-            {
-                Ok(m) => m,
-                Err(DomainError::NotFound(_)) => break,
-                Err(err) => {
-                    let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
-                    diagnostics.push(format!("planner vector_query_error[{book}]: {safe_err}"));
-                    query_failed = true;
+    for ((orig_idx, _), query_vec) in non_empty.into_iter().zip(query_vecs) {
+        if query_vec.is_empty() {
+            diagnostics.push("planner vector_embed_empty".to_string());
+            continue;
+        }
+        if query_vec.len() != query_dim {
+            diagnostics.push(format!(
+                "planner vector_embed_dim_mismatch: expected={query_dim} got={}",
+                query_vec.len()
+            ));
+            continue;
+        }
+
+        let mut all_unit_scores = HashMap::<String, f32>::new();
+        let mut all_entry_scores = HashMap::<EntryKey, f32>::new();
+        let mut unit_hit_entries = HashSet::<EntryKey>::new();
+        let mut unit_to_entry = HashMap::<String, EntryKey>::new();
+        let mut total_stale_count = 0usize;
+        let mut max_raw_vector_score = 0.0_f32;
+        let mut max_raw_vector_score_by_book = HashMap::<String, f32>::new();
+
+        for target in &resolved_targets {
+            let book = &target.book;
+            let mode = target.mode;
+            let scope = &target.scope;
+
+            let mut final_limit = base_top_k;
+            let mut book_unit_scores = HashMap::<String, f32>::new();
+            let mut book_unit_entries = HashMap::<String, EntryKey>::new();
+            let mut book_entry_scores = HashMap::<EntryKey, f32>::new();
+            let mut book_max_raw_score = 0.0_f32;
+            let mut filtered_ineligible = 0usize;
+            let mut stale_for_book = 0usize;
+            let mut query_failed = false;
+
+            for &step_limit in &step_limits {
+                final_limit = step_limit;
+                book_unit_scores.clear();
+                book_unit_entries.clear();
+                book_entry_scores.clear();
+                filtered_ineligible = 0;
+                stale_for_book = 0;
+
+                let matches = match vector_repo
+                    .query(scope, query_vec.clone(), step_limit)
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(DomainError::NotFound(_)) => break,
+                    Err(err) => {
+                        let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
+                        diagnostics.push(format!("planner vector_query_error[{book}]: {safe_err}"));
+                        query_failed = true;
+                        break;
+                    }
+                };
+                let raw_len = matches.len();
+
+                match mode {
+                    BookVectorIndexMode::UnitLevel => {
+                        let mut candidates = Vec::with_capacity(raw_len);
+                        let mut rescue_candidates = Vec::new();
+                        let mut missing_keys = Vec::<EntryKey>::new();
+                        let mut seen_missing = HashSet::<EntryKey>::new();
+
+                        for m in matches {
+                            let entry_key = (book.clone(), m.metadata.index);
+                            if !m.score.is_finite() {
+                                continue;
+                            }
+                            if m.score < clamped_min_score {
+                                if m.score >= ZERO_HIT_RESCUE_MIN_RAW_VECTOR_SCORE
+                                    && m.score > book_max_raw_score
+                                    && !ineligible_entries.contains(&entry_key)
+                                    && header_by_key
+                                        .get(&entry_key)
+                                        .is_some_and(|header| !header.disabled)
+                                {
+                                    rescue_candidates.push((entry_key, m));
+                                }
+                                continue;
+                            }
+                            if ineligible_entries.contains(&entry_key) {
+                                filtered_ineligible += 1;
+                                continue;
+                            }
+                            if !header_by_key.contains_key(&entry_key) {
+                                stale_for_book += 1;
+                                continue;
+                            }
+                            if !attempted_load_keys.contains(&entry_key)
+                                && seen_missing.insert(entry_key.clone())
+                            {
+                                missing_keys.push(entry_key.clone());
+                            }
+                            candidates.push((entry_key, m));
+                        }
+
+                        if !missing_keys.is_empty() {
+                            match compiler_repo
+                                .list_compiled_units_for_entries(&missing_keys)
+                                .await
+                            {
+                                Ok(units) => {
+                                    for key in &missing_keys {
+                                        attempted_load_keys.insert(key.clone());
+                                    }
+                                    for unit in units {
+                                        let k = (unit.book_name.clone(), unit.uid);
+                                        loaded_units_by_entry
+                                            .entry(k)
+                                            .or_default()
+                                            .insert(unit.unit_id.clone(), unit);
+                                    }
+                                }
+                                Err(err) => {
+                                    let safe_err =
+                                        sanitize_error_for_log(&ApplicationError::from(err));
+                                    diagnostics.push(format!(
+                                        "planner vector_unit_load_error[{book}]: {safe_err}"
+                                    ));
+                                    query_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        for (entry_key, m) in candidates {
+                            let Some(header) = header_by_key.get(&entry_key) else {
+                                stale_for_book += 1;
+                                continue;
+                            };
+                            if !is_unit_vector_match_fresh(
+                                header,
+                                &loaded_units_by_entry,
+                                &entry_key,
+                                m.metadata.text.as_str(),
+                                m.metadata.hash,
+                            ) {
+                                stale_for_book += 1;
+                                continue;
+                            }
+                            if !header.disabled {
+                                book_max_raw_score = book_max_raw_score.max(m.score);
+                            }
+                            let unit_id = m.metadata.text;
+                            book_unit_scores
+                                .entry(unit_id.clone())
+                                .and_modify(|s| *s = s.max(m.score))
+                                .or_insert(m.score);
+                            book_unit_entries
+                                .entry(unit_id)
+                                .or_insert_with(|| entry_key.clone());
+                            book_entry_scores
+                                .entry(entry_key)
+                                .and_modify(|s| *s = s.max(m.score))
+                                .or_insert(m.score);
+                        }
+
+                        // Hash-verify below-threshold rescue candidates only if no verified higher
+                        // hit has already surpassed them (`m.score > book_max_raw_score`).
+                        rescue_candidates.retain(|(_, m)| m.score > book_max_raw_score);
+                        if !rescue_candidates.is_empty() {
+                            for (entry_key, m) in &rescue_candidates {
+                                if m.score <= book_max_raw_score
+                                    || !attempted_load_keys.contains(entry_key)
+                                {
+                                    continue;
+                                }
+                                if let Some(header) = header_by_key.get(entry_key)
+                                    && !header.disabled
+                                    && is_unit_vector_match_fresh(
+                                        header,
+                                        &loaded_units_by_entry,
+                                        entry_key,
+                                        m.metadata.text.as_str(),
+                                        m.metadata.hash,
+                                    )
+                                {
+                                    book_max_raw_score = book_max_raw_score.max(m.score);
+                                }
+                            }
+
+                            rescue_candidates.retain(|(entry_key, m)| {
+                                m.score > book_max_raw_score
+                                    && !attempted_load_keys.contains(entry_key)
+                            });
+                            if !rescue_candidates.is_empty() {
+                                rescue_candidates.sort_by(|a, b| {
+                                    b.1.score
+                                        .total_cmp(&a.1.score)
+                                        .then_with(|| a.1.metadata.text.cmp(&b.1.metadata.text))
+                                });
+                                let mut rescue_missing_keys = Vec::<EntryKey>::new();
+                                let mut seen_rescue_missing = HashSet::<EntryKey>::new();
+                                for (entry_key, _) in &rescue_candidates {
+                                    if seen_rescue_missing.insert(entry_key.clone()) {
+                                        rescue_missing_keys.push(entry_key.clone());
+                                    }
+                                }
+                                match compiler_repo
+                                    .list_compiled_units_for_entries(&rescue_missing_keys)
+                                    .await
+                                {
+                                    Ok(units) => {
+                                        for key in &rescue_missing_keys {
+                                            attempted_load_keys.insert(key.clone());
+                                        }
+                                        for unit in units {
+                                            let k = (unit.book_name.clone(), unit.uid);
+                                            loaded_units_by_entry
+                                                .entry(k)
+                                                .or_default()
+                                                .insert(unit.unit_id.clone(), unit);
+                                        }
+                                        for (entry_key, m) in &rescue_candidates {
+                                            if m.score <= book_max_raw_score {
+                                                break;
+                                            }
+                                            if let Some(header) = header_by_key.get(entry_key)
+                                                && !header.disabled
+                                                && is_unit_vector_match_fresh(
+                                                    header,
+                                                    &loaded_units_by_entry,
+                                                    entry_key,
+                                                    m.metadata.text.as_str(),
+                                                    m.metadata.hash,
+                                                )
+                                            {
+                                                book_max_raw_score =
+                                                    book_max_raw_score.max(m.score);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let safe_err =
+                                            sanitize_error_for_log(&ApplicationError::from(err));
+                                        diagnostics.push(format!(
+                                            "planner vector_rescue_unit_load_error[{book}]: {safe_err}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BookVectorIndexMode::EntryLevelFallback => {
+                        for m in matches {
+                            let entry_key = (book.clone(), m.metadata.index);
+                            let hash_valid = header_by_key.get(&entry_key).is_some_and(|header| {
+                                !header.content_sha256.is_empty()
+                                    && m.metadata.hash
+                                        == entry_vector_hash(header.uid, &header.content_sha256)
+                            });
+                            if m.score.is_finite()
+                                && !ineligible_entries.contains(&entry_key)
+                                && hash_valid
+                                && header_by_key
+                                    .get(&entry_key)
+                                    .is_some_and(|header| !header.disabled)
+                            {
+                                book_max_raw_score = book_max_raw_score.max(m.score);
+                            }
+                            if !m.score.is_finite() || m.score < clamped_min_score {
+                                continue;
+                            }
+                            if ineligible_entries.contains(&entry_key) {
+                                filtered_ineligible += 1;
+                                continue;
+                            }
+                            if !hash_valid {
+                                stale_for_book += 1;
+                                continue;
+                            }
+                            book_entry_scores
+                                .entry(entry_key)
+                                .and_modify(|s| *s = s.max(m.score))
+                                .or_insert(m.score);
+                        }
+                    }
+                }
+
+                let valid_count_for_book = match mode {
+                    BookVectorIndexMode::UnitLevel => book_unit_scores.len(),
+                    BookVectorIndexMode::EntryLevelFallback => book_entry_scores.len(),
+                };
+                // Stop expanding as soon as target valid hits are met, the index is exhausted, or
+                // zero above-threshold candidates were lost to ineligibility/staleness (expanding
+                // deeper into already-below-threshold ranks cannot yield new >= min_score hits).
+                if valid_count_for_book >= target_valid
+                    || raw_len < step_limit
+                    || (filtered_ineligible == 0 && stale_for_book == 0)
+                {
                     break;
                 }
-            };
-            let raw_len = matches.len();
+            }
 
-            match mode {
-                BookVectorIndexMode::UnitLevel => {
-                    let mut candidates = Vec::with_capacity(raw_len);
-                    let mut rescue_candidates = Vec::new();
+            let mut book_unit_hit_entries = HashSet::<EntryKey>::new();
+            if !query_failed {
+                if book_max_raw_score > 0.0 {
+                    max_raw_vector_score = max_raw_vector_score.max(book_max_raw_score);
+                    max_raw_vector_score_by_book
+                        .entry(book.clone())
+                        .and_modify(|s| *s = s.max(book_max_raw_score))
+                        .or_insert(book_max_raw_score);
+                }
+                let valid_count_for_book = match mode {
+                    BookVectorIndexMode::UnitLevel => book_unit_scores.len(),
+                    BookVectorIndexMode::EntryLevelFallback => book_entry_scores.len(),
+                };
+                if final_limit > base_top_k {
+                    diagnostics.push(format!(
+                        "vector: stepped_expansion[{book}] final_limit={final_limit} valid={valid_count_for_book} filtered_ineligible={filtered_ineligible} stale={stale_for_book}"
+                    ));
+                }
+
+                total_stale_count += stale_for_book;
+
+                for (unit_id, score) in book_unit_scores {
+                    all_unit_scores
+                        .entry(unit_id.clone())
+                        .and_modify(|s| *s = s.max(score))
+                        .or_insert(score);
+                    if let Some(entry_key) = book_unit_entries.remove(&unit_id) {
+                        book_unit_hit_entries.insert(entry_key.clone());
+                        unit_hit_entries.insert(entry_key.clone());
+                        unit_to_entry.insert(unit_id, entry_key);
+                    }
+                }
+                for (entry_key, score) in book_entry_scores {
+                    all_entry_scores
+                        .entry(entry_key)
+                        .and_modify(|s| *s = s.max(score))
+                        .or_insert(score);
+                }
+            }
+
+            // Complementary entry-level fallback (`wi:{book}`) when `wi_units:{book}` is non-empty
+            // but incomplete in `query_dim` (Codex Round 2 P2-03 & in-flight background sync):
+            // merge hash-verified `wi:{book}` hits ONLY for entries whose live unit vectors are not
+            // yet completely represented in `dim_hash_set` (and did not already match at unit level).
+            if let Some((fallback_scope, dim_hash_set)) = target.partial_entry_fallback.as_ref() {
+                let mut partial_entry_scores = HashMap::<EntryKey, f32>::new();
+                let mut fb_max_raw_score = 0.0_f32;
+                let mut fb_stale = 0usize;
+                let mut fb_failed = false;
+
+                for &step_limit in &step_limits {
+                    partial_entry_scores.clear();
+                    let mut fb_filtered = 0usize;
+                    fb_stale = 0;
+
+                    let matches = match vector_repo
+                        .query(fallback_scope, query_vec.clone(), step_limit)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(DomainError::NotFound(_)) => break,
+                        Err(err) => {
+                            let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
+                            diagnostics.push(format!(
+                                "planner vector_partial_fallback_query_error[{book}]: {safe_err}"
+                            ));
+                            fb_failed = true;
+                            break;
+                        }
+                    };
+                    let raw_len = matches.len();
+
+                    let mut valid_candidates = Vec::<(EntryKey, f32)>::with_capacity(raw_len);
                     let mut missing_keys = Vec::<EntryKey>::new();
                     let mut seen_missing = HashSet::<EntryKey>::new();
 
                     for m in matches {
                         let entry_key = (book.clone(), m.metadata.index);
-                        if !m.score.is_finite() {
+                        let hash_valid = header_by_key.get(&entry_key).is_some_and(|header| {
+                            !header.content_sha256.is_empty()
+                                && m.metadata.hash
+                                    == entry_vector_hash(header.uid, &header.content_sha256)
+                        });
+                        if m.score.is_finite()
+                            && !ineligible_entries.contains(&entry_key)
+                            && hash_valid
+                            && header_by_key
+                                .get(&entry_key)
+                                .is_some_and(|header| !header.disabled)
+                        {
+                            fb_max_raw_score = fb_max_raw_score.max(m.score);
+                        }
+                        if !m.score.is_finite() || m.score < clamped_min_score {
                             continue;
                         }
-                        if m.score < clamped_min_score {
-                            if m.score >= ZERO_HIT_RESCUE_MIN_RAW_VECTOR_SCORE
-                                && m.score > book_max_raw_score
-                                && !ineligible_entries.contains(&entry_key)
-                                && header_by_key
-                                    .get(&entry_key)
-                                    .is_some_and(|header| !header.disabled)
-                            {
-                                rescue_candidates.push((entry_key, m));
-                            }
+                        if ineligible_entries.contains(&entry_key)
+                            || book_unit_hit_entries.contains(&entry_key)
+                        {
+                            fb_filtered += 1;
                             continue;
                         }
-                        if ineligible_entries.contains(&entry_key) {
-                            filtered_ineligible += 1;
-                            continue;
-                        }
-                        if !header_by_key.contains_key(&entry_key) {
-                            stale_for_book += 1;
+                        if !hash_valid {
+                            fb_stale += 1;
                             continue;
                         }
                         if !attempted_load_keys.contains(&entry_key)
@@ -5386,7 +6330,7 @@ async fn query_vector_recall_with_deps_and_epochs(
                         {
                             missing_keys.push(entry_key.clone());
                         }
-                        candidates.push((entry_key, m));
+                        valid_candidates.push((entry_key, m.score));
                     }
 
                     if !missing_keys.is_empty() {
@@ -5409,428 +6353,129 @@ async fn query_vector_recall_with_deps_and_epochs(
                             Err(err) => {
                                 let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
                                 diagnostics.push(format!(
-                                    "planner vector_unit_load_error[{book}]: {safe_err}"
+                                    "planner vector_partial_fallback_unit_load_error[{book}]: {safe_err}"
                                 ));
-                                query_failed = true;
+                                fb_failed = true;
                                 break;
                             }
                         }
                     }
 
-                    for (entry_key, m) in candidates {
-                        let Some(header) = header_by_key.get(&entry_key) else {
-                            stale_for_book += 1;
-                            continue;
-                        };
-                        if !is_unit_vector_match_fresh(
-                            header,
-                            &loaded_units_by_entry,
-                            &entry_key,
-                            m.metadata.text.as_str(),
-                            m.metadata.hash,
-                        ) {
-                            stale_for_book += 1;
-                            continue;
-                        }
-                        if !header.disabled {
-                            book_max_raw_score = book_max_raw_score.max(m.score);
-                        }
-                        let unit_id = m.metadata.text;
-                        book_unit_scores
-                            .entry(unit_id.clone())
-                            .and_modify(|s| *s = s.max(m.score))
-                            .or_insert(m.score);
-                        book_unit_entries
-                            .entry(unit_id)
-                            .or_insert_with(|| entry_key.clone());
-                        book_entry_scores
-                            .entry(entry_key)
-                            .and_modify(|s| *s = s.max(m.score))
-                            .or_insert(m.score);
-                    }
-
-                    // Hash-verify below-threshold rescue candidates only if no verified higher
-                    // hit has already surpassed them (`m.score > book_max_raw_score`).
-                    rescue_candidates.retain(|(_, m)| m.score > book_max_raw_score);
-                    if !rescue_candidates.is_empty() {
-                        for (entry_key, m) in &rescue_candidates {
-                            if m.score <= book_max_raw_score
-                                || !attempted_load_keys.contains(entry_key)
-                            {
-                                continue;
-                            }
-                            if let Some(header) = header_by_key.get(entry_key)
-                                && !header.disabled
-                                && is_unit_vector_match_fresh(
-                                    header,
-                                    &loaded_units_by_entry,
-                                    entry_key,
-                                    m.metadata.text.as_str(),
-                                    m.metadata.hash,
-                                )
-                            {
-                                book_max_raw_score = book_max_raw_score.max(m.score);
-                            }
-                        }
-
-                        rescue_candidates.retain(|(entry_key, m)| {
-                            m.score > book_max_raw_score && !attempted_load_keys.contains(entry_key)
-                        });
-                        if !rescue_candidates.is_empty() {
-                            rescue_candidates.sort_by(|a, b| {
-                                b.1.score
-                                    .total_cmp(&a.1.score)
-                                    .then_with(|| a.1.metadata.text.cmp(&b.1.metadata.text))
+                    for (entry_key, score) in valid_candidates {
+                        let all_live_units_in_dim =
+                            header_by_key.get(&entry_key).is_some_and(|header| {
+                                loaded_units_by_entry
+                                    .get(&entry_key)
+                                    .is_some_and(|units_map| {
+                                        let mut has_live_unit = false;
+                                        for unit in units_map.values() {
+                                            if !header.content_sha256.is_empty()
+                                                && unit.content_sha256 != header.content_sha256
+                                            {
+                                                continue;
+                                            }
+                                            has_live_unit = true;
+                                            if !dim_hash_set
+                                                .contains(&compute_unit_vector_hash(unit, header))
+                                            {
+                                                return false;
+                                            }
+                                        }
+                                        has_live_unit
+                                    })
                             });
-                            let mut rescue_missing_keys = Vec::<EntryKey>::new();
-                            let mut seen_rescue_missing = HashSet::<EntryKey>::new();
-                            for (entry_key, _) in &rescue_candidates {
-                                if seen_rescue_missing.insert(entry_key.clone()) {
-                                    rescue_missing_keys.push(entry_key.clone());
-                                }
-                            }
-                            match compiler_repo
-                                .list_compiled_units_for_entries(&rescue_missing_keys)
-                                .await
-                            {
-                                Ok(units) => {
-                                    for key in &rescue_missing_keys {
-                                        attempted_load_keys.insert(key.clone());
-                                    }
-                                    for unit in units {
-                                        let k = (unit.book_name.clone(), unit.uid);
-                                        loaded_units_by_entry
-                                            .entry(k)
-                                            .or_default()
-                                            .insert(unit.unit_id.clone(), unit);
-                                    }
-                                    for (entry_key, m) in &rescue_candidates {
-                                        if m.score <= book_max_raw_score {
-                                            break;
-                                        }
-                                        if let Some(header) = header_by_key.get(entry_key)
-                                            && !header.disabled
-                                            && is_unit_vector_match_fresh(
-                                                header,
-                                                &loaded_units_by_entry,
-                                                entry_key,
-                                                m.metadata.text.as_str(),
-                                                m.metadata.hash,
-                                            )
-                                        {
-                                            book_max_raw_score = book_max_raw_score.max(m.score);
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    let safe_err =
-                                        sanitize_error_for_log(&ApplicationError::from(err));
-                                    diagnostics.push(format!(
-                                        "planner vector_rescue_unit_load_error[{book}]: {safe_err}"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                BookVectorIndexMode::EntryLevelFallback => {
-                    for m in matches {
-                        let entry_key = (book.clone(), m.metadata.index);
-                        let hash_valid = header_by_key.get(&entry_key).is_some_and(|header| {
-                            !header.content_sha256.is_empty()
-                                && m.metadata.hash
-                                    == entry_vector_hash(header.uid, &header.content_sha256)
-                        });
-                        if m.score.is_finite()
-                            && !ineligible_entries.contains(&entry_key)
-                            && hash_valid
-                            && header_by_key
-                                .get(&entry_key)
-                                .is_some_and(|header| !header.disabled)
-                        {
-                            book_max_raw_score = book_max_raw_score.max(m.score);
-                        }
-                        if !m.score.is_finite() || m.score < clamped_min_score {
+                        if all_live_units_in_dim {
+                            fb_filtered += 1;
                             continue;
                         }
-                        if ineligible_entries.contains(&entry_key) {
-                            filtered_ineligible += 1;
-                            continue;
-                        }
-                        if !hash_valid {
-                            stale_for_book += 1;
-                            continue;
-                        }
-                        book_entry_scores
+                        partial_entry_scores
                             .entry(entry_key)
-                            .and_modify(|s| *s = s.max(m.score))
-                            .or_insert(m.score);
+                            .and_modify(|s| *s = s.max(score))
+                            .or_insert(score);
                     }
-                }
-            }
 
-            let valid_count_for_book = match mode {
-                BookVectorIndexMode::UnitLevel => book_unit_scores.len(),
-                BookVectorIndexMode::EntryLevelFallback => book_entry_scores.len(),
-            };
-            // Stop expanding as soon as target valid hits are met, the index is exhausted, or
-            // zero above-threshold candidates were lost to ineligibility/staleness (expanding
-            // deeper into already-below-threshold ranks cannot yield new >= min_score hits).
-            if valid_count_for_book >= target_valid
-                || raw_len < step_limit
-                || (filtered_ineligible == 0 && stale_for_book == 0)
-            {
-                break;
-            }
-        }
-
-        let mut book_unit_hit_entries = HashSet::<EntryKey>::new();
-        if !query_failed {
-            if book_max_raw_score > 0.0 {
-                max_raw_vector_score = max_raw_vector_score.max(book_max_raw_score);
-                max_raw_vector_score_by_book
-                    .entry(book.clone())
-                    .and_modify(|s| *s = s.max(book_max_raw_score))
-                    .or_insert(book_max_raw_score);
-            }
-            let valid_count_for_book = match mode {
-                BookVectorIndexMode::UnitLevel => book_unit_scores.len(),
-                BookVectorIndexMode::EntryLevelFallback => book_entry_scores.len(),
-            };
-            if final_limit > base_top_k {
-                diagnostics.push(format!(
-                    "vector: stepped_expansion[{book}] final_limit={final_limit} valid={valid_count_for_book} filtered_ineligible={filtered_ineligible} stale={stale_for_book}"
-                ));
-            }
-
-            total_stale_count += stale_for_book;
-
-            for (unit_id, score) in book_unit_scores {
-                all_unit_scores
-                    .entry(unit_id.clone())
-                    .and_modify(|s| *s = s.max(score))
-                    .or_insert(score);
-                if let Some(entry_key) = book_unit_entries.remove(&unit_id) {
-                    book_unit_hit_entries.insert(entry_key.clone());
-                    unit_hit_entries.insert(entry_key.clone());
-                    unit_to_entry.insert(unit_id, entry_key);
-                }
-            }
-            for (entry_key, score) in book_entry_scores {
-                all_entry_scores
-                    .entry(entry_key)
-                    .and_modify(|s| *s = s.max(score))
-                    .or_insert(score);
-            }
-        }
-
-        // Complementary entry-level fallback (`wi:{book}`) when `wi_units:{book}` is non-empty
-        // but incomplete in `query_dim` (Codex Round 2 P2-03 & in-flight background sync):
-        // merge hash-verified `wi:{book}` hits ONLY for entries whose live unit vectors are not
-        // yet completely represented in `dim_hash_set` (and did not already match at unit level).
-        if let Some((fallback_scope, dim_hash_set)) = partial_entry_fallback {
-            let mut partial_entry_scores = HashMap::<EntryKey, f32>::new();
-            let mut fb_max_raw_score = 0.0_f32;
-            let mut fb_stale = 0usize;
-            let mut fb_failed = false;
-
-            for &step_limit in &step_limits {
-                partial_entry_scores.clear();
-                let mut fb_filtered = 0usize;
-                fb_stale = 0;
-
-                let matches = match vector_repo
-                    .query(&fallback_scope, query_vec.clone(), step_limit)
-                    .await
-                {
-                    Ok(m) => m,
-                    Err(DomainError::NotFound(_)) => break,
-                    Err(err) => {
-                        let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
-                        diagnostics.push(format!(
-                            "planner vector_partial_fallback_query_error[{book}]: {safe_err}"
-                        ));
-                        fb_failed = true;
+                    if partial_entry_scores.len() >= target_valid
+                        || raw_len < step_limit
+                        || (fb_filtered == 0 && fb_stale == 0)
+                    {
                         break;
                     }
-                };
-                let raw_len = matches.len();
-
-                let mut valid_candidates = Vec::<(EntryKey, f32)>::with_capacity(raw_len);
-                let mut missing_keys = Vec::<EntryKey>::new();
-                let mut seen_missing = HashSet::<EntryKey>::new();
-
-                for m in matches {
-                    let entry_key = (book.clone(), m.metadata.index);
-                    let hash_valid = header_by_key.get(&entry_key).is_some_and(|header| {
-                        !header.content_sha256.is_empty()
-                            && m.metadata.hash
-                                == entry_vector_hash(header.uid, &header.content_sha256)
-                    });
-                    if m.score.is_finite()
-                        && !ineligible_entries.contains(&entry_key)
-                        && hash_valid
-                        && header_by_key
-                            .get(&entry_key)
-                            .is_some_and(|header| !header.disabled)
-                    {
-                        fb_max_raw_score = fb_max_raw_score.max(m.score);
-                    }
-                    if !m.score.is_finite() || m.score < clamped_min_score {
-                        continue;
-                    }
-                    if ineligible_entries.contains(&entry_key)
-                        || book_unit_hit_entries.contains(&entry_key)
-                    {
-                        fb_filtered += 1;
-                        continue;
-                    }
-                    if !hash_valid {
-                        fb_stale += 1;
-                        continue;
-                    }
-                    if !attempted_load_keys.contains(&entry_key)
-                        && seen_missing.insert(entry_key.clone())
-                    {
-                        missing_keys.push(entry_key.clone());
-                    }
-                    valid_candidates.push((entry_key, m.score));
                 }
 
-                if !missing_keys.is_empty() {
-                    match compiler_repo
-                        .list_compiled_units_for_entries(&missing_keys)
-                        .await
-                    {
-                        Ok(units) => {
-                            for key in &missing_keys {
-                                attempted_load_keys.insert(key.clone());
-                            }
-                            for unit in units {
-                                let k = (unit.book_name.clone(), unit.uid);
-                                loaded_units_by_entry
-                                    .entry(k)
-                                    .or_default()
-                                    .insert(unit.unit_id.clone(), unit);
-                            }
-                        }
-                        Err(err) => {
-                            let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
-                            diagnostics.push(format!(
-                                "planner vector_partial_fallback_unit_load_error[{book}]: {safe_err}"
-                            ));
-                            fb_failed = true;
-                            break;
-                        }
+                if !fb_failed {
+                    if fb_max_raw_score > 0.0 {
+                        max_raw_vector_score = max_raw_vector_score.max(fb_max_raw_score);
+                        max_raw_vector_score_by_book
+                            .entry(book.clone())
+                            .and_modify(|s| *s = s.max(fb_max_raw_score))
+                            .or_insert(fb_max_raw_score);
                     }
-                }
-
-                for (entry_key, score) in valid_candidates {
-                    let all_live_units_in_dim =
-                        header_by_key.get(&entry_key).is_some_and(|header| {
-                            loaded_units_by_entry
-                                .get(&entry_key)
-                                .is_some_and(|units_map| {
-                                    let mut has_live_unit = false;
-                                    for unit in units_map.values() {
-                                        if !header.content_sha256.is_empty()
-                                            && unit.content_sha256 != header.content_sha256
-                                        {
-                                            continue;
-                                        }
-                                        has_live_unit = true;
-                                        if !dim_hash_set
-                                            .contains(&compute_unit_vector_hash(unit, header))
-                                        {
-                                            return false;
-                                        }
-                                    }
-                                    has_live_unit
-                                })
-                        });
-                    if all_live_units_in_dim {
-                        fb_filtered += 1;
-                        continue;
+                    total_stale_count += fb_stale;
+                    for (entry_key, score) in partial_entry_scores {
+                        all_entry_scores
+                            .entry(entry_key)
+                            .and_modify(|s| *s = s.max(score))
+                            .or_insert(score);
                     }
-                    partial_entry_scores
-                        .entry(entry_key)
-                        .and_modify(|s| *s = s.max(score))
-                        .or_insert(score);
-                }
-
-                if partial_entry_scores.len() >= target_valid
-                    || raw_len < step_limit
-                    || (fb_filtered == 0 && fb_stale == 0)
-                {
-                    break;
-                }
-            }
-
-            if !fb_failed {
-                if fb_max_raw_score > 0.0 {
-                    max_raw_vector_score = max_raw_vector_score.max(fb_max_raw_score);
-                    max_raw_vector_score_by_book
-                        .entry(book.clone())
-                        .and_modify(|s| *s = s.max(fb_max_raw_score))
-                        .or_insert(fb_max_raw_score);
-                }
-                total_stale_count += fb_stale;
-                for (entry_key, score) in partial_entry_scores {
-                    all_entry_scores
-                        .entry(entry_key)
-                        .and_modify(|s| *s = s.max(score))
-                        .or_insert(score);
                 }
             }
         }
-    }
 
-    if total_stale_count > 0 {
-        diagnostics.push(format!(
-            "vector: discarded {total_stale_count} stale vector hit(s) (content hash mismatch)"
-        ));
-    }
-
-    let mut ranked_units: Vec<(String, f32)> = all_unit_scores.into_iter().collect();
-    ranked_units.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let unit_hits: HashMap<String, (usize, f32)> = ranked_units
-        .into_iter()
-        .enumerate()
-        .map(|(rank, (unit_id, score))| (unit_id, (rank, score)))
-        .collect();
-
-    let mut ranked_entries: Vec<(EntryKey, f32)> = all_entry_scores.into_iter().collect();
-    ranked_entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let entry_hits: HashMap<EntryKey, (usize, f32)> = ranked_entries
-        .into_iter()
-        .enumerate()
-        .map(|(rank, (key, score))| (key, (rank, score)))
-        .collect();
-
-    let mut loaded_units = HashMap::<String, CompiledUnit>::with_capacity(unit_hits.len());
-    for (unit_id, entry_key) in &unit_to_entry {
-        if unit_hits.contains_key(unit_id)
-            && let Some(unit) = loaded_units_by_entry
-                .get(entry_key)
-                .and_then(|units| units.get(unit_id))
-        {
-            loaded_units.insert(unit_id.clone(), unit.clone());
+        if total_stale_count > 0 {
+            diagnostics.push(format!(
+                "vector: discarded {total_stale_count} stale vector hit(s) (content hash mismatch)"
+            ));
         }
+
+        let mut ranked_units: Vec<(String, f32)> = all_unit_scores.into_iter().collect();
+        ranked_units.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let unit_hits: HashMap<String, (usize, f32)> = ranked_units
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (unit_id, score))| (unit_id, (rank, score)))
+            .collect();
+
+        let mut ranked_entries: Vec<(EntryKey, f32)> = all_entry_scores.into_iter().collect();
+        ranked_entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let entry_hits: HashMap<EntryKey, (usize, f32)> = ranked_entries
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (key, score))| (key, (rank, score)))
+            .collect();
+
+        let mut loaded_units = HashMap::<String, CompiledUnit>::with_capacity(unit_hits.len());
+        for (unit_id, entry_key) in &unit_to_entry {
+            if unit_hits.contains_key(unit_id)
+                && let Some(unit) = loaded_units_by_entry
+                    .get(entry_key)
+                    .and_then(|units| units.get(unit_id))
+            {
+                loaded_units.insert(unit_id.clone(), unit.clone());
+            }
+        }
+
+        outputs[orig_idx] = HybridVectorRecallOutput {
+            hits: HybridVectorHits {
+                unit_hits,
+                entry_hits,
+            },
+            unit_hit_entries,
+            unit_to_entry,
+            loaded_units,
+            background_vector_sync_queued: pending_bg_sync_queued.take().unwrap_or_default(),
+            max_raw_vector_score,
+            max_raw_vector_score_by_book,
+        };
     }
 
-    HybridVectorRecallOutput {
-        hits: HybridVectorHits {
-            unit_hits,
-            entry_hits,
-        },
-        unit_hit_entries,
-        unit_to_entry,
-        loaded_units,
-        background_vector_sync_queued,
-        max_raw_vector_score,
-        max_raw_vector_score_by_book,
+    if let Some(leftover) = pending_bg_sync_queued
+        && !leftover.is_empty()
+        && let Some(first) = outputs.first_mut()
+    {
+        first.background_vector_sync_queued = leftover;
     }
+
+    outputs
 }
 
 /// Reusable hybrid (FTS5 + unit-level dense vector with entry-level fallback) read-only search
@@ -5887,84 +6532,77 @@ pub(super) async fn search_hybrid_units_for_agent(
         via_fts: bool,
         via_vector: bool,
         is_direct_unit_vec: bool,
+        has_source_window: bool,
     }
 
     let mut acc = HashMap::<String, AgentAcc>::new();
 
-    for query in &clean_queries {
-        // 1. FTS5 search filtered by scope, eligibility, header existence, and content_sha256.
-        match service
-            .world_compiler_repository()
-            .search_units_fts(query, &scoped_book_names, per_query_limit)
-            .await
-        {
-            Ok(hits) => {
-                for (rank_idx, hit) in hits.into_iter().enumerate() {
-                    if !allowed_books.contains(&hit.unit.book_name) {
-                        continue;
-                    }
-                    let entry_key = (hit.unit.book_name.clone(), hit.unit.uid);
-                    if state.ineligible_entries.contains(&entry_key) {
-                        continue;
-                    }
-                    let Some(header) = state.header_by_key.get(&entry_key) else {
-                        continue;
-                    };
-                    if !header.content_sha256.is_empty()
-                        && hit.unit.content_sha256 != header.content_sha256
-                    {
-                        continue;
-                    }
-                    let order_score = (1.25 - (rank_idx as f32 * 0.015)).max(0.30);
-                    let idf_rank = if hit.rank.is_finite() {
-                        hit.rank.clamp(0.0, 4.0)
-                    } else {
-                        0.0
-                    };
-                    let idf_bonus = (idf_rank * 0.45).min(1.65);
-                    let score = (order_score + idf_bonus).min(2.8);
+    // Batch-embed all queries in a single foreground request before per-query FTS + vector merge,
+    // avoiding N sequential remote embedding HTTP round-trips when Agent searches multiple terms.
+    let vec_outputs = query_vector_recall_hybrid_batch_internal(
+        service,
+        &scoped_book_names,
+        &clean_queries,
+        local_embedding_model,
+        clamped_top_k,
+        clamped_min_score,
+        false,
+        false,
+        None,
+        &state.header_by_key,
+        &state.ineligible_entries,
+        diagnostics,
+    )
+    .await;
 
-                    acc.entry(hit.unit.unit_id.clone())
-                        .and_modify(|entry| {
-                            entry.via_fts = true;
-                            entry.fts_score = entry.fts_score.max(score);
-                            entry.fts_rank =
-                                Some(entry.fts_rank.map_or(rank_idx, |prev| prev.min(rank_idx)));
-                        })
-                        .or_insert(AgentAcc {
-                            unit: hit.unit,
-                            fts_score: score,
-                            fts_rank: Some(rank_idx),
-                            vec_score: 0.0,
-                            vec_rank: None,
-                            via_fts: true,
-                            via_vector: false,
-                            is_direct_unit_vec: false,
-                        });
-                }
-            }
-            Err(err) => {
-                let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
-                diagnostics.push(format!("agent hybrid_fts_error: {safe_err}"));
-            }
-        }
-
-        // 2. Unit-level (with entry-level fallback) stepped dense vector recall.
-        let vec_out = query_vector_recall_hybrid_internal(
+    for (query, vec_out) in clean_queries.iter().zip(vec_outputs) {
+        // 1. Shared compact + source-content FTS5 merge with scope, eligibility, SHA, and static
+        //    guards plus bounded multi-cue entry aggregation.
+        let source_terms = build_source_fts_terms(query, &[], true);
+        let fts_merged = search_merged_fts_units(
             service,
-            &scoped_book_names,
             query,
-            local_embedding_model,
-            clamped_top_k,
-            clamped_min_score,
-            false,
-            false,
-            None,
-            &state.header_by_key,
+            &source_terms,
+            &scoped_book_names,
+            Some(&allowed_books),
+            Some(&state.header_by_key),
             &state.ineligible_entries,
+            per_query_limit,
+            per_query_limit,
+            "agent",
             diagnostics,
         )
         .await;
+        for (rank_idx, item) in fts_merged.into_iter().enumerate() {
+            let score = item.score;
+            let has_source_window = item.has_source_window;
+            let unit = item.hit.unit;
+            acc.entry(unit.unit_id.clone())
+                .and_modify(|entry| {
+                    entry.via_fts = true;
+                    entry.fts_score = entry.fts_score.max(score);
+                    entry.fts_rank =
+                        Some(entry.fts_rank.map_or(rank_idx, |prev| prev.min(rank_idx)));
+                    if has_source_window
+                        && merge_source_compact_text_if_enriched(&mut entry.unit, &unit)
+                    {
+                        entry.has_source_window = true;
+                    }
+                })
+                .or_insert(AgentAcc {
+                    unit,
+                    fts_score: score,
+                    fts_rank: Some(rank_idx),
+                    vec_score: 0.0,
+                    vec_rank: None,
+                    via_fts: true,
+                    via_vector: false,
+                    is_direct_unit_vec: false,
+                    has_source_window,
+                });
+        }
+
+        // 2. Unit-level (with entry-level fallback) stepped dense vector recall (from single batch).
 
         let mut ranked_unit_hits: Vec<(usize, f32, String)> = vec_out
             .hits
@@ -6060,6 +6698,7 @@ pub(super) async fn search_hybrid_units_for_agent(
                     via_fts: false,
                     via_vector: true,
                     is_direct_unit_vec: is_direct,
+                    has_source_window: false,
                 });
         };
 
@@ -6147,6 +6786,7 @@ pub(super) async fn search_hybrid_units_for_agent(
             score: fused_score,
             via_fts: item.via_fts,
             via_vector: item.via_vector,
+            has_source_window: item.has_source_window,
         });
     }
 
@@ -6681,7 +7321,10 @@ fn dedup_non_mechanics_units(units: Vec<CompiledUnit>) -> Vec<CompiledUnit> {
     let mut exempt_units = Vec::<CompiledUnit>::new();
     let mut dedup_pool = Vec::<CompiledUnit>::with_capacity(units.len());
     for unit in units {
-        if is_gameplay_mechanics_unit(&unit) || is_turn_contract_unit(&unit) {
+        if is_gameplay_mechanics_unit(&unit)
+            || is_turn_contract_unit(&unit)
+            || (is_style_rule_unit(&unit) && !is_abstract_style_advice(&unit))
+        {
             exempt_units.push(unit);
         } else {
             dedup_pool.push(unit);
@@ -7385,7 +8028,7 @@ pub(super) fn evaluate_router_lookup_unit_candidate(
     evaluate_unit_candidate(
         unit,
         rec,
-        header.constant,
+        Some(header),
         source_mandatory_active,
         state.contract_referenced_entries.contains(&entry_key),
         source_positive_selective_passed,
@@ -7410,7 +8053,7 @@ pub(super) fn evaluate_router_lookup_unit_candidate(
 pub(super) fn evaluate_unit_candidate(
     unit: &CompiledUnit,
     entry_rec: &CompiledEntryRecord,
-    source_constant: bool,
+    header: Option<&WorldEntryHeader>,
     source_mandatory_active: bool,
     source_contract_referenced: bool,
     source_positive_selective_passed: bool,
@@ -7432,7 +8075,7 @@ pub(super) fn evaluate_unit_candidate(
     evaluate_unit_candidate_internal(
         unit,
         entry_rec,
-        source_constant,
+        header,
         source_mandatory_active,
         source_contract_referenced,
         source_positive_selective_passed,
@@ -7458,7 +8101,7 @@ pub(super) fn evaluate_unit_candidate(
 fn evaluate_unit_candidate_internal(
     unit: &CompiledUnit,
     entry_rec: &CompiledEntryRecord,
-    source_constant: bool,
+    header: Option<&WorldEntryHeader>,
     source_mandatory_active: bool,
     source_contract_referenced: bool,
     source_positive_selective_passed: bool,
@@ -7480,6 +8123,12 @@ fn evaluate_unit_candidate_internal(
 ) -> CandidateEval {
     let entry_key = (unit.book_name.clone(), unit.uid);
     let mut normalized_unit = unit.clone();
+    let source_constant = header.is_some_and(|h| h.constant);
+    let procedural_supplement =
+        !unit.exclusive_group.is_empty() && effective_exclusive_group(unit, header).is_empty();
+    if procedural_supplement {
+        normalized_unit.exclusive_group.clear();
+    }
     if entry_rec.requires_runtime_eval
         || normalized_unit
             .compact_text
@@ -7495,6 +8144,7 @@ fn evaluate_unit_candidate_internal(
         source_contract_referenced,
         source_positive_selective_passed,
         source_is_global_scope,
+        procedural_supplement,
         entry_total_tokens,
         has_anchor_overlap,
         reasons: Vec::new(),
@@ -8606,6 +9256,7 @@ fn select_coarse_prefilter_units(
 
     let mut constant_non_sensory_added = 0usize;
     let mut constant_sensory_added = 0usize;
+    let mut style_tails = Vec::new();
     for (entry_key, _, _) in constant_entries {
         let Some(indices) = raw_units_by_entry.get(entry_key) else {
             continue;
@@ -8638,7 +9289,25 @@ fn select_coarse_prefilter_units(
                     constant_non_sensory_added += 1;
                 }
                 entry_non_sensory += 1;
+            } else if entry_non_sensory >= 2
+                && can_offer_style_sections(
+                    unit,
+                    true,
+                    is_global,
+                    coarse_entry_total_tokens[entry_key],
+                    full_entry_token_allowance,
+                )
+            {
+                style_tails.push(idx);
             }
+        }
+    }
+    for idx in style_tails {
+        if constant_non_sensory_added >= COARSE_MAX_CONSTANT_UNITS {
+            break;
+        }
+        if pool.try_add(idx, false) {
+            constant_non_sensory_added += 1;
         }
     }
 
@@ -8815,7 +9484,6 @@ pub(super) async fn hydrate_selected_entry_siblings_on_demand(
             continue;
         };
         let header = state.header_by_key.get(&entry_key);
-        let source_constant = header.is_some_and(|h| h.constant);
         let source_mandatory = state.mandatory_active_entries.contains(&entry_key);
         let source_contract_referenced = state.contract_referenced_entries.contains(&entry_key);
         let entry_total_tokens = state
@@ -8867,7 +9535,7 @@ pub(super) async fn hydrate_selected_entry_siblings_on_demand(
             let eval = evaluate_unit_candidate(
                 unit,
                 entry_rec,
-                source_constant,
+                header,
                 source_mandatory,
                 source_contract_referenced,
                 source_positive_selective_passed,
@@ -9086,7 +9754,7 @@ pub(super) async fn hydrate_selected_entry_siblings_on_demand(
             let eval = evaluate_unit_candidate(
                 unit,
                 entry_rec,
-                true,
+                header,
                 source_mandatory,
                 source_contract_referenced,
                 source_positive_selective_passed,
@@ -10208,10 +10876,32 @@ fn assemble_candidate_slate(
         }
     }
 
+    let spare_style_slots = limits
+        .core_skill_slots
+        .saturating_sub(core_skills.len())
+        .min(remaining_for_entities.saturating_sub(kept_non_skills.len()));
     let mut slate = Vec::with_capacity(skill_count + kept_non_skills.len());
     slate.extend(kept_non_skills);
     slate.extend(core_skills);
     slate.extend(sensory_skills);
+    if spare_style_slots > 0 {
+        let presented: HashSet<_> = slate.iter().map(|c| c.unit.unit_id.as_str()).collect();
+        let mut extra: Vec<_> = candidates
+            .values()
+            .filter(|c| {
+                can_offer_style_sections(
+                    &c.unit,
+                    c.source_constant,
+                    c.source_is_global_scope,
+                    c.entry_total_tokens,
+                    full_entry_token_allowance,
+                ) && !c.is_quarantined_ambiguous()
+                    && !presented.contains(c.unit.unit_id.as_str())
+            })
+            .collect();
+        extra.sort_by(|a, b| cmp_eval(a, b));
+        slate.extend(extra.into_iter().take(spare_style_slots).cloned());
+    }
     slate.sort_by(cmp_eval);
     slate.truncate(limits.candidate_slate);
     slate

@@ -5,6 +5,7 @@
 //! and per-turn External World Environment retrieval, Planned Reconstruction,
 //! and 1-hop RLM atomic verbatim closure (`planner`).
 
+mod background_llm_governance;
 pub mod llm_client;
 pub mod offline_compiler;
 pub mod planner;
@@ -13,26 +14,41 @@ pub mod planner;
 mod tests;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::warn;
 
 use crate::errors::ApplicationError;
-use crate::services::embedding_service::{EmbeddingService, EmbeddingSourceContext};
+use crate::services::embedding_service::{EmbeddingService, EmbeddingSourceContext, VectorSource};
+use background_llm_governance::{
+    BackgroundEntryGate, BackgroundEntryKey, BackgroundLlmGovernanceState,
+    header_governance_fingerprint,
+};
+use tokio_util::sync::CancellationToken;
+use tt_domain::models::settings::{WorldCompilerApi, WorldCompilerEmbeddingSource};
+use tt_domain::models::world_info::compiler::{
+    CompilerSourceMode, EntryAudience, EntrySemanticRole,
+};
 use tt_ports::repositories::vector_repository::{LocalEmbeddingModel, VectorRepository};
 use tt_ports::repositories::world_compiler_repository::WorldCompilerRepository;
 use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
+const BACKGROUND_LLM_UPGRADE_TOKEN_THRESHOLD: usize = 220;
+
+pub use background_llm_governance::{
+    BackgroundLlmGovernanceConfig, BackgroundLlmGovernanceSnapshot,
+};
 pub use llm_client::{
-    ChatCompletionCompilerLlmClient, CompilerLlmRequest, CompilerLlmResponse,
-    WorldCompilerLlmClient, sanitize_error_for_log, sanitize_text_for_log,
+    ChatCompletionCompilerLlmClient, CompilerLlmCacheUsageSnapshot, CompilerLlmRequest,
+    CompilerLlmResponse, WorldCompilerLlmClient, sanitize_error_for_log, sanitize_text_for_log,
 };
 pub use offline_compiler::{CompileBooksOptions, CompileBooksReport};
 pub use planner::{
-    BriefTokenCount, PlannedWorldContextRequest, PlannedWorldContextResult, WorldCompilerTurnTrace,
-    WorldEntryRuntimeEvaluator,
+    BriefTokenCount, PendingTurnMemoryCommit, PlannedWorldContextRequest,
+    PlannedWorldContextResult, TurnMemoryDiagnosticsSnapshot, TurnSessionContext,
+    WorldCompilerTurnTrace, WorldEntryRuntimeEvaluator,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +78,7 @@ struct BackgroundVectorSyncSlot {
 
 #[derive(Debug, Default)]
 struct BackgroundVectorSyncRegistry {
+    route_cancel: CancellationToken,
     next_generation: u64,
     next_model_epoch: u64,
     slots: HashMap<(String, String), BackgroundVectorSyncSlot>,
@@ -120,6 +137,30 @@ impl Drop for BackgroundVectorSyncGuard {
     }
 }
 
+struct BackgroundLlmCompileGuard {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    idle_notify: Arc<tokio::sync::Notify>,
+    books: Vec<String>,
+}
+
+impl Drop for BackgroundLlmCompileGuard {
+    fn drop(&mut self) {
+        let now_empty = {
+            let mut in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for book in &self.books {
+                in_flight.remove(book);
+            }
+            in_flight.is_empty()
+        };
+        if now_empty {
+            self.idle_notify.notify_waiters();
+        }
+    }
+}
+
 /// RAII guard marking an active foreground vector query so background unit-vector
 /// micro-batches cooperatively yield local Candle embedding capacity until idle.
 #[derive(Debug)]
@@ -145,6 +186,8 @@ pub struct WorldCompilerService {
     world_compiler_repository: Arc<dyn WorldCompilerRepository>,
     vector_repository: Option<Arc<dyn VectorRepository>>,
     embedding_service: Option<Arc<EmbeddingService>>,
+    remote_api: Option<Arc<WorldCompilerApi>>,
+    route_cancel: CancellationToken,
     /// Tracks `(book_name, vector_scope_profile)` -> completeness metadata for books confirmed
     /// to have a 100% complete, zero-stale `wi_units:{book}` index.
     /// Cache hits verify the stored vector hash count against the vector repository, avoiding
@@ -155,6 +198,23 @@ pub struct WorldCompilerService {
     /// keyed by `(book_name, vector_scope_profile)`, generation ownership, and any follow-up
     /// `target_dimension` escalation queued while a task is in flight.
     background_vector_syncs: Arc<Mutex<BackgroundVectorSyncRegistry>>,
+    /// Deduplicated set of book names currently queued or running in non-blocking background
+    /// offline LLM semantic compilation. Completely decoupled from `background_vector_syncs` and
+    /// `latest_model_ownership_by_book`.
+    background_llm_compiles: Arc<Mutex<HashSet<String>>>,
+    /// Notified whenever `background_llm_compiles` drains to empty so callers/tests can await
+    /// completion deterministically without polling sleeps.
+    background_llm_idle_notify: Arc<tokio::sync::Notify>,
+    /// Service-scoped failure isolation, bounded batch reuse, and independent call/token budget
+    /// governance strictly for automatic background offline LLM compilation.
+    background_llm_governance: Arc<BackgroundLlmGovernanceState>,
+    /// Bounded service-instance in-memory cross-turn session snapshot & incremental scene memory
+    /// strictly for live, stable, persisted `CompilerLlm` adaptive chat turns.
+    turn_memory: Arc<Mutex<planner::session_memory::TurnMemoryStore>>,
+    /// Lock-free monotonic ticket generator allocated BEFORE any async retrieval, I/O, or
+    /// `route_identity().await` work begins so slow concurrent turns can never out-order newer
+    /// committed turns.
+    turn_memory_ticket_seq: Arc<AtomicU64>,
     /// Count of in-flight foreground vector query embeddings competing for the local Candle
     /// inference semaphore.
     active_foreground_queries: Arc<AtomicUsize>,
@@ -173,11 +233,80 @@ impl WorldCompilerService {
             world_compiler_repository,
             vector_repository: None,
             embedding_service: None,
+            remote_api: None,
+            route_cancel: CancellationToken::new(),
             unit_vector_sync_cache: Arc::new(Mutex::new(HashMap::new())),
             background_vector_syncs: Arc::new(Mutex::new(BackgroundVectorSyncRegistry::default())),
+            background_llm_compiles: Arc::new(Mutex::new(HashSet::new())),
+            background_llm_idle_notify: Arc::new(tokio::sync::Notify::new()),
+            background_llm_governance: Arc::new(BackgroundLlmGovernanceState::default()),
+            turn_memory: Arc::new(Mutex::new(
+                planner::session_memory::TurnMemoryStore::default(),
+            )),
+            turn_memory_ticket_seq: Arc::new(AtomicU64::new(0)),
             active_foreground_queries: Arc::new(AtomicUsize::new(0)),
             foreground_idle_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub fn with_background_llm_governance_config(
+        mut self,
+        config: BackgroundLlmGovernanceConfig,
+    ) -> Self {
+        self.background_llm_governance = Arc::new(BackgroundLlmGovernanceState::new(config));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_background_llm_governance_and_clock(
+        mut self,
+        config: BackgroundLlmGovernanceConfig,
+        clock: Arc<background_llm_governance::BackgroundLlmClockFn>,
+    ) -> Self {
+        self.background_llm_governance =
+            Arc::new(BackgroundLlmGovernanceState::with_clock(config, clock));
+        self
+    }
+
+    /// Returns a safe numeric-only snapshot of automatic background LLM compilation usage,
+    /// failure backoff/quarantine skips, batch reuse cache hits, and rolling budget status.
+    pub fn background_llm_governance_snapshot(&self) -> BackgroundLlmGovernanceSnapshot {
+        self.background_llm_governance.snapshot()
+    }
+
+    /// Returns a safe numeric-only snapshot of the service-instance in-memory cross-turn session
+    /// memory store (hits, misses, commits, stale-write rejections, evictions, unit reuse counts).
+    pub fn turn_memory_diagnostics_snapshot(&self) -> TurnMemoryDiagnosticsSnapshot {
+        self.turn_memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot()
+    }
+
+    /// Allocates a strictly monotonic, lock-free turn-ordering ticket BEFORE any async work
+    /// (preset/history I/O, retrieval, `route_identity().await`) starts so a slow earlier turn
+    /// that wakes up after a newer turn commits can never acquire a larger `start_seq` and
+    /// overwrite newer session memory.
+    pub fn allocate_turn_memory_ticket(&self) -> u64 {
+        self.turn_memory_ticket_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// Commits a deferred cross-turn session memory snapshot produced by an eligible adaptive
+    /// `CompilerLlm` chat compilation after outer budget enforcement confirmed `<scene_brief>` was
+    /// not reclaimed. Returns `false` if rejected as a stale out-of-order concurrent write.
+    pub fn commit_turn_memory(&self, pending: PendingTurnMemoryCommit) -> bool {
+        self.turn_memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .commit(pending)
+    }
+
+    pub(crate) fn turn_memory_store(
+        &self,
+    ) -> &Arc<Mutex<planner::session_memory::TurnMemoryStore>> {
+        &self.turn_memory
     }
 
     pub fn with_vector_recall(
@@ -202,8 +331,80 @@ impl WorldCompilerService {
         self.vector_repository.as_ref()
     }
 
+    // A turn and all its background jobs share an immutable route, not mutable global settings.
+    pub(crate) fn for_embedding_source(
+        &self,
+        source: WorldCompilerEmbeddingSource,
+        api: Option<&WorldCompilerApi>,
+        preview: bool,
+    ) -> Self {
+        let mut scoped = self.clone();
+        scoped.route_cancel = self
+            .background_vector_syncs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .route_cancel
+            .clone();
+        scoped.remote_api = None;
+        if source == WorldCompilerEmbeddingSource::Local {
+            return scoped;
+        }
+        if let Some(api) = api.filter(|a| !preview && a.embedding_model.is_some()) {
+            scoped.remote_api = Some(Arc::new(api.clone()));
+        } else {
+            // An unconfigured remote route is lexical-only, never implicit local inference.
+            scoped.embedding_service = None;
+            scoped.vector_repository = None;
+        }
+        scoped
+    }
+
+    pub fn invalidate_embedding_route(&self) {
+        let previous = {
+            let mut registry = self
+                .background_vector_syncs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut registry.route_cancel)
+        };
+        previous.cancel();
+    }
+
+    async fn embed_units(
+        &self,
+        embeddings: &EmbeddingService,
+        local: LocalEmbeddingModel,
+        texts: Vec<String>,
+        is_query: bool,
+    ) -> Result<Vec<Vec<f32>>, ApplicationError> {
+        tokio::select! {
+            biased;
+            _ = self.route_cancel.cancelled() => Err(ApplicationError::Cancelled("World compiler embedding route changed".into())),
+            result = embeddings.embed_for_compiler(self.remote_api.as_deref(), local, texts, is_query) => result,
+        }
+    }
+
+    fn embedding_context(&self, local: LocalEmbeddingModel) -> EmbeddingSourceContext {
+        if let Some(api) = self.remote_api.as_ref()
+            && let Some(model) = &api.embedding_model
+        {
+            return EmbeddingSourceContext {
+                source: VectorSource::OpenAi,
+                model: model.clone(),
+                profile: format!(
+                    "world-compiler:openai\nmodel={model}\nendpoint={}",
+                    api.base_url
+                ),
+                local_model: None,
+            };
+        }
+        EmbeddingSourceContext::local_default(local)
+    }
+
     pub fn embedding_service(&self) -> Option<&Arc<EmbeddingService>> {
-        self.embedding_service.as_ref()
+        self.embedding_service
+            .as_ref()
+            .filter(|_| !self.route_cancel.is_cancelled())
     }
 
     fn is_unit_vector_sync_cached(
@@ -325,9 +526,7 @@ impl WorldCompilerService {
             return HashMap::new();
         }
 
-        let scope_profile = EmbeddingSourceContext::local_default(local_model)
-            .scope("")
-            .profile;
+        let scope_profile = self.embedding_context(local_model).scope("").profile;
         let locks: Vec<Arc<tokio::sync::Mutex<()>>> = {
             let mut registry = self
                 .background_vector_syncs
@@ -459,9 +658,7 @@ impl WorldCompilerService {
             return Vec::new();
         }
 
-        let scope_profile = EmbeddingSourceContext::local_default(local_model)
-            .scope("")
-            .profile;
+        let scope_profile = self.embedding_context(local_model).scope("").profile;
         let normalized_scope: BTreeSet<String> = scope_books
             .iter()
             .map(|b| b.trim())
@@ -872,9 +1069,7 @@ impl WorldCompilerService {
         expected_model_epoch: Option<u64>,
     ) {
         let cas_marker = format!("semantic_graph_background_cas_conflict[{book_name}]");
-        let scope_profile = EmbeddingSourceContext::local_default(local_model)
-            .scope("")
-            .profile;
+        let scope_profile = self.embedding_context(local_model).scope("").profile;
         for attempt in 0..2 {
             let mut link_diags = Vec::new();
             match self
@@ -950,6 +1145,357 @@ impl WorldCompilerService {
         registry
             .slots
             .contains_key(&(book_name.to_string(), scope_profile.to_string()))
+    }
+
+    /// Inspects live headers and compiled IR records for `book_names` (zero entry body reads)
+    /// and schedules deduplicated non-blocking background offline LLM semantic compilation ONLY
+    /// for books that still contain at least one eligible foreground `LocalHeuristic` entry with
+    /// `token_count > 220`.
+    pub async fn maybe_schedule_background_llm_compile(
+        &self,
+        book_names: &[String],
+        local_model: LocalEmbeddingModel,
+        llm: Arc<dyn WorldCompilerLlmClient>,
+        diagnostics: &mut Vec<String>,
+    ) -> Vec<String> {
+        let mut seen_books = HashSet::<String>::new();
+        let mut unique_books = Vec::<String>::new();
+        for raw in book_names {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen_books.insert(trimmed.to_string()) {
+                unique_books.push(trimmed.to_string());
+            }
+        }
+        if unique_books.is_empty() {
+            return Vec::new();
+        }
+
+        let headers = match self
+            .world_info_repository
+            .list_entry_headers_for_books(&unique_books)
+            .await
+        {
+            Ok(headers) => headers,
+            Err(err) => {
+                diagnostics.push(format!(
+                    "background_llm_compile_check_headers_error: {}",
+                    sanitize_error_for_log(&ApplicationError::from(err))
+                ));
+                return Vec::new();
+            }
+        };
+        if headers.is_empty() {
+            return Vec::new();
+        }
+
+        let compiled_entries = match self
+            .world_compiler_repository
+            .list_compiled_entries(&unique_books)
+            .await
+        {
+            Ok(entries) => entries,
+            Err(err) => {
+                diagnostics.push(format!(
+                    "background_llm_compile_check_entries_error: {}",
+                    sanitize_error_for_log(&ApplicationError::from(err))
+                ));
+                return Vec::new();
+            }
+        };
+        if compiled_entries.is_empty() {
+            return Vec::new();
+        }
+
+        let compiled_by_key: HashMap<(&str, i64), _> = compiled_entries
+            .iter()
+            .map(|rec| ((rec.book_name.as_str(), rec.uid), rec))
+            .collect();
+
+        let model_route = llm.route_identity().await;
+        let now_ms = self.background_llm_governance.now_ms();
+        let mut books_needing_set = HashSet::<&str>::new();
+        let mut allow_entries_by_book = HashMap::<&str, usize>::new();
+        let mut cooldown_by_book = HashMap::<&str, usize>::new();
+        let mut quarantined_by_book = HashMap::<&str, usize>::new();
+        for header in &headers {
+            if header.disabled || header.token_count <= BACKGROUND_LLM_UPGRADE_TOKEN_THRESHOLD {
+                continue;
+            }
+            let Some(rec) = compiled_by_key.get(&(header.book_name.as_str(), header.uid)) else {
+                continue;
+            };
+            if rec.compiler_mode == CompilerSourceMode::LocalHeuristic
+                && rec.audience == EntryAudience::Foreground
+                && rec.role_kind != EntrySemanticRole::AssetComponent
+                && rec.guarded_external_predicate.is_none()
+            {
+                let key = BackgroundEntryKey {
+                    book_name: header.book_name.clone(),
+                    uid: header.uid,
+                    content_fingerprint: header_governance_fingerprint(header, Some(rec)),
+                    model_route: model_route.clone(),
+                };
+                match self
+                    .background_llm_governance
+                    .check_entry_gate(&key, now_ms)
+                {
+                    BackgroundEntryGate::Allow => {
+                        books_needing_set.insert(header.book_name.as_str());
+                        *allow_entries_by_book
+                            .entry(header.book_name.as_str())
+                            .or_default() += 1;
+                    }
+                    BackgroundEntryGate::SkipCooldown => {
+                        *cooldown_by_book
+                            .entry(header.book_name.as_str())
+                            .or_default() += 1;
+                    }
+                    BackgroundEntryGate::SkipQuarantined => {
+                        *quarantined_by_book
+                            .entry(header.book_name.as_str())
+                            .or_default() += 1;
+                    }
+                }
+            }
+        }
+
+        // Only account pre-check skips for books that will NOT be spawned into
+        // `compile_books_with_governance`, avoiding double-counting when a sibling entry
+        // schedules the book and `compile_books_with_governance` enforces per-entry gates.
+        let mut skipped_unscheduled_cooldown = 0usize;
+        let mut skipped_unscheduled_quarantined = 0usize;
+        for (book, count) in &cooldown_by_book {
+            if !books_needing_set.contains(book) {
+                skipped_unscheduled_cooldown += *count;
+            }
+        }
+        for (book, count) in &quarantined_by_book {
+            if !books_needing_set.contains(book) {
+                skipped_unscheduled_quarantined += *count;
+            }
+        }
+        self.background_llm_governance
+            .record_skipped_cooldown(skipped_unscheduled_cooldown);
+        self.background_llm_governance
+            .record_skipped_quarantined(skipped_unscheduled_quarantined);
+
+        let books_needing_upgrade: Vec<String> = unique_books
+            .into_iter()
+            .filter(|book| books_needing_set.contains(book.as_str()))
+            .collect();
+        if books_needing_upgrade.is_empty() {
+            if skipped_unscheduled_cooldown > 0 || skipped_unscheduled_quarantined > 0 {
+                diagnostics.push(format!(
+                    "background_llm_compile_skipped: cooldown={skipped_unscheduled_cooldown} quarantined={skipped_unscheduled_quarantined}"
+                ));
+                diagnostics.push(
+                    self.background_llm_governance
+                        .format_safe_usage_diagnostic(),
+                );
+            }
+            return Vec::new();
+        }
+
+        if let Err(deferral) = self
+            .background_llm_governance
+            .check_window_capacity(now_ms, offline_compiler::LLM_BATCH_MAX_TOKENS as usize)
+        {
+            let deferred_entries: usize = books_needing_upgrade
+                .iter()
+                .map(|b| allow_entries_by_book.get(b.as_str()).copied().unwrap_or(1))
+                .sum();
+            self.background_llm_governance
+                .record_deferred_budget_entries(deferred_entries);
+            diagnostics.push(format!(
+                "background_llm_compile_deferred: reason={} deferred_entries={deferred_entries}",
+                deferral.safe_reason()
+            ));
+            diagnostics.push(
+                self.background_llm_governance
+                    .format_safe_usage_diagnostic(),
+            );
+            return Vec::new();
+        }
+
+        let queued = self.schedule_background_llm_compile_with_route(
+            &books_needing_upgrade,
+            local_model,
+            llm,
+            Some(model_route),
+            diagnostics,
+        );
+        diagnostics.push(
+            self.background_llm_governance
+                .format_safe_usage_diagnostic(),
+        );
+        queued
+    }
+
+    /// Enqueues deduplicated non-blocking background offline LLM semantic compilation for
+    /// `book_names` without blocking chat TTFT or disturbing embedding-model ownership /
+    /// unit-vector sync state.
+    ///
+    /// Returns the list of newly queued book names (books already in flight are skipped).
+    /// Gracefully degrades with `"background_llm_compile_skipped: no_tokio_runtime"` when
+    /// called outside a Tokio runtime.
+    #[cfg(test)]
+    pub(super) fn schedule_background_llm_compile(
+        &self,
+        book_names: &[String],
+        local_model: LocalEmbeddingModel,
+        llm: Arc<dyn WorldCompilerLlmClient>,
+        diagnostics: &mut Vec<String>,
+    ) -> Vec<String> {
+        self.schedule_background_llm_compile_with_route(
+            book_names,
+            local_model,
+            llm,
+            None,
+            diagnostics,
+        )
+    }
+
+    fn schedule_background_llm_compile_with_route(
+        &self,
+        book_names: &[String],
+        local_model: LocalEmbeddingModel,
+        llm: Arc<dyn WorldCompilerLlmClient>,
+        pre_resolved_route: Option<String>,
+        diagnostics: &mut Vec<String>,
+    ) -> Vec<String> {
+        if book_names.is_empty() {
+            return Vec::new();
+        }
+
+        let mut newly_queued = Vec::<String>::new();
+        {
+            let mut in_flight = self
+                .background_llm_compiles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for raw_book in book_names {
+                let book_name = raw_book.trim();
+                if book_name.is_empty() {
+                    continue;
+                }
+                if in_flight.insert(book_name.to_string()) {
+                    newly_queued.push(book_name.to_string());
+                }
+            }
+        }
+
+        if newly_queued.is_empty() {
+            return Vec::new();
+        }
+
+        let guard = BackgroundLlmCompileGuard {
+            in_flight: Arc::clone(&self.background_llm_compiles),
+            idle_notify: Arc::clone(&self.background_llm_idle_notify),
+            books: newly_queued.clone(),
+        };
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            drop(guard);
+            diagnostics.push("background_llm_compile_skipped: no_tokio_runtime".to_string());
+            return Vec::new();
+        };
+
+        let service = self.clone();
+        let queued_books = newly_queued.clone();
+        handle.spawn(async move {
+            let _guard = guard;
+            let now_ms = service.background_llm_governance.now_ms();
+            if let Err(deferral) = service
+                .background_llm_governance
+                .check_window_capacity(now_ms, offline_compiler::LLM_BATCH_MAX_TOKENS as usize)
+            {
+                service
+                    .background_llm_governance
+                    .record_deferred_budget_entries(queued_books.len());
+                warn!(
+                    books = ?queued_books,
+                    reason = %deferral.safe_reason(),
+                    usage = %service.background_llm_governance.format_safe_usage_diagnostic(),
+                    "world_compiler: background LLM semantic compile deferred by budget window"
+                );
+                return;
+            }
+            let model_route = match pre_resolved_route {
+                Some(route) => route,
+                None => llm.route_identity().await,
+            };
+            let run_governance = service.background_llm_governance.begin_run(model_route);
+            let options = CompileBooksOptions {
+                use_llm: true,
+                force_recompile: false,
+                max_concurrency: 3,
+                sync_unit_vectors: false,
+                local_embedding_model: local_model,
+            };
+            match service
+                .compile_books_with_governance(
+                    &queued_books,
+                    &options,
+                    &HashMap::new(),
+                    None,
+                    Some(llm.as_ref()),
+                    Some(run_governance),
+                )
+                .await
+            {
+                Ok(report) => {
+                    if !report.diagnostics.is_empty() {
+                        warn!(
+                            books = ?queued_books,
+                            compiled_llm = report.entries_compiled_llm,
+                            skipped_cached = report.entries_skipped_cached,
+                            usage = %service.background_llm_governance.format_safe_usage_diagnostic(),
+                            diagnostics = ?report.diagnostics,
+                            "world_compiler: background LLM semantic compile completed with diagnostics"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        books = ?queued_books,
+                        error = %sanitize_error_for_log(&err),
+                        usage = %service.background_llm_governance.format_safe_usage_diagnostic(),
+                        "world_compiler: background LLM semantic compile failed"
+                    );
+                }
+            }
+        });
+
+        diagnostics.push(format!(
+            "background_llm_compile_queued=[{}]",
+            newly_queued.join(", ")
+        ));
+        newly_queued
+    }
+
+    /// Returns `true` while any background offline LLM semantic compile task is still in flight.
+    #[cfg(test)]
+    pub(super) fn has_in_flight_background_llm_compile(&self) -> bool {
+        let in_flight = self
+            .background_llm_compiles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !in_flight.is_empty()
+    }
+
+    /// Deterministically awaits completion of all currently in-flight background offline LLM
+    /// compile tasks without polling sleeps.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_background_llm_compiles(&self) {
+        while self.has_in_flight_background_llm_compile() {
+            let notified = self.background_llm_idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.has_in_flight_background_llm_compile() {
+                break;
+            }
+            notified.await;
+        }
     }
 }
 

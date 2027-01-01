@@ -17,7 +17,6 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::errors::ApplicationError;
-use crate::services::embedding_service::EmbeddingSourceContext;
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::WorldEntry;
 use tt_domain::models::world_info::compiler::ir::DIRECT_LORE_DOMAIN_SLOT;
@@ -46,6 +45,10 @@ use tt_ports::repositories::world_compiler_repository::{
 };
 use tt_ports::repositories::world_info_repository::WorldEntryHeader;
 
+use super::background_llm_governance::{
+    BackgroundEntryGate, BackgroundEntryKey, BackgroundRunGovernance, BatchSuccessCacheKey,
+    compute_batch_request_sha256,
+};
 use super::llm_client::{
     CompilerLlmRequest, WorldCompilerLlmClient, sanitize_error_for_log, sanitize_text_for_log,
 };
@@ -53,7 +56,7 @@ use super::{WorldCompilerService, extract_json_object_str, now_epoch_ms};
 
 const LLM_UPGRADE_TOKEN_THRESHOLD: usize = 220;
 const MAX_UNITS_PER_LLM_BATCH: usize = 6;
-const LLM_BATCH_MAX_TOKENS: u32 = 2400;
+pub(super) const LLM_BATCH_MAX_TOKENS: u32 = 2400;
 const UNIT_EXCERPT_MAX_CHARS: usize = 600;
 const MECHANICS_UNIT_EXCERPT_MAX_CHARS: usize = 1200;
 const TOTAL_PROMPT_EXCERPT_MAX_CHARS: usize = 8_000;
@@ -69,6 +72,7 @@ const MAX_TRIPLES_FOLLOWUP_BATCH: usize = 4;
 const MAX_LLM_ALIASES: usize = 12;
 const MAX_LLM_DEPENDENCIES_PER_BATCH: usize = 8;
 const DEFAULT_LLM_DEPENDENCY_CONFIDENCE: f32 = 0.85;
+const LLM_UNCERTAIN_ACTIVATION_CONFIDENCE: f32 = 0.58;
 const LLM_FUZZY_MATCH_MIN_SCORE: f32 = 0.74;
 const LLM_FUZZY_MATCH_MIN_MARGIN: f32 = 0.08;
 const LLM_FUZZY_CONFIDENCE_CAP: f32 = 0.86;
@@ -247,76 +251,84 @@ pub struct CompileBooksReport {
     pub diagnostics: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct LlmCompileOutput {
-    #[serde(default)]
-    core_card: String,
-    #[serde(default)]
-    disambiguation_hints: Vec<String>,
-    #[serde(default)]
-    units: Vec<LlmCompiledUnitPatch>,
-    #[serde(default)]
-    triples: Vec<LlmCompiledTriple>,
-    #[serde(default)]
-    aliases: Vec<String>,
-    #[serde(default)]
-    dependencies: Vec<LlmCompiledDependency>,
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-#[derive(Debug, Deserialize)]
-struct LlmCompiledUnitPatch {
-    #[serde(default)]
-    unit_id: String,
-    #[serde(default)]
-    facet: String,
-    #[serde(default)]
-    domain_slot: String,
-    #[serde(default)]
-    exclusive_group: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    compact_text: String,
-    #[serde(default)]
-    activation_condition: String,
-    #[serde(default)]
-    trigger_intents: Vec<String>,
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct LlmCompileOutput {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) core_card: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) disambiguation_hints: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) units: Vec<LlmCompiledUnitPatch>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) triples: Vec<LlmCompiledTriple>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) aliases: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) dependencies: Vec<LlmCompiledDependency>,
 }
 
-#[derive(Debug, Deserialize)]
-struct LlmCompiledTriple {
-    #[serde(default)]
-    subject: String,
-    #[serde(default)]
-    predicate: String,
-    #[serde(default)]
-    object: String,
-    #[serde(default)]
-    view_kind: String,
-    #[serde(default)]
-    unit_id: String,
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct LlmCompiledUnitPatch {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) unit_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) facet: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) domain_slot: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) exclusive_group: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) compact_text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) activation_condition: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) trigger_intents: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct LlmCompiledDependency {
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct LlmCompiledTriple {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) subject: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) predicate: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) object: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) view_kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) unit_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct LlmCompiledDependency {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) target: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) relation: String,
     #[serde(default)]
-    target: String,
+    pub(super) confidence: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) unit_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) source_unit_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) target_unit_id: String,
     #[serde(default)]
-    relation: String,
+    pub(super) polarity: Option<String>,
     #[serde(default)]
-    confidence: Option<f32>,
+    pub(super) activation_confidence: Option<f32>,
     #[serde(default)]
-    unit_id: String,
-    #[serde(default)]
-    source_unit_id: String,
-    #[serde(default)]
-    target_unit_id: String,
-    #[serde(default)]
-    polarity: Option<String>,
-    #[serde(default)]
-    activation_confidence: Option<f32>,
-    #[serde(default)]
-    activation_condition: Option<String>,
+    pub(super) activation_condition: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -334,12 +346,73 @@ struct LlmExtractedDependency {
     activation_confidence: Option<f32>,
     #[serde(default)]
     activation_condition: Option<String>,
+    #[serde(default)]
+    polarity_valid: bool,
+    #[serde(default)]
+    activation_confidence_provided: bool,
+    #[serde(default)]
+    activation_condition_provided: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LlmEdgeSemanticProvenance {
+    polarity_valid: bool,
+    activation_confidence_provided: bool,
+    activation_condition_provided: bool,
+}
+
+impl LlmEdgeSemanticProvenance {
+    fn complete() -> Self {
+        Self {
+            polarity_valid: true,
+            activation_confidence_provided: true,
+            activation_condition_provided: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CandidateCompiledEdge {
+    edge: CompiledDependencyEdge,
+    llm_provenance: Option<LlmEdgeSemanticProvenance>,
+}
+
+impl CandidateCompiledEdge {
+    fn local(edge: CompiledDependencyEdge) -> Self {
+        Self {
+            edge,
+            llm_provenance: None,
+        }
+    }
+
+    fn llm(edge: CompiledDependencyEdge, provenance: LlmEdgeSemanticProvenance) -> Self {
+        Self {
+            edge,
+            llm_provenance: Some(provenance),
+        }
+    }
+
+    fn from_edge(edge: CompiledDependencyEdge) -> Self {
+        let llm_provenance = (edge.resolution_source == EdgeResolutionSource::LlmCompiled)
+            .then(LlmEdgeSemanticProvenance::complete);
+        Self {
+            edge,
+            llm_provenance,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 struct LlmSemanticExtras {
     aliases: Vec<String>,
     dependencies: Vec<LlmExtractedDependency>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundEntryCompileOutcome {
+    Succeeded,
+    Failed,
+    BudgetDeferred,
 }
 
 struct CompiledWorkItem {
@@ -350,6 +423,7 @@ struct CompiledWorkItem {
     prompt_tokens: usize,
     completion_tokens: usize,
     diagnostics: Vec<String>,
+    governance_outcome: Option<(BackgroundEntryKey, BackgroundEntryCompileOutcome)>,
 }
 
 struct BookCompilePlan {
@@ -377,6 +451,9 @@ enum BookGraphCandidate {
         headers: Vec<WorldEntryHeader>,
         all_live_bundles: Vec<CompiledEntryBundle>,
         loaded_entries: HashMap<i64, WorldEntry>,
+        /// UIDs actually recompiled in Stage 3 (`to_compile` / `work_results`), excluding
+        /// unchanged entries whose bodies were only loaded for cache verification.
+        recompiled_uids: HashSet<i64>,
         llm_extras_by_uid: HashMap<i64, LlmSemanticExtras>,
         /// True when IR changed or `force_recompile` was set (must rebuild); false when Stage 3
         /// ran only to verify unchanged entries (e.g. `extra_raw_json` policy check).
@@ -561,6 +638,26 @@ impl WorldCompilerService {
         inherited_model_epochs: Option<&HashMap<String, u64>>,
         llm: Option<&dyn WorldCompilerLlmClient>,
     ) -> Result<CompileBooksReport, ApplicationError> {
+        self.compile_books_with_governance(
+            book_names,
+            options,
+            forced_recompile_uids,
+            inherited_model_epochs,
+            llm,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn compile_books_with_governance(
+        &self,
+        book_names: &[String],
+        options: &CompileBooksOptions,
+        forced_recompile_uids: &HashMap<String, HashSet<i64>>,
+        inherited_model_epochs: Option<&HashMap<String, u64>>,
+        llm: Option<&dyn WorldCompilerLlmClient>,
+        background_governance: Option<BackgroundRunGovernance>,
+    ) -> Result<CompileBooksReport, ApplicationError> {
         let mut report = CompileBooksReport::default();
         let mut seen_books = HashSet::<String>::new();
         let mut graph_candidates = Vec::<BookGraphCandidate>::new();
@@ -571,7 +668,7 @@ impl WorldCompilerService {
             && self.vector_repository().is_some()
             && self.embedding_service().is_some();
         let requested_model_profile = self.embedding_service().map(|_| {
-            EmbeddingSourceContext::local_default(options.local_embedding_model)
+            self.embedding_context(options.local_embedding_model)
                 .scope("")
                 .profile
         });
@@ -683,7 +780,15 @@ impl WorldCompilerService {
             for header in &headers {
                 live_header_uids.insert(header.uid);
                 let is_forced = book_forced_uids.is_some_and(|set| set.contains(&header.uid));
-                if !is_forced && is_header_fresh(header, &existing_by_uid, options, llm.is_some()) {
+                if !is_forced
+                    && is_header_fresh_with_governance(
+                        header,
+                        &existing_by_uid,
+                        options,
+                        llm.is_some(),
+                        background_governance.as_ref(),
+                    )
+                {
                     unchanged_headers.push(header);
                 } else {
                     dirty_headers.push(header);
@@ -708,9 +813,9 @@ impl WorldCompilerService {
             // auto-sync was off) with zero body reads when all hashes already match.
             if dirty_headers.is_empty() && deleted_uids.is_empty() && manifest_matches_headers {
                 if vector_sync_enabled && !is_book_epoch_superseded(book_name) {
-                    let scope =
-                        EmbeddingSourceContext::local_default(options.local_embedding_model)
-                            .scope(&unit_vector_collection_id(book_name));
+                    let scope = self
+                        .embedding_context(options.local_embedding_model)
+                        .scope(&unit_vector_collection_id(book_name));
                     if !self
                         .is_unit_vector_sync_cache_valid_on_store(
                             book_name,
@@ -784,6 +889,7 @@ impl WorldCompilerService {
                         book_forced_uids,
                         options,
                         llm.is_some(),
+                        background_governance.as_ref(),
                         now_ms,
                         &mut preloaded_units,
                     )
@@ -803,6 +909,7 @@ impl WorldCompilerService {
                             book_forced_uids,
                             options,
                             llm.is_some(),
+                            background_governance.as_ref(),
                             now_ms,
                             preloaded_units,
                         )
@@ -827,6 +934,7 @@ impl WorldCompilerService {
             let mut tasks = Vec::with_capacity(to_compile.len());
             for (entry, local_bundle, eligible_for_llm) in to_compile {
                 let sem = Arc::clone(&semaphore);
+                let run_gov = background_governance.clone();
                 tasks.push(async move {
                     if !eligible_for_llm {
                         return CompiledWorkItem {
@@ -837,6 +945,7 @@ impl WorldCompilerService {
                             prompt_tokens: 0,
                             completion_tokens: 0,
                             diagnostics: Vec::new(),
+                            governance_outcome: None,
                         };
                     }
                     let Some(client) = llm else {
@@ -848,10 +957,30 @@ impl WorldCompilerService {
                             prompt_tokens: 0,
                             completion_tokens: 0,
                             diagnostics: Vec::new(),
+                            governance_outcome: None,
                         };
                     };
+                    if let Some(gov) = run_gov.as_ref() {
+                        let entry_key = gov.entry_key_for_bundle(&entry, &local_bundle);
+                        let gate = gov.check_entry_gate(&entry_key);
+                        if gate != BackgroundEntryGate::Allow {
+                            gov.record_skipped_gate(&entry_key, gate);
+                            return CompiledWorkItem {
+                                entry: Some(entry),
+                                bundle: local_bundle,
+                                llm_semantic_extras: LlmSemanticExtras::default(),
+                                used_llm: false,
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                diagnostics: Vec::new(),
+                                governance_outcome: None,
+                            };
+                        }
+                    }
                     let _permit = sem.acquire_owned().await.ok();
-                    let mut item = enrich_bundle_with_llm(&entry, local_bundle, client).await;
+                    let mut item =
+                        enrich_bundle_with_llm(&entry, local_bundle, client, run_gov.as_ref())
+                            .await;
                     item.entry = Some(entry);
                     item
                 });
@@ -862,9 +991,13 @@ impl WorldCompilerService {
             let mut newly_compiled_bundles =
                 Vec::<CompiledEntryBundle>::with_capacity(work_results.len());
             let mut prefetched_entries = HashMap::<i64, WorldEntry>::new();
+            let mut recompiled_uids = HashSet::<i64>::with_capacity(work_results.len());
             let mut llm_extras_by_uid = HashMap::<i64, LlmSemanticExtras>::new();
+            let mut succeeded_governance_keys = Vec::<BackgroundEntryKey>::new();
+            let mut manual_upgraded_uids = Vec::<i64>::new();
             for item in work_results {
                 let uid = item.bundle.entry.uid;
+                recompiled_uids.insert(uid);
                 if let Some(entry) = item.entry {
                     prefetched_entries.insert(entry.uid, entry);
                 }
@@ -876,6 +1009,29 @@ impl WorldCompilerService {
                 report.diagnostics.extend(item.diagnostics);
                 report.llm_prompt_tokens += item.prompt_tokens;
                 report.llm_completion_tokens += item.completion_tokens;
+
+                if let (Some(gov), Some((entry_key, outcome))) =
+                    (background_governance.as_ref(), item.governance_outcome)
+                {
+                    match outcome {
+                        BackgroundEntryCompileOutcome::Succeeded => {
+                            succeeded_governance_keys.push(entry_key);
+                        }
+                        BackgroundEntryCompileOutcome::Failed => {
+                            let (failures, quarantined, backoff_ms) =
+                                gov.record_entry_failure(&entry_key);
+                            report.diagnostics.push(format!(
+                                "offline_compiler bg_failure_isolated [{}#{} failures={failures} quarantined={quarantined} retry_after_ms={backoff_ms}]",
+                                entry_key.book_name, entry_key.uid
+                            ));
+                        }
+                        BackgroundEntryCompileOutcome::BudgetDeferred => {
+                            gov.record_budget_deferred_entry();
+                        }
+                    }
+                } else if background_governance.is_none() && item.used_llm {
+                    manual_upgraded_uids.push(uid);
+                }
 
                 if item.bundle.entry.audience != EntryAudience::Foreground {
                     report.entries_filtered_non_foreground += 1;
@@ -975,6 +1131,20 @@ impl WorldCompilerService {
                     self.invalidate_unit_vector_sync_cache_for_book(book_name);
                 }
 
+                // Only release succeeded batch caches & stale failure state AFTER storage
+                // persistence succeeds, so transient storage errors never re-bill completed
+                // batches.
+                if let Some(gov) = background_governance.as_ref() {
+                    for key in succeeded_governance_keys {
+                        gov.record_entry_success(&key);
+                    }
+                } else {
+                    for uid in manual_upgraded_uids {
+                        self.background_llm_governance
+                            .clear_entry_state_for_book_uid(book_name, uid);
+                    }
+                }
+
                 if vector_sync_enabled && !is_book_epoch_superseded(book_name) {
                     let mut compiled_by_uid =
                         HashMap::<i64, CompiledEntryRecord>::with_capacity(all_live_bundles.len());
@@ -1015,6 +1185,7 @@ impl WorldCompilerService {
                     headers,
                     all_live_bundles,
                     loaded_entries,
+                    recompiled_uids,
                     llm_extras_by_uid,
                     must_rebuild: book_mutated,
                 });
@@ -1181,7 +1352,7 @@ impl WorldCompilerService {
             return Ok(0);
         }
 
-        let ctx = EmbeddingSourceContext::local_default(local_model);
+        let ctx = self.embedding_context(local_model);
         let mut total_synced = 0usize;
         let mut seen_books = HashSet::<String>::new();
 
@@ -1334,7 +1505,8 @@ impl WorldCompilerService {
             return Ok(0);
         };
 
-        let scope = EmbeddingSourceContext::local_default(local_model)
+        let scope = self
+            .embedding_context(local_model)
             .scope(&unit_vector_collection_id(book_name));
         let any_existing_hashes: HashSet<i64> = match vector_repo.list_hashes(&scope).await {
             Ok(hashes) => hashes.into_iter().collect(),
@@ -1592,8 +1764,8 @@ impl WorldCompilerService {
                 continue;
             }
 
-            let embeddings = match embedding_service
-                .embed_local(local_model, batch_texts, false)
+            let embeddings = match self
+                .embed_units(embedding_service, local_model, batch_texts, false)
                 .await
             {
                 Ok(vecs) => vecs,
@@ -1864,7 +2036,7 @@ impl WorldCompilerService {
         let should_purge = if force_purge {
             true
         } else {
-            let scope = EmbeddingSourceContext::local_default(local_model).scope(&collection_id);
+            let scope = self.embedding_context(local_model).scope(&collection_id);
             match vector_repo.list_hashes(&scope).await {
                 Ok(hashes) => !hashes.is_empty(),
                 Err(err) => {
@@ -1890,6 +2062,7 @@ impl WorldCompilerService {
         forced_uids: Option<&HashSet<i64>>,
         options: &CompileBooksOptions,
         has_llm: bool,
+        background_governance: Option<&BackgroundRunGovernance>,
         now_ms: i64,
         preloaded_units: &mut Option<(HashMap<i64, Vec<CompiledUnit>>, bool)>,
     ) -> Result<Option<BookCompilePlan>, ApplicationError> {
@@ -2075,6 +2248,7 @@ impl WorldCompilerService {
                 forced_uids,
                 options,
                 has_llm,
+                background_governance,
                 &mut live_entries,
                 &mut cached_bundles,
                 &mut loaded_cached_entries,
@@ -2103,6 +2277,7 @@ impl WorldCompilerService {
         forced_uids: Option<&HashSet<i64>>,
         options: &CompileBooksOptions,
         has_llm: bool,
+        background_governance: Option<&BackgroundRunGovernance>,
         now_ms: i64,
         preloaded_units: Option<(HashMap<i64, Vec<CompiledUnit>>, bool)>,
     ) -> Result<BookCompilePlan, ApplicationError> {
@@ -2140,6 +2315,7 @@ impl WorldCompilerService {
                 forced_uids,
                 options,
                 has_llm,
+                background_governance,
                 &mut live_entries,
                 &mut cached_bundles,
                 &mut loaded_cached_entries,
@@ -2180,7 +2356,7 @@ impl WorldCompilerService {
             canonical_name: String,
             aliases: Vec<CompiledEntityAlias>,
             llm_dependencies: Vec<LlmExtractedDependency>,
-            was_recompiled_or_loaded: bool,
+            was_recompiled_this_pass: bool,
             has_body_aliases: bool,
         }
 
@@ -2233,7 +2409,7 @@ impl WorldCompilerService {
         }
 
         let requested_model_profile = self.embedding_service().map(|_| {
-            EmbeddingSourceContext::local_default(local_embedding_model)
+            self.embedding_context(local_embedding_model)
                 .scope("")
                 .profile
         });
@@ -2348,7 +2524,8 @@ impl WorldCompilerService {
         }
 
         // Batch-load persisted entity aliases for all warm books and any mutated books with
-        // unloaded unchanged entries (zero unit reads, zero body reads).
+        // unchanged (non-recompiled) entries so persisted `alias_source == "llm"` aliases survive
+        // even when unchanged entry bodies were loaded for cache verification.
         let alias_preload_books: Vec<String> = candidates
             .iter()
             .filter_map(|c| match c {
@@ -2357,13 +2534,13 @@ impl WorldCompilerService {
                     book_name,
                     must_rebuild,
                     all_live_bundles,
-                    loaded_entries,
+                    recompiled_uids,
                     ..
                 } => {
                     let needs_persisted = !must_rebuild
                         || all_live_bundles
                             .iter()
-                            .any(|b| !loaded_entries.contains_key(&b.entry.uid));
+                            .any(|b| !recompiled_uids.contains(&b.entry.uid));
                     needs_persisted.then(|| book_name.clone())
                 }
             })
@@ -2551,7 +2728,7 @@ impl WorldCompilerService {
                             canonical_name,
                             aliases,
                             llm_dependencies: Vec::new(),
-                            was_recompiled_or_loaded: false,
+                            was_recompiled_this_pass: false,
                             has_body_aliases,
                         });
                     }
@@ -2584,6 +2761,7 @@ impl WorldCompilerService {
                     headers,
                     all_live_bundles,
                     mut loaded_entries,
+                    recompiled_uids,
                     mut llm_extras_by_uid,
                     must_rebuild,
                 } => {
@@ -2651,7 +2829,7 @@ impl WorldCompilerService {
                         headers.iter().map(|h| (h.uid, h)).collect();
 
                     let mut eligible_bundles = Vec::<CompiledEntryBundle>::new();
-                    let mut has_unloaded_unchanged = false;
+                    let mut has_unchanged_not_recompiled = false;
                     for mut bundle in all_live_bundles {
                         let uid = bundle.entry.uid;
                         let Some(header) = header_by_uid.get(&uid) else {
@@ -2661,8 +2839,8 @@ impl WorldCompilerService {
                             continue;
                         }
                         bundle.units.sort_by(|a, b| a.unit_id.cmp(&b.unit_id));
-                        if !loaded_entries.contains_key(&uid) {
-                            has_unloaded_unchanged = true;
+                        if !recompiled_uids.contains(&uid) {
+                            has_unchanged_not_recompiled = true;
                         }
                         eligible_bundles.push(bundle);
                     }
@@ -2674,36 +2852,55 @@ impl WorldCompilerService {
                             .or_default()
                             .push(alias);
                     }
-                    let prior_llm_edges: Vec<CompiledDependencyEdge> = if has_unloaded_unchanged {
-                        let prior_deps = if existing_scope_view.is_some() {
-                            self.world_compiler_repository
-                                .list_compiled_dependencies_in_scope(
-                                    std::slice::from_ref(&book_name),
-                                    &expected_scope_hash,
-                                )
-                                .await?
+                    let prior_llm_edges: Vec<CompiledDependencyEdge> =
+                        if has_unchanged_not_recompiled {
+                            let prior_deps = if existing_scope_view.is_some() {
+                                self.world_compiler_repository
+                                    .list_compiled_dependencies_in_scope(
+                                        std::slice::from_ref(&book_name),
+                                        &expected_scope_hash,
+                                    )
+                                    .await?
+                            } else {
+                                self.world_compiler_repository
+                                    .list_compiled_dependencies(std::slice::from_ref(&book_name))
+                                    .await?
+                            };
+                            prior_deps
+                                .into_iter()
+                                .filter(|e| {
+                                    e.resolution_source == EdgeResolutionSource::LlmCompiled
+                                })
+                                .collect()
                         } else {
-                            self.world_compiler_repository
-                                .list_compiled_dependencies(std::slice::from_ref(&book_name))
-                                .await?
+                            Vec::new()
                         };
-                        prior_deps
-                            .into_iter()
-                            .filter(|e| e.resolution_source == EdgeResolutionSource::LlmCompiled)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
 
                     let mut prepared_entries =
                         Vec::<PreparedGraphEntry>::with_capacity(eligible_bundles.len());
                     for bundle in eligible_bundles {
                         let uid = bundle.entry.uid;
+                        let was_recompiled_this_pass = recompiled_uids.contains(&uid);
                         let extras = llm_extras_by_uid.remove(&uid).unwrap_or_default();
-                        let (entry, canonical_name, mut aliases, was_recompiled_or_loaded) =
+                        let (entry, canonical_name, mut aliases, has_body_aliases) =
                             if let Some(full_entry) = loaded_entries.remove(&uid) {
                                 let (canonical, mut extracted) =
                                     extract_entry_entity_aliases(&full_entry, &bundle.units);
+                                if !was_recompiled_this_pass
+                                    && let Some(persisted) = prior_aliases_by_uid.remove(&uid)
+                                {
+                                    let persisted_llm_aliases: Vec<String> = persisted
+                                        .into_iter()
+                                        .filter(|a| a.alias_source == "llm")
+                                        .map(|a| a.alias_raw)
+                                        .collect();
+                                    merge_llm_entity_aliases(
+                                        &full_entry,
+                                        &canonical,
+                                        &mut extracted,
+                                        persisted_llm_aliases,
+                                    );
+                                }
                                 merge_llm_entity_aliases(
                                     &full_entry,
                                     &canonical,
@@ -2734,8 +2931,8 @@ impl WorldCompilerService {
                             canonical_name,
                             aliases,
                             llm_dependencies: extras.dependencies,
-                            was_recompiled_or_loaded,
-                            has_body_aliases: was_recompiled_or_loaded,
+                            was_recompiled_this_pass,
+                            has_body_aliases,
                         });
                     }
 
@@ -3017,7 +3214,7 @@ impl WorldCompilerService {
                             canonical_name,
                             aliases,
                             llm_dependencies: Vec::new(),
-                            was_recompiled_or_loaded: false,
+                            was_recompiled_this_pass: false,
                             has_body_aliases: false,
                         });
                     }
@@ -3209,7 +3406,7 @@ impl WorldCompilerService {
                             canonical_name,
                             aliases,
                             llm_dependencies: extras.dependencies,
-                            was_recompiled_or_loaded: false,
+                            was_recompiled_this_pass: false,
                             has_body_aliases: false,
                         });
                     }
@@ -3291,8 +3488,12 @@ impl WorldCompilerService {
                 resolve_inputs.push((&item.entry, item.bundle.units.as_slice()));
             }
         }
-        let (mut resolved_edges, unresolved_mentions) =
+        let (local_edges, unresolved_mentions) =
             resolve_and_filter_local_edges(&resolve_inputs, &all_aliases);
+        let mut resolved_edges: Vec<CandidateCompiledEdge> = local_edges
+            .into_iter()
+            .map(CandidateCompiledEdge::local)
+            .collect();
 
         // Step 2: Resolve LLM-compiled dependency targets against `all_aliases`, and re-validate
         // previously persisted LLM edges for unchanged source entries within `scoped_book_names`
@@ -3310,7 +3511,7 @@ impl WorldCompilerService {
             }
         }
         if !llm_dependency_inputs.is_empty() {
-            resolved_edges.extend(resolve_llm_dependencies_against_aliases(
+            resolved_edges.extend(resolve_llm_dependencies_with_provenance(
                 &llm_dependency_inputs,
                 &all_aliases,
             ));
@@ -3324,7 +3525,7 @@ impl WorldCompilerService {
             let unchanged_source_uids: HashSet<i64> = book
                 .entries
                 .iter()
-                .filter(|item| !item.was_recompiled_or_loaded)
+                .filter(|item| !item.was_recompiled_this_pass)
                 .map(|item| item.entry.uid)
                 .collect();
             let mut per_source = BTreeMap::<i64, Vec<LlmExtractedDependency>>::new();
@@ -3348,7 +3549,7 @@ impl WorldCompilerService {
                 .iter()
                 .map(|(b, u, deps)| (b.as_str(), *u, deps.as_slice()))
                 .collect();
-            resolved_edges.extend(resolve_llm_dependencies_against_aliases(
+            resolved_edges.extend(resolve_llm_dependencies_with_provenance(
                 &recheck_refs,
                 &all_aliases,
             ));
@@ -3478,7 +3679,10 @@ impl WorldCompilerService {
                     )
                     .await;
                 if succeeded {
-                    resolved_edges.extend(vector_edges);
+                    extend_vector_candidate_edges_without_shadowing_explicit(
+                        &mut resolved_edges,
+                        vector_edges,
+                    );
                 } else {
                     vector_linking_complete = false;
                 }
@@ -3487,12 +3691,12 @@ impl WorldCompilerService {
 
         // Step 4: Group, deduplicate, partition intra/cross edges, and atomically persist per
         // rebuilt book via `replace_book_scoped_semantic_graph` under scope-view generation CAS.
-        let mut edges_by_book = HashMap::<String, Vec<CompiledDependencyEdge>>::new();
-        for edge in resolved_edges {
+        let mut edges_by_book = HashMap::<String, Vec<CandidateCompiledEdge>>::new();
+        for candidate in resolved_edges {
             edges_by_book
-                .entry(edge.source_book.clone())
+                .entry(candidate.edge.source_book.clone())
                 .or_default()
-                .push(edge);
+                .push(candidate);
         }
 
         let persisted_vector_profile = if vector_linking_complete {
@@ -3552,7 +3756,7 @@ impl WorldCompilerService {
                 }
                 Some(deduplicate_and_sort_aliases(raw_book_aliases))
             };
-            let (intra_edges, cross_edges) = split_book_edges_intra_cross(
+            let (intra_edges, cross_edges) = split_book_candidate_edges_intra_cross(
                 &book.book_name,
                 edges_by_book.remove(&book.book_name).unwrap_or_default(),
             );
@@ -3705,7 +3909,7 @@ impl WorldCompilerService {
                                     (item.bundle.entry.content_sha256, item.aliases),
                                 );
                             }
-                            if item.was_recompiled_or_loaded {
+                            if item.was_recompiled_this_pass {
                                 preserved_local_llm_deps
                                     .insert(item.entry.uid, item.llm_dependencies);
                             }
@@ -3761,7 +3965,7 @@ impl WorldCompilerService {
         diagnostics: &mut Vec<String>,
     ) -> Result<bool, ApplicationError> {
         let requested_model_profile = self.embedding_service().map(|_| {
-            EmbeddingSourceContext::local_default(local_embedding_model)
+            self.embedding_context(local_embedding_model)
                 .scope("")
                 .profile
         });
@@ -4117,8 +4321,12 @@ impl WorldCompilerService {
                 .iter()
                 .map(|(entry, bundle, _, _)| (entry, bundle.units.as_slice()))
                 .collect();
-            let (mut resolved_edges, unresolved_mentions) =
+            let (local_edges, unresolved_mentions) =
                 resolve_and_filter_local_edges(&resolve_inputs, &all_aliases);
+            let mut resolved_edges: Vec<CandidateCompiledEdge> = local_edges
+                .into_iter()
+                .map(CandidateCompiledEdge::local)
+                .collect();
 
             // Re-validate any prior LLM-compiled edges for live source entries targeting books in
             // `canonical_scope` so stale LLM edges targeting mutated UIDs are removed and
@@ -4175,7 +4383,7 @@ impl WorldCompilerService {
                     .iter()
                     .map(|(uid, deps)| (source_book, *uid, deps.as_slice()))
                     .collect();
-                resolved_edges.extend(resolve_llm_dependencies_against_aliases(
+                resolved_edges.extend(resolve_llm_dependencies_with_provenance(
                     &recheck_refs,
                     &all_aliases,
                 ));
@@ -4268,7 +4476,10 @@ impl WorldCompilerService {
                         )
                         .await;
                     if succeeded {
-                        resolved_edges.extend(vector_edges);
+                        extend_vector_candidate_edges_without_shadowing_explicit(
+                            &mut resolved_edges,
+                            vector_edges,
+                        );
                     } else {
                         vector_linking_complete = false;
                     }
@@ -4331,11 +4542,11 @@ impl WorldCompilerService {
                 String::new()
             };
 
-            let (intra_edges, cross_edges) = split_book_edges_intra_cross(
+            let (intra_edges, cross_edges) = split_book_candidate_edges_intra_cross(
                 source_book,
                 resolved_edges
                     .into_iter()
-                    .filter(|e| e.source_book == source_book)
+                    .filter(|c| c.edge.source_book == source_book)
                     .collect(),
             );
 
@@ -4728,7 +4939,7 @@ impl WorldCompilerService {
         let Some(vector_repo) = self.vector_repository() else {
             return true;
         };
-        let ctx = EmbeddingSourceContext::local_default(local_model);
+        let ctx = self.embedding_context(local_model);
 
         for item in scope_books_data {
             if item.headers.iter().any(|h| !h.disabled) && item.compiled_by_uid.is_empty() {
@@ -4816,9 +5027,7 @@ impl WorldCompilerService {
             return Ok(false);
         }
 
-        let scope_profile = EmbeddingSourceContext::local_default(local_model)
-            .scope("")
-            .profile;
+        let scope_profile = self.embedding_context(local_model).scope("").profile;
 
         // Fast-path model-ownership guard before any I/O or embedding: if a newer foreground
         // request has already claimed this book under another model or later epoch, abort.
@@ -5358,7 +5567,7 @@ impl WorldCompilerService {
                     self.invalidate_unit_vector_sync_cache(book_name, &scope_profile);
                     return Ok(false);
                 }
-                resolved_edges.extend(vector_edges);
+                extend_vector_edges_without_shadowing_explicit(&mut resolved_edges, vector_edges);
             }
         }
 
@@ -5646,8 +5855,8 @@ impl WorldCompilerService {
                 }
             }
             let texts: Vec<String> = chunk.iter().map(|t| t.descriptor.clone()).collect();
-            match embedding_service
-                .embed_local(local_embedding_model, texts, false)
+            match self
+                .embed_units(embedding_service, local_embedding_model, texts, false)
                 .await
             {
                 Ok(vecs) if vecs.len() == chunk.len() => target_vectors.extend(vecs),
@@ -5713,8 +5922,13 @@ impl WorldCompilerService {
                     }
                 }
             }
-            match embedding_service
-                .embed_local(local_embedding_model, chunk.to_vec(), true)
+            match self
+                .embed_units(
+                    embedding_service,
+                    local_embedding_model,
+                    chunk.to_vec(),
+                    true,
+                )
                 .await
             {
                 Ok(vecs) if vecs.len() == chunk.len() => query_vectors.extend(vecs),
@@ -5905,6 +6119,7 @@ fn classify_entry_into_plan(
     forced_uids: Option<&HashSet<i64>>,
     options: &CompileBooksOptions,
     has_llm: bool,
+    background_governance: Option<&BackgroundRunGovernance>,
     live_entries: &mut Vec<(i64, String)>,
     cached_bundles: &mut Vec<CompiledEntryBundle>,
     loaded_cached_entries: &mut HashMap<i64, WorldEntry>,
@@ -5917,19 +6132,36 @@ fn classify_entry_into_plan(
 
     let is_forced = forced_uids.is_some_and(|set| set.contains(&entry.uid));
 
+    let raw_llm_eligible = options.use_llm
+        && has_llm
+        && local_bundle.entry.audience == EntryAudience::Foreground
+        && local_bundle.entry.role_kind != EntrySemanticRole::AssetComponent
+        && local_bundle.entry.guarded_external_predicate.is_none()
+        && effective_tokens > LLM_UPGRADE_TOKEN_THRESHOLD
+        && !local_bundle.units.is_empty();
+
+    let blocked_by_bg_gate = if raw_llm_eligible && let Some(gov) = background_governance {
+        let key = gov.entry_key_for_bundle(&entry, &local_bundle);
+        let gate = gov.check_entry_gate(&key);
+        if gate != BackgroundEntryGate::Allow {
+            gov.record_skipped_gate(&key, gate);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     if !is_forced && let Some(existing) = existing_by_uid.get(&entry.uid) {
         let existing_units_for_uid = existing_units_by_uid
             .get(&entry.uid)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        let needs_llm_upgrade = options.use_llm
-            && has_llm
-            && existing.compiler_mode == CompilerSourceMode::LocalHeuristic
-            && local_bundle.entry.audience == EntryAudience::Foreground
-            && local_bundle.entry.role_kind != EntrySemanticRole::AssetComponent
-            && local_bundle.entry.guarded_external_predicate.is_none()
-            && effective_tokens > LLM_UPGRADE_TOKEN_THRESHOLD;
+        let needs_llm_upgrade = raw_llm_eligible
+            && !blocked_by_bg_gate
+            && existing.compiler_mode == CompilerSourceMode::LocalHeuristic;
 
         let is_fresh_cache = !options.force_recompile
             && is_entry_ir_fresh(&entry, &local_bundle, existing, existing_units_for_uid)
@@ -5948,23 +6180,24 @@ fn classify_entry_into_plan(
         }
     }
 
-    let eligible_for_llm = options.use_llm
-        && has_llm
-        && local_bundle.entry.audience == EntryAudience::Foreground
-        && local_bundle.entry.guarded_external_predicate.is_none()
-        && effective_tokens > LLM_UPGRADE_TOKEN_THRESHOLD
-        && !local_bundle.units.is_empty();
+    let eligible_for_llm = raw_llm_eligible && !blocked_by_bg_gate;
 
     to_compile.push((entry, local_bundle, eligible_for_llm));
 }
 
 /// Fast zero-body freshness check using `WorldEntryHeader` and v2 header-isomorphic compile
 /// fingerprints. Returns `true` only when the entry is guaranteed clean without loading its body.
-fn is_header_fresh(
+///
+/// When running under automatic `background_governance`, an entry whose local IR is already
+/// fresh and whose ONLY reason to recompile is an automatic LLM upgrade is kept cached whenever
+/// its `(book, uid, content_fingerprint, model_route)` is currently in failure backoff or
+/// quarantined—preventing sibling-entry scheduling in the same book from bypassing isolation.
+fn is_header_fresh_with_governance(
     header: &WorldEntryHeader,
     existing_by_uid: &HashMap<i64, CompiledEntryRecord>,
     options: &CompileBooksOptions,
     has_llm: bool,
+    background_governance: Option<&BackgroundRunGovernance>,
 ) -> bool {
     if options.force_recompile || header.content_sha256.is_empty() {
         return false;
@@ -5981,6 +6214,10 @@ fn is_header_fresh(
         return false;
     }
 
+    if compute_entry_compile_fingerprint(&header.to_matcher_stub()) != existing.input_fingerprint {
+        return false;
+    }
+
     let needs_llm_upgrade = options.use_llm
         && has_llm
         && existing.compiler_mode == CompilerSourceMode::LocalHeuristic
@@ -5989,10 +6226,18 @@ fn is_header_fresh(
         && existing.guarded_external_predicate.is_none()
         && header.token_count > LLM_UPGRADE_TOKEN_THRESHOLD;
     if needs_llm_upgrade {
+        if let Some(gov) = background_governance {
+            let key = gov.entry_key_for_header(header, Some(existing));
+            let gate = gov.check_entry_gate(&key);
+            if gate != BackgroundEntryGate::Allow {
+                gov.record_skipped_gate(&key, gate);
+                return true;
+            }
+        }
         return false;
     }
 
-    compute_entry_compile_fingerprint(&header.to_matcher_stub()) == existing.input_fingerprint
+    true
 }
 
 fn is_foreground_countable(record: &CompiledEntryRecord) -> bool {
@@ -6159,6 +6404,7 @@ async fn enrich_bundle_with_llm(
     entry: &WorldEntry,
     mut bundle: CompiledEntryBundle,
     llm: &dyn WorldCompilerLlmClient,
+    background_governance: Option<&BackgroundRunGovernance>,
 ) -> CompiledWorkItem {
     let total_units = bundle.units.len();
     if total_units == 0 {
@@ -6170,14 +6416,17 @@ async fn enrich_bundle_with_llm(
             prompt_tokens: 0,
             completion_tokens: 0,
             diagnostics: Vec::new(),
+            governance_outcome: None,
         };
     }
 
+    let entry_key = background_governance.map(|gov| gov.entry_key_for_bundle(entry, &bundle));
     let total_batches = total_units.div_ceil(MAX_UNITS_PER_LLM_BATCH);
     let mut total_prompt_tokens = 0usize;
     let mut total_completion_tokens = 0usize;
     let mut succeeded_batches = 0usize;
     let mut failed_batches = 0usize;
+    let mut budget_deferred = false;
     let mut llm_semantic_extras = LlmSemanticExtras::default();
     let mut diagnostics = Vec::<String>::new();
 
@@ -6193,9 +6442,69 @@ async fn enrich_bundle_with_llm(
         let request =
             build_compiler_llm_request(entry, &bundle.entry, batch_units, batch_idx, total_batches);
 
+        let cache_key = entry_key.as_ref().map(|ek| BatchSuccessCacheKey {
+            entry_key: ek.clone(),
+            batch_index: batch_idx,
+            total_batches,
+            request_sha256: compute_batch_request_sha256(
+                &request.system_prompt,
+                &request.user_prompt,
+                request.max_tokens,
+            ),
+        });
+
+        // Bounded in-memory reuse of already-succeeded batches (strictly for automatic
+        // background runs) prevents re-billing completed batches after partial failure or
+        // budget deferral.
+        if let (Some(gov), Some(ck)) = (background_governance, cache_key.as_ref())
+            && let Some(cached_output) = gov.lookup_cached_batch(ck)
+        {
+            let applied = merge_llm_enrichment(
+                entry,
+                &mut bundle,
+                &mut llm_semantic_extras,
+                cached_output,
+                batch_idx == 0,
+                &allowed_batch_unit_ids,
+                default_batch_unit_id.as_deref(),
+            );
+            if applied {
+                succeeded_batches += 1;
+                diagnostics.push(format!(
+                    "offline_compiler bg_batch_cache_hit [{}#{} batch={batch_idx}/{total_batches}]",
+                    entry.book_name, entry.uid
+                ));
+                continue;
+            }
+        }
+
+        let estimated_prompt_tokens = estimate_tokens_fast(&request.system_prompt)
+            .saturating_add(estimate_tokens_fast(&request.user_prompt));
+        let budget_permit = if let Some(gov) = background_governance {
+            match gov.try_reserve_batch_call(estimated_prompt_tokens, request.max_tokens) {
+                Ok(permit) => Some(permit),
+                Err(deferral) => {
+                    budget_deferred = true;
+                    gov.record_budget_deferred_batch();
+                    diagnostics.push(format!(
+                        "offline_compiler bg_budget_deferred [{}#{} batch={batch_idx}/{total_batches} reason={} est_prompt_tokens={estimated_prompt_tokens}]",
+                        entry.book_name,
+                        entry.uid,
+                        deferral.safe_reason()
+                    ));
+                    break;
+                }
+            }
+        } else {
+            None
+        };
+
         let response = match llm.complete(request).await {
             Ok(resp) => resp,
             Err(err) => {
+                if let Some(permit) = budget_permit {
+                    permit.commit(0, 0, estimated_prompt_tokens, 0);
+                }
                 failed_batches += 1;
                 let safe_err = sanitize_error_for_log(&err);
                 diagnostics.push(format!(
@@ -6205,6 +6514,27 @@ async fn enrich_bundle_with_llm(
                 continue;
             }
         };
+
+        let (reported_prompt, est_prompt) = if response.prompt_tokens > 0 {
+            (response.prompt_tokens, 0)
+        } else {
+            (0, estimated_prompt_tokens)
+        };
+        let (reported_completion, est_completion) = if response.completion_tokens > 0 {
+            (response.completion_tokens, 0)
+        } else if !response.text.is_empty() {
+            (0, estimate_tokens_fast(&response.text))
+        } else {
+            (0, 0)
+        };
+        if let Some(permit) = budget_permit {
+            permit.commit(
+                reported_prompt,
+                reported_completion,
+                est_prompt,
+                est_completion,
+            );
+        }
 
         total_prompt_tokens += response.prompt_tokens;
         total_completion_tokens += response.completion_tokens;
@@ -6222,7 +6552,8 @@ async fn enrich_bundle_with_llm(
 
         match parsed {
             Ok(output) => {
-                merge_llm_enrichment(
+                let output_for_cache = background_governance.is_some().then(|| output.clone());
+                let applied = merge_llm_enrichment(
                     entry,
                     &mut bundle,
                     &mut llm_semantic_extras,
@@ -6231,29 +6562,67 @@ async fn enrich_bundle_with_llm(
                     &allowed_batch_unit_ids,
                     default_batch_unit_id.as_deref(),
                 );
-                succeeded_batches += 1;
+                if applied {
+                    succeeded_batches += 1;
+                    if let (Some(gov), Some(ck), Some(cached_out)) =
+                        (background_governance, cache_key, output_for_cache)
+                    {
+                        gov.store_cached_batch(ck, cached_out);
+                    }
+                } else {
+                    failed_batches += 1;
+                    diagnostics.push(format!(
+                        "offline_compiler empty_enrichment [{}#{} batch={batch_idx}/{total_batches}]: parsed JSON had no usable semantic fields; keeping LocalHeuristic for retry",
+                        entry.book_name, entry.uid
+                    ));
+                }
             }
             Err(err) => {
                 failed_batches += 1;
-                let preview = safe_response_preview(&response.text, DIAGNOSTIC_PREVIEW_MAX_CHARS);
-                diagnostics.push(format!(
-                    "offline_compiler parse_error [{}#{} batch={batch_idx}/{total_batches} completion_tokens={}]: {err}; preview=\"{preview}\"",
-                    entry.book_name, entry.uid, response.completion_tokens
-                ));
+                if background_governance.is_some() {
+                    // Safe background diagnostic: never record response body previews or secrets.
+                    diagnostics.push(format!(
+                        "offline_compiler parse_error [{}#{} batch={batch_idx}/{total_batches} completion_tokens={reported_completion} est_completion_tokens={est_completion} response_chars={}]: {err}",
+                        entry.book_name,
+                        entry.uid,
+                        response.text.chars().count()
+                    ));
+                } else {
+                    let preview =
+                        safe_response_preview(&response.text, DIAGNOSTIC_PREVIEW_MAX_CHARS);
+                    diagnostics.push(format!(
+                        "offline_compiler parse_error [{}#{} batch={batch_idx}/{total_batches} completion_tokens={}]: {err}; preview=\"{preview}\"",
+                        entry.book_name, entry.uid, response.completion_tokens
+                    ));
+                }
             }
         }
     }
 
-    let used_llm = failed_batches == 0 && succeeded_batches == total_batches && total_batches > 0;
+    let used_llm = failed_batches == 0
+        && !budget_deferred
+        && succeeded_batches == total_batches
+        && total_batches > 0;
     if used_llm {
         bundle.entry.compiler_mode = CompilerSourceMode::LlmCompiled;
-    } else if succeeded_batches > 0 && failed_batches > 0 {
+    } else if succeeded_batches > 0 && (failed_batches > 0 || budget_deferred) {
         bundle.entry.compiler_mode = CompilerSourceMode::LocalHeuristic;
         diagnostics.push(format!(
-            "offline_compiler partial_llm_compile [{}#{}]: {succeeded_batches}/{total_batches} batches succeeded",
+            "offline_compiler partial_llm_compile [{}#{}]: {succeeded_batches}/{total_batches} batches succeeded (failed={failed_batches}, budget_deferred={budget_deferred})",
             entry.book_name, entry.uid
         ));
     }
+
+    let governance_outcome = entry_key.map(|ek| {
+        let outcome = if used_llm {
+            BackgroundEntryCompileOutcome::Succeeded
+        } else if failed_batches > 0 {
+            BackgroundEntryCompileOutcome::Failed
+        } else {
+            BackgroundEntryCompileOutcome::BudgetDeferred
+        };
+        (ek, outcome)
+    });
 
     CompiledWorkItem {
         entry: None,
@@ -6263,6 +6632,7 @@ async fn enrich_bundle_with_llm(
         prompt_tokens: total_prompt_tokens,
         completion_tokens: total_completion_tokens,
         diagnostics,
+        governance_outcome,
     }
 }
 
@@ -6287,9 +6657,17 @@ fn build_compiler_llm_request(
             "   - trigger_intents: 3-5 concise situational phrases or metaphors.\n",
             "5. triples (<=6): relational knowledge triples {subject, predicate, object, view_kind(world|belief|development), unit_id}.\n",
             "6. aliases (optional): distinct alternate names/titles referring to THIS entry.\n",
-            "7. dependencies (optional, <=8): directed links to OTHER entries [{target, relation(triggers|requires|references|supersedes), confidence(0.54..1.0)}].\n",
+            "7. dependencies (optional, <=8): directed semantic links to OTHER entries/sections [{target, source_unit_id, target_unit_id, relation, polarity, confidence, activation_confidence, activation_condition}]:\n",
+            "   - target: canonical name or alias of target entry/unit; source_unit_id: exact input unit_id from this batch; target_unit_id: optional target unit/section id (or \"\" if entry-level).\n",
+            "   - relation: triggers | requires | references | supersedes.\n",
+            "   - polarity: positive | uncertain | negated | deprecated_or_superseded.\n",
+            "   - confidence (0.54..1.0): entity resolution confidence.\n",
+            "   - activation_confidence (0.0..1.0): >=0.85 ONLY for clear affirmative triggers/requirements; 0.45..0.70 for uncertain/speculative; <=0.15 for negated or deprecated_or_superseded.\n",
+            "   - activation_condition: concise prerequisite or player-action trigger condition (e.g. \"只有在满月之夜\", \"将鲜血滴入银匕凹槽时\", \"战斗状态下\"), or \"\" ONLY when truly unconditional (always applies once source is active). Distinguish unconditional inherent links (\"\") from conditional or action-gated triggers (extract exact condition/action).\n",
+            "   - Parse Chinese/English contrast clauses accurately even without commas (e.g. \"不会触发A而是会触发B\" -> A is polarity=\"negated\" activation_confidence<=0.15, B is polarity=\"positive\" activation_confidence>=0.85).\n",
+            "   - Mark obsolete/replaced rules as polarity=\"deprecated_or_superseded\" (activation_confidence<=0.15).\n",
             "JSON schema:\n",
-            "{\"core_card\":\"...\",\"disambiguation_hints\":[\"...\"],\"aliases\":[\"...\"],\"units\":[{\"unit_id\":\"...\",\"facet\":\"...\",\"domain_slot\":\"...\",\"exclusive_group\":\"...\",\"title\":\"...\",\"compact_text\":\"...\",\"activation_condition\":\"...\",\"trigger_intents\":[\"...\"]}],\"triples\":[{\"subject\":\"...\",\"predicate\":\"...\",\"object\":\"...\",\"view_kind\":\"world\",\"unit_id\":\"...\"}],\"dependencies\":[{\"target\":\"...\",\"relation\":\"triggers\",\"confidence\":0.85}]}"
+            "{\"core_card\":\"...\",\"disambiguation_hints\":[\"...\"],\"aliases\":[\"...\"],\"units\":[{\"unit_id\":\"...\",\"facet\":\"...\",\"domain_slot\":\"...\",\"exclusive_group\":\"...\",\"title\":\"...\",\"compact_text\":\"...\",\"activation_condition\":\"...\",\"trigger_intents\":[\"...\"]}],\"triples\":[{\"subject\":\"...\",\"predicate\":\"...\",\"object\":\"...\",\"view_kind\":\"world\",\"unit_id\":\"...\"}],\"dependencies\":[{\"target\":\"...\",\"source_unit_id\":\"...\",\"target_unit_id\":\"\",\"relation\":\"triggers\",\"polarity\":\"positive\",\"confidence\":0.9,\"activation_confidence\":0.9,\"activation_condition\":\"\"}]}"
         )
     } else {
         concat!(
@@ -6302,9 +6680,17 @@ fn build_compiler_llm_request(
             "   - activation_condition: <=30 Chinese chars describing situational/intent condition without requiring literal keywords.\n",
             "   - trigger_intents: 3-5 concise situational phrases or metaphors.\n",
             "3. triples (<=4): relational knowledge triples {subject, predicate, object, view_kind(world|belief|development), unit_id}.\n",
-            "4. dependencies (optional, <=8): directed links to OTHER entries [{target, relation(triggers|requires|references|supersedes), confidence(0.54..1.0)}].\n",
+            "4. dependencies (optional, <=8): directed semantic links to OTHER entries/sections [{target, source_unit_id, target_unit_id, relation, polarity, confidence, activation_confidence, activation_condition}]:\n",
+            "   - target: canonical name or alias of target entry/unit; source_unit_id: exact input unit_id from this batch; target_unit_id: optional target unit/section id (or \"\" if entry-level).\n",
+            "   - relation: triggers | requires | references | supersedes.\n",
+            "   - polarity: positive | uncertain | negated | deprecated_or_superseded.\n",
+            "   - confidence (0.54..1.0): entity resolution confidence.\n",
+            "   - activation_confidence (0.0..1.0): >=0.85 ONLY for clear affirmative triggers/requirements; 0.45..0.70 for uncertain/speculative; <=0.15 for negated or deprecated_or_superseded.\n",
+            "   - activation_condition: concise prerequisite or player-action trigger condition (e.g. \"只有在满月之夜\", \"将鲜血滴入银匕凹槽时\", \"战斗状态下\"), or \"\" ONLY when truly unconditional (always applies once source is active). Distinguish unconditional inherent links (\"\") from conditional or action-gated triggers (extract exact condition/action).\n",
+            "   - Parse Chinese/English contrast clauses accurately even without commas (e.g. \"不会触发A而是会触发B\" -> A is polarity=\"negated\" activation_confidence<=0.15, B is polarity=\"positive\" activation_confidence>=0.85).\n",
+            "   - Mark obsolete/replaced rules as polarity=\"deprecated_or_superseded\" (activation_confidence<=0.15).\n",
             "JSON schema:\n",
-            "{\"units\":[{\"unit_id\":\"...\",\"facet\":\"...\",\"domain_slot\":\"...\",\"exclusive_group\":\"...\",\"title\":\"...\",\"compact_text\":\"...\",\"activation_condition\":\"...\",\"trigger_intents\":[\"...\"]}],\"triples\":[{\"subject\":\"...\",\"predicate\":\"...\",\"object\":\"...\",\"view_kind\":\"world\",\"unit_id\":\"...\"}],\"dependencies\":[{\"target\":\"...\",\"relation\":\"triggers\",\"confidence\":0.85}]}"
+            "{\"units\":[{\"unit_id\":\"...\",\"facet\":\"...\",\"domain_slot\":\"...\",\"exclusive_group\":\"...\",\"title\":\"...\",\"compact_text\":\"...\",\"activation_condition\":\"...\",\"trigger_intents\":[\"...\"]}],\"triples\":[{\"subject\":\"...\",\"predicate\":\"...\",\"object\":\"...\",\"view_kind\":\"world\",\"unit_id\":\"...\"}],\"dependencies\":[{\"target\":\"...\",\"source_unit_id\":\"...\",\"target_unit_id\":\"\",\"relation\":\"triggers\",\"polarity\":\"positive\",\"confidence\":0.9,\"activation_confidence\":0.9,\"activation_condition\":\"\"}]}"
         )
     };
 
@@ -6384,14 +6770,16 @@ fn merge_llm_enrichment(
     is_first_batch: bool,
     allowed_batch_unit_ids: &HashSet<String>,
     default_batch_unit_id: Option<&str>,
-) {
+) -> bool {
     let orig_input_fingerprint = bundle.entry.input_fingerprint.clone();
     let orig_entry_requires_runtime_eval = bundle.entry.requires_runtime_eval;
+    let mut applied_any = false;
 
     if is_first_batch {
         if !output.core_card.trim().is_empty() && !orig_entry_requires_runtime_eval {
             bundle.entry.core_card =
                 truncate_to_token_budget(output.core_card.trim(), CORE_CARD_MAX_TOKENS);
+            applied_any = true;
         }
 
         let book_lower = entry.book_name.trim().to_lowercase();
@@ -6407,11 +6795,21 @@ fn merge_llm_enrichment(
                 book_lower.is_empty() || lower != book_lower
             })
             .collect();
+        if !filtered_hints.is_empty() {
+            applied_any = true;
+        }
         merge_unique_strings(
             &mut bundle.entry.disambiguation_hints,
             filtered_hints,
             MAX_DISAMBIGUATION_HINTS,
         );
+        if output.aliases.iter().any(|raw| {
+            let cleaned = raw.trim();
+            let norm = normalize_entity_token(cleaned);
+            is_valid_llm_entity_alias(cleaned, &norm, &entry.book_name)
+        }) {
+            applied_any = true;
+        }
         merge_unique_strings(
             &mut llm_semantic_extras.aliases,
             output.aliases,
@@ -6454,6 +6852,7 @@ fn merge_llm_enrichment(
         let patch_facet = patch.facet.trim();
         let patch_slot = patch.domain_slot.trim();
         let patch_group = patch.exclusive_group.trim();
+        let mut unit_updated = false;
 
         if is_entity_facet {
             if !patch_facet.is_empty() {
@@ -6463,6 +6862,7 @@ fn merge_llm_enrichment(
                     "style_rule" | "sensory_rule" | "mechanics"
                 ) {
                     unit.facet = patch_facet.to_string();
+                    unit_updated = true;
                 }
             }
             if unit.domain_slot == DIRECT_LORE_DOMAIN_SLOT {
@@ -6476,6 +6876,7 @@ fn merge_llm_enrichment(
                     || slot_lower.starts_with("skill");
                 if !forbidden_slot {
                     unit.domain_slot = patch_slot.to_string();
+                    unit_updated = true;
                 }
             }
             if explicit_group.is_empty() {
@@ -6483,6 +6884,7 @@ fn merge_llm_enrichment(
                     let group_lower = patch_group.to_ascii_lowercase();
                     if !group_lower.starts_with("skill:") {
                         unit.exclusive_group = patch_group.to_string();
+                        unit_updated = true;
                     }
                 }
                 if unit
@@ -6504,6 +6906,7 @@ fn merge_llm_enrichment(
                     let group_lower = patch_group.to_ascii_lowercase();
                     if !patch_group.is_empty() && group_lower != "skill:prose_style" {
                         unit.exclusive_group = patch_group.to_string();
+                        unit_updated = true;
                     } else {
                         unit.exclusive_group = "skill:sensory_craft".to_string();
                     }
@@ -6518,6 +6921,7 @@ fn merge_llm_enrichment(
                 let facet_lower = patch_facet.to_ascii_lowercase();
                 if !matches!(facet_lower.as_str(), "style_rule" | "sensory_rule") {
                     unit.facet = patch_facet.to_string();
+                    unit_updated = true;
                 }
             }
             if explicit_group.is_empty() {
@@ -6528,6 +6932,7 @@ fn merge_llm_enrichment(
                         "skill:prose_style" | "skill:sensory_craft"
                     ) {
                         unit.exclusive_group = patch_group.to_string();
+                        unit_updated = true;
                     }
                 }
                 if matches!(
@@ -6542,9 +6947,11 @@ fn merge_llm_enrichment(
         } else {
             if !patch_facet.is_empty() {
                 unit.facet = patch_facet.to_string();
+                unit_updated = true;
             }
             if !patch_slot.is_empty() {
                 unit.domain_slot = patch_slot.to_string();
+                unit_updated = true;
             }
             if explicit_group.is_empty() {
                 if !patch_group.is_empty() {
@@ -6552,6 +6959,7 @@ fn merge_llm_enrichment(
                         || !patch_group.to_ascii_lowercase().starts_with("skill:");
                     if allow_group {
                         unit.exclusive_group = patch_group.to_string();
+                        unit_updated = true;
                     }
                 }
             } else {
@@ -6561,6 +6969,7 @@ fn merge_llm_enrichment(
 
         if !patch.title.trim().is_empty() {
             unit.title = patch.title.trim().to_string();
+            unit_updated = true;
         }
         // NEVER overwrite `compact_text` of a dynamic-EJS unit so LLM enrichment can never
         // flatten mutually exclusive runtime branches into contradictory static text.
@@ -6573,6 +6982,7 @@ fn merge_llm_enrichment(
                 COMPACT_TEXT_DEFAULT_MAX_TOKENS
             };
             unit.compact_text = truncate_to_token_budget(patch.compact_text.trim(), max_tok);
+            unit_updated = true;
         }
         unit.requires_runtime_eval = orig_unit_requires_runtime_eval;
         if !patch.activation_condition.trim().is_empty() {
@@ -6580,8 +6990,9 @@ fn merge_llm_enrichment(
                 patch.activation_condition.trim(),
                 ACTIVATION_CONDITION_MAX_TOKENS,
             );
+            unit_updated = true;
         }
-        if !patch.trigger_intents.is_empty() {
+        if patch.trigger_intents.iter().any(|s| !s.trim().is_empty()) {
             let mut merged_intents = Vec::<String>::new();
             merge_unique_strings(
                 &mut merged_intents,
@@ -6594,6 +7005,10 @@ fn merge_llm_enrichment(
                 MAX_TRIGGER_INTENTS,
             );
             unit.trigger_intents = merged_intents;
+            unit_updated = true;
+        }
+        if unit_updated {
+            applied_any = true;
         }
     }
 
@@ -6666,6 +7081,9 @@ fn merge_llm_enrichment(
             });
             added_triples += 1;
         }
+        if added_triples > 0 {
+            applied_any = true;
+        }
 
         let mut added_deps = 0usize;
         for raw_dep in output.dependencies {
@@ -6694,6 +7112,19 @@ fn merge_llm_enrichment(
             } else {
                 default_unit_id.clone()
             };
+            let parsed_polarity =
+                parse_llm_dependency_polarity_details(raw_dep.polarity.as_deref(), relation);
+            let activation_confidence = sanitize_llm_activation_confidence(
+                raw_dep.activation_confidence,
+                parsed_polarity.polarity,
+                relation,
+                parsed_polarity.unrecognized_non_empty,
+            );
+            let activation_confidence_provided =
+                raw_dep.activation_confidence.is_some_and(f32::is_finite);
+            let activation_condition_provided = raw_dep.activation_condition.is_some();
+            let activation_condition =
+                sanitize_llm_activation_condition(raw_dep.activation_condition.as_deref());
             llm_semantic_extras
                 .dependencies
                 .push(LlmExtractedDependency {
@@ -6702,13 +7133,22 @@ fn merge_llm_enrichment(
                     confidence,
                     source_unit_id,
                     target_unit_id: raw_dep.target_unit_id.trim().to_string(),
-                    polarity: raw_dep.polarity,
-                    activation_confidence: raw_dep.activation_confidence,
-                    activation_condition: raw_dep.activation_condition,
+                    polarity: Some(parsed_polarity.polarity.as_str().to_string()),
+                    activation_confidence: Some(activation_confidence),
+                    activation_condition: (!activation_condition.is_empty())
+                        .then_some(activation_condition),
+                    polarity_valid: parsed_polarity.valid,
+                    activation_confidence_provided,
+                    activation_condition_provided,
                 });
             added_deps += 1;
         }
+        if added_deps > 0 {
+            applied_any = true;
+        }
     }
+
+    applied_any
 }
 
 fn is_record_eligible_for_semantic_graph_header_only(rec: &CompiledEntryRecord) -> bool {
@@ -6906,34 +7346,161 @@ fn llm_extracted_dependency_from_edge(edge: &CompiledDependencyEdge) -> LlmExtra
         activation_confidence: Some(edge.activation_confidence),
         activation_condition: (!edge.activation_condition.is_empty())
             .then(|| edge.activation_condition.clone()),
+        polarity_valid: true,
+        activation_confidence_provided: true,
+        activation_condition_provided: true,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedLlmPolarity {
+    polarity: DependencyPolarity,
+    valid: bool,
+    unrecognized_non_empty: bool,
+}
+
+fn parse_llm_dependency_polarity_details(
+    raw: Option<&str>,
+    relation: DependencyRelation,
+) -> ParsedLlmPolarity {
+    if let Some(value) = raw {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            if let Some(parsed) = DependencyPolarity::try_parse_str(trimmed) {
+                return ParsedLlmPolarity {
+                    polarity: parsed,
+                    valid: true,
+                    unrecognized_non_empty: false,
+                };
+            }
+            let normalized = trimmed.to_ascii_lowercase().replace(['-', ' '], "_");
+            match normalized.as_str() {
+                "negative" | "false" | "deny" | "denied" => {
+                    return ParsedLlmPolarity {
+                        polarity: DependencyPolarity::Negated,
+                        valid: true,
+                        unrecognized_non_empty: false,
+                    };
+                }
+                "deprecated" | "superseded" | "obsolete" | "replaced" => {
+                    return ParsedLlmPolarity {
+                        polarity: DependencyPolarity::DeprecatedOrSuperseded,
+                        valid: true,
+                        unrecognized_non_empty: false,
+                    };
+                }
+                "speculative" | "conditional_uncertain" => {
+                    return ParsedLlmPolarity {
+                        polarity: DependencyPolarity::Uncertain,
+                        valid: true,
+                        unrecognized_non_empty: false,
+                    };
+                }
+                _ => {
+                    return ParsedLlmPolarity {
+                        polarity: DependencyPolarity::Uncertain,
+                        valid: false,
+                        unrecognized_non_empty: true,
+                    };
+                }
+            }
+        }
+    }
+    if relation == DependencyRelation::Supersedes {
+        ParsedLlmPolarity {
+            polarity: DependencyPolarity::DeprecatedOrSuperseded,
+            valid: true,
+            unrecognized_non_empty: false,
+        }
+    } else {
+        ParsedLlmPolarity {
+            polarity: DependencyPolarity::Positive,
+            valid: false,
+            unrecognized_non_empty: false,
+        }
+    }
+}
+
+fn sanitize_llm_activation_confidence(
+    raw: Option<f32>,
+    polarity: DependencyPolarity,
+    relation: DependencyRelation,
+    cap_uncertain: bool,
+) -> f32 {
+    let is_suppressed = matches!(
+        polarity,
+        DependencyPolarity::Negated | DependencyPolarity::DeprecatedOrSuperseded
+    ) || relation == DependencyRelation::Supersedes;
+    let default_activation_confidence = if is_suppressed {
+        0.05
+    } else {
+        match polarity {
+            DependencyPolarity::Positive => 0.92,
+            DependencyPolarity::Uncertain => LLM_UNCERTAIN_ACTIVATION_CONFIDENCE,
+            DependencyPolarity::Negated | DependencyPolarity::DeprecatedOrSuperseded => 0.05,
+        }
+    };
+    match raw {
+        Some(c) if c.is_finite() => {
+            if is_suppressed {
+                c.clamp(0.0, 0.15)
+            } else if cap_uncertain {
+                c.clamp(0.0, LLM_UNCERTAIN_ACTIVATION_CONFIDENCE)
+            } else {
+                c.clamp(0.0, 1.0)
+            }
+        }
+        _ => default_activation_confidence,
+    }
+}
+
+fn sanitize_llm_activation_condition(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return String::new();
+    };
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "none" | "null" | "n/a" | "na" | "unconditional" | "always"
+    ) || matches!(trimmed, "无" | "无条件")
+    {
+        return String::new();
+    }
+    truncate_chars_utf8(trimmed, LLM_ACTIVATION_CONDITION_MAX_CHARS).to_string()
 }
 
 fn resolve_llm_dependency_semantics(
     dep: &LlmExtractedDependency,
-) -> (DependencyPolarity, f32, String) {
-    let polarity = dep
-        .polarity
-        .as_deref()
-        .and_then(DependencyPolarity::try_parse_str)
-        .unwrap_or(DependencyPolarity::Positive);
-    let default_activation_confidence = match polarity {
-        DependencyPolarity::Positive => 0.92,
-        DependencyPolarity::Negated | DependencyPolarity::DeprecatedOrSuperseded => 0.05,
-        DependencyPolarity::Uncertain => 0.58,
+) -> (DependencyPolarity, f32, String, LlmEdgeSemanticProvenance) {
+    let parsed = parse_llm_dependency_polarity_details(dep.polarity.as_deref(), dep.relation);
+    let polarity_valid = dep.polarity_valid && parsed.valid;
+    let cap_uncertain = parsed.unrecognized_non_empty
+        || (parsed.polarity == DependencyPolarity::Uncertain && !polarity_valid);
+    let activation_confidence = sanitize_llm_activation_confidence(
+        dep.activation_confidence,
+        parsed.polarity,
+        dep.relation,
+        cap_uncertain,
+    );
+    let activation_condition =
+        sanitize_llm_activation_condition(dep.activation_condition.as_deref());
+    let provenance = LlmEdgeSemanticProvenance {
+        polarity_valid,
+        activation_confidence_provided: dep.activation_confidence_provided,
+        activation_condition_provided: dep.activation_condition_provided
+            || !activation_condition.is_empty(),
     };
-    let activation_confidence = match dep.activation_confidence {
-        Some(c) if c.is_finite() => c.clamp(0.0, 1.0),
-        _ => default_activation_confidence,
-    };
-    let activation_condition = dep
-        .activation_condition
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars_utf8(s, LLM_ACTIVATION_CONDITION_MAX_CHARS).to_string())
-        .unwrap_or_default();
-    (polarity, activation_confidence, activation_condition)
+    (
+        parsed.polarity,
+        activation_confidence,
+        activation_condition,
+        provenance,
+    )
 }
 
 fn push_semantic_link_targets_for_entry(
@@ -7037,7 +7604,18 @@ fn split_book_edges_intra_cross(
     book_name: &str,
     edges: Vec<CompiledDependencyEdge>,
 ) -> (Vec<CompiledDependencyEdge>, Vec<CompiledDependencyEdge>) {
-    let deduped = deduplicate_and_sort_edges(edges);
+    let candidates: Vec<CandidateCompiledEdge> = edges
+        .into_iter()
+        .map(CandidateCompiledEdge::from_edge)
+        .collect();
+    split_book_candidate_edges_intra_cross(book_name, candidates)
+}
+
+fn split_book_candidate_edges_intra_cross(
+    book_name: &str,
+    edges: Vec<CandidateCompiledEdge>,
+) -> (Vec<CompiledDependencyEdge>, Vec<CompiledDependencyEdge>) {
+    let deduped = deduplicate_and_sort_candidate_edges(edges);
     let mut intra = Vec::new();
     let mut cross = Vec::new();
     for edge in deduped {
@@ -7083,10 +7661,21 @@ fn merge_llm_entity_aliases(
     }
 }
 
+#[cfg(test)]
 fn resolve_llm_dependencies_against_aliases(
     sources: &[(&str, i64, &[LlmExtractedDependency])],
     all_aliases: &[CompiledEntityAlias],
 ) -> Vec<CompiledDependencyEdge> {
+    resolve_llm_dependencies_with_provenance(sources, all_aliases)
+        .into_iter()
+        .map(|candidate| candidate.edge)
+        .collect()
+}
+
+fn resolve_llm_dependencies_with_provenance(
+    sources: &[(&str, i64, &[LlmExtractedDependency])],
+    all_aliases: &[CompiledEntityAlias],
+) -> Vec<CandidateCompiledEdge> {
     let mut exact_index = HashMap::<String, BTreeMap<(String, i64), Vec<String>>>::new();
     let mut fuzzy_targets_map = BTreeMap::<(String, i64), Vec<(String, String)>>::new();
     let mut self_entry_aliases = HashMap::<(String, i64), HashSet<String>>::new();
@@ -7128,7 +7717,7 @@ fn resolve_llm_dependencies_against_aliases(
 
     type LlmFuzzyTargetEntry = ((String, i64), Vec<(String, String)>);
     let fuzzy_targets: Vec<LlmFuzzyTargetEntry> = fuzzy_targets_map.into_iter().collect();
-    let mut out = Vec::<CompiledDependencyEdge>::new();
+    let mut out = Vec::<CandidateCompiledEdge>::new();
 
     for &(source_book, source_uid, deps) in sources {
         let source_key = (source_book.to_string(), source_uid);
@@ -7139,7 +7728,7 @@ fn resolve_llm_dependencies_against_aliases(
             if target_norm.is_empty() {
                 continue;
             }
-            let (polarity, activation_confidence, activation_condition) =
+            let (polarity, activation_confidence, activation_condition, provenance) =
                 resolve_llm_dependency_semantics(dep);
             let explicit_target_unit = dep.target_unit_id.trim();
 
@@ -7187,21 +7776,24 @@ fn resolve_llm_dependencies_against_aliases(
                             .min(DEPENDENCY_CLOSURE_HIGH_CONFIDENCE - 0.01)
                     };
                     for (target_book, target_uid, target_unit_id) in resolved_targets {
-                        out.push(CompiledDependencyEdge {
-                            source_book: source_book.to_string(),
-                            source_uid,
-                            source_unit_id: dep.source_unit_id.clone(),
-                            target_book: target_book.to_string(),
-                            target_uid,
-                            target_unit_id,
-                            relation: dep.relation,
-                            polarity,
-                            confidence: conf,
-                            activation_confidence,
-                            activation_condition: activation_condition.clone(),
-                            resolution_source: EdgeResolutionSource::LlmCompiled,
-                            matched_mention: dep.target_raw.clone(),
-                        });
+                        out.push(CandidateCompiledEdge::llm(
+                            CompiledDependencyEdge {
+                                source_book: source_book.to_string(),
+                                source_uid,
+                                source_unit_id: dep.source_unit_id.clone(),
+                                target_book: target_book.to_string(),
+                                target_uid,
+                                target_unit_id,
+                                relation: dep.relation,
+                                polarity,
+                                confidence: conf,
+                                activation_confidence,
+                                activation_condition: activation_condition.clone(),
+                                resolution_source: EdgeResolutionSource::LlmCompiled,
+                                matched_mention: dep.target_raw.clone(),
+                            },
+                            provenance,
+                        ));
                     }
                     continue;
                 }
@@ -7277,21 +7869,24 @@ fn resolve_llm_dependencies_against_aliases(
                     && top1_score >= LLM_FUZZY_MATCH_MIN_SCORE
                     && (top1_score - top2_score) >= LLM_FUZZY_MATCH_MIN_MARGIN
                 {
-                    out.push(CompiledDependencyEdge {
-                        source_book: source_book.to_string(),
-                        source_uid,
-                        source_unit_id: dep.source_unit_id.clone(),
-                        target_book: target_book.clone(),
-                        target_uid: *target_uid,
-                        target_unit_id,
-                        relation: dep.relation,
-                        polarity,
-                        confidence: dep.confidence.min(LLM_FUZZY_CONFIDENCE_CAP),
-                        activation_confidence,
-                        activation_condition,
-                        resolution_source: EdgeResolutionSource::LlmCompiled,
-                        matched_mention: dep.target_raw.clone(),
-                    });
+                    out.push(CandidateCompiledEdge::llm(
+                        CompiledDependencyEdge {
+                            source_book: source_book.to_string(),
+                            source_uid,
+                            source_unit_id: dep.source_unit_id.clone(),
+                            target_book: target_book.clone(),
+                            target_uid: *target_uid,
+                            target_unit_id,
+                            relation: dep.relation,
+                            polarity,
+                            confidence: dep.confidence.min(LLM_FUZZY_CONFIDENCE_CAP),
+                            activation_confidence,
+                            activation_condition,
+                            resolution_source: EdgeResolutionSource::LlmCompiled,
+                            matched_mention: dep.target_raw.clone(),
+                        },
+                        provenance,
+                    ));
                 }
             }
         }
@@ -7361,10 +7956,10 @@ fn dot_product_cosine(a: &[f32], b: &[f32]) -> f32 {
 
 fn edge_resolution_source_rank(src: EdgeResolutionSource) -> u8 {
     match src {
-        EdgeResolutionSource::ExactAlias => 5,
-        EdgeResolutionSource::NormalizedAlias => 4,
-        EdgeResolutionSource::FuzzyAlias => 3,
-        EdgeResolutionSource::LlmCompiled => 2,
+        EdgeResolutionSource::LlmCompiled => 5,
+        EdgeResolutionSource::ExactAlias => 4,
+        EdgeResolutionSource::NormalizedAlias => 3,
+        EdgeResolutionSource::FuzzyAlias => 2,
         EdgeResolutionSource::SemanticVector => 1,
     }
 }
@@ -7395,28 +7990,150 @@ fn edge_semantic_tier(edge: &CompiledDependencyEdge) -> u8 {
     }
 }
 
-fn should_replace_compiled_edge(
-    existing: &CompiledDependencyEdge,
-    candidate: &CompiledDependencyEdge,
-) -> bool {
-    let existing_tier = edge_semantic_tier(existing);
-    let candidate_tier = edge_semantic_tier(candidate);
-    if candidate_tier != existing_tier {
-        return candidate_tier > existing_tier;
+fn llm_semantic_completeness_rank(candidate: &CandidateCompiledEdge) -> (bool, bool) {
+    if candidate.edge.resolution_source != EdgeResolutionSource::LlmCompiled {
+        return (false, false);
     }
-    if (candidate.confidence - existing.confidence).abs() > 1e-5 {
-        return candidate.confidence > existing.confidence;
+    let prov = candidate
+        .llm_provenance
+        .unwrap_or_else(LlmEdgeSemanticProvenance::complete);
+    (
+        prov.polarity_valid,
+        prov.activation_condition_provided || candidate.edge.is_suppressed_in_closure(),
+    )
+}
+
+/// Strict total order among same-kind (`local` vs `local`, or `llm` vs `llm`) candidates sharing
+/// an `EdgeKey`. Used by `EdgeKeySlot` so folding is associative and invariant to input order.
+fn cmp_same_kind_candidate_edge(
+    a: &CandidateCompiledEdge,
+    b: &CandidateCompiledEdge,
+) -> std::cmp::Ordering {
+    llm_semantic_completeness_rank(a)
+        .cmp(&llm_semantic_completeness_rank(b))
+        .then_with(|| edge_semantic_tier(&a.edge).cmp(&edge_semantic_tier(&b.edge)))
+        .then_with(|| a.edge.confidence.total_cmp(&b.edge.confidence))
+        .then_with(|| {
+            a.edge
+                .activation_confidence
+                .total_cmp(&b.edge.activation_confidence)
+        })
+        .then_with(|| edge_relation_rank(a.edge.relation).cmp(&edge_relation_rank(b.edge.relation)))
+        .then_with(|| {
+            edge_resolution_source_rank(a.edge.resolution_source)
+                .cmp(&edge_resolution_source_rank(b.edge.resolution_source))
+        })
+        .then_with(|| {
+            a.edge
+                .has_activation_condition()
+                .cmp(&b.edge.has_activation_condition())
+        })
+        .then_with(|| {
+            a.edge
+                .is_suppressed_in_closure()
+                .cmp(&b.edge.is_suppressed_in_closure())
+        })
+        .then_with(|| {
+            let a_conf_provided = a
+                .llm_provenance
+                .map(|p| p.activation_confidence_provided)
+                .unwrap_or(false);
+            let b_conf_provided = b
+                .llm_provenance
+                .map(|p| p.activation_confidence_provided)
+                .unwrap_or(false);
+            a_conf_provided.cmp(&b_conf_provided)
+        })
+        .then_with(|| a.edge.relation.as_str().cmp(b.edge.relation.as_str()))
+        .then_with(|| a.edge.polarity.as_str().cmp(b.edge.polarity.as_str()))
+        .then_with(|| {
+            a.edge
+                .activation_condition
+                .cmp(&b.edge.activation_condition)
+        })
+        .then_with(|| a.edge.matched_mention.cmp(&b.edge.matched_mention))
+}
+
+fn merge_llm_and_local_edge(
+    local: CandidateCompiledEdge,
+    mut llm: CandidateCompiledEdge,
+) -> CandidateCompiledEdge {
+    let prov = llm
+        .llm_provenance
+        .unwrap_or_else(LlmEdgeSemanticProvenance::complete);
+
+    // Protect stricter local suppression (`Negated`, `DeprecatedOrSuperseded`, `Supersedes`):
+    // an incomplete or invalid-polarity LLM edge must never unsuppress it.
+    if local.edge.is_suppressed_in_closure() {
+        let llm_validly_suppressed = llm.edge.is_suppressed_in_closure() && prov.polarity_valid;
+        let llm_complete_explicit = prov.polarity_valid && prov.activation_condition_provided;
+        if !llm_validly_suppressed && !llm_complete_explicit {
+            return local;
+        }
     }
-    if (candidate.activation_confidence - existing.activation_confidence).abs() > 1e-5 {
-        return candidate.activation_confidence > existing.activation_confidence;
+
+    // Protect local `Uncertain` edges from omitted-polarity LLM defaults silently promoting
+    // them to `Positive`.
+    if local.edge.polarity == DependencyPolarity::Uncertain
+        && !prov.polarity_valid
+        && llm.edge.polarity == DependencyPolarity::Positive
+    {
+        return local;
     }
-    let cand_rel = edge_relation_rank(candidate.relation);
-    let exist_rel = edge_relation_rank(existing.relation);
-    if cand_rel != exist_rel {
-        return cand_rel > exist_rel;
+
+    // Protect local `activation_condition`: when the LLM omitted `activation_condition` (or
+    // returned `null`) OR provided an invalid/omitted `polarity` without supplying its own
+    // condition, retain the local condition rather than flattening to unconditional.
+    if local.edge.has_activation_condition()
+        && !llm.edge.has_activation_condition()
+        && !(llm.edge.is_suppressed_in_closure() && prov.polarity_valid)
+        && (!prov.polarity_valid || !prov.activation_condition_provided)
+    {
+        llm.edge.activation_condition = local.edge.activation_condition;
+        if !prov.activation_confidence_provided {
+            llm.edge.activation_confidence = llm
+                .edge
+                .activation_confidence
+                .min(local.edge.activation_confidence);
+        }
     }
-    edge_resolution_source_rank(candidate.resolution_source)
-        > edge_resolution_source_rank(existing.resolution_source)
+
+    llm
+}
+
+#[derive(Default)]
+struct EdgeKeySlot {
+    best_local: Option<CandidateCompiledEdge>,
+    best_llm: Option<CandidateCompiledEdge>,
+}
+
+impl EdgeKeySlot {
+    fn insert(&mut self, candidate: CandidateCompiledEdge) {
+        let slot = if candidate.edge.resolution_source == EdgeResolutionSource::LlmCompiled {
+            &mut self.best_llm
+        } else {
+            &mut self.best_local
+        };
+        match slot {
+            Some(existing) => {
+                if cmp_same_kind_candidate_edge(&candidate, existing).is_gt() {
+                    *existing = candidate;
+                }
+            }
+            None => {
+                *slot = Some(candidate);
+            }
+        }
+    }
+
+    fn finalize(self) -> Option<CandidateCompiledEdge> {
+        match (self.best_local, self.best_llm) {
+            (Some(local), Some(llm)) => Some(merge_llm_and_local_edge(local, llm)),
+            (Some(local), None) => Some(local),
+            (None, Some(llm)) => Some(llm),
+            (None, None) => None,
+        }
+    }
 }
 
 fn deduplicate_and_sort_aliases(aliases: Vec<CompiledEntityAlias>) -> Vec<CompiledEntityAlias> {
@@ -7444,10 +8161,132 @@ fn deduplicate_and_sort_aliases(aliases: Vec<CompiledEntityAlias>) -> Vec<Compil
     out
 }
 
+/// Appends `vector_edges` into `resolved_edges`, skipping any weaker `SemanticVector` edge whose
+/// `(source_book, source_uid, source_unit_id, target_book, target_uid)` already has an explicit
+/// (`ExactAlias`, `NormalizedAlias`, or `LlmCompiled`) edge (either entry-level or targeting the
+/// exact same `target_unit_id`). Prevents compile-time cosine guesses on unrelated mentions from
+/// bypassing explicit conditional or suppressed edges between the same source and target.
+fn extend_vector_edges_without_shadowing_explicit(
+    resolved_edges: &mut Vec<CompiledDependencyEdge>,
+    vector_edges: Vec<CompiledDependencyEdge>,
+) {
+    if vector_edges.is_empty() {
+        return;
+    }
+    let explicit_pairs: HashSet<(String, i64, String, String, i64, String)> = resolved_edges
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.resolution_source,
+                EdgeResolutionSource::ExactAlias
+                    | EdgeResolutionSource::NormalizedAlias
+                    | EdgeResolutionSource::LlmCompiled
+            )
+        })
+        .map(|e| {
+            (
+                e.source_book.clone(),
+                e.source_uid,
+                e.source_unit_id.clone(),
+                e.target_book.clone(),
+                e.target_uid,
+                e.target_unit_id.clone(),
+            )
+        })
+        .collect();
+    for edge in vector_edges {
+        let shadowed_entry_level = explicit_pairs.contains(&(
+            edge.source_book.clone(),
+            edge.source_uid,
+            edge.source_unit_id.clone(),
+            edge.target_book.clone(),
+            edge.target_uid,
+            String::new(),
+        ));
+        let shadowed_exact_unit = !edge.target_unit_id.is_empty()
+            && explicit_pairs.contains(&(
+                edge.source_book.clone(),
+                edge.source_uid,
+                edge.source_unit_id.clone(),
+                edge.target_book.clone(),
+                edge.target_uid,
+                edge.target_unit_id.clone(),
+            ));
+        if !shadowed_entry_level && !shadowed_exact_unit {
+            resolved_edges.push(edge);
+        }
+    }
+}
+
+fn extend_vector_candidate_edges_without_shadowing_explicit(
+    resolved_edges: &mut Vec<CandidateCompiledEdge>,
+    vector_edges: Vec<CompiledDependencyEdge>,
+) {
+    if vector_edges.is_empty() {
+        return;
+    }
+    let explicit_pairs: HashSet<(String, i64, String, String, i64, String)> = resolved_edges
+        .iter()
+        .map(|c| &c.edge)
+        .filter(|e| {
+            matches!(
+                e.resolution_source,
+                EdgeResolutionSource::ExactAlias
+                    | EdgeResolutionSource::NormalizedAlias
+                    | EdgeResolutionSource::LlmCompiled
+            )
+        })
+        .map(|e| {
+            (
+                e.source_book.clone(),
+                e.source_uid,
+                e.source_unit_id.clone(),
+                e.target_book.clone(),
+                e.target_uid,
+                e.target_unit_id.clone(),
+            )
+        })
+        .collect();
+    for edge in vector_edges {
+        let shadowed_entry_level = explicit_pairs.contains(&(
+            edge.source_book.clone(),
+            edge.source_uid,
+            edge.source_unit_id.clone(),
+            edge.target_book.clone(),
+            edge.target_uid,
+            String::new(),
+        ));
+        let shadowed_exact_unit = !edge.target_unit_id.is_empty()
+            && explicit_pairs.contains(&(
+                edge.source_book.clone(),
+                edge.source_uid,
+                edge.source_unit_id.clone(),
+                edge.target_book.clone(),
+                edge.target_uid,
+                edge.target_unit_id.clone(),
+            ));
+        if !shadowed_entry_level && !shadowed_exact_unit {
+            resolved_edges.push(CandidateCompiledEdge::local(edge));
+        }
+    }
+}
+
+#[cfg(test)]
 fn deduplicate_and_sort_edges(edges: Vec<CompiledDependencyEdge>) -> Vec<CompiledDependencyEdge> {
+    let candidates: Vec<CandidateCompiledEdge> = edges
+        .into_iter()
+        .map(CandidateCompiledEdge::from_edge)
+        .collect();
+    deduplicate_and_sort_candidate_edges(candidates)
+}
+
+fn deduplicate_and_sort_candidate_edges(
+    edges: Vec<CandidateCompiledEdge>,
+) -> Vec<CompiledDependencyEdge> {
     type EdgeKey = (String, i64, String, String, i64, String);
-    let mut map = HashMap::<EdgeKey, CompiledDependencyEdge>::new();
-    for edge in edges {
+    let mut map = HashMap::<EdgeKey, EdgeKeySlot>::new();
+    for candidate in edges {
+        let edge = &candidate.edge;
         if edge.source_book.is_empty()
             || edge.target_book.is_empty()
             || !edge.confidence.is_finite()
@@ -7471,15 +8310,13 @@ fn deduplicate_and_sort_edges(edges: Vec<CompiledDependencyEdge>) -> Vec<Compile
             edge.target_uid,
             edge.target_unit_id.clone(),
         );
-        map.entry(key)
-            .and_modify(|existing| {
-                if should_replace_compiled_edge(existing, &edge) {
-                    *existing = edge.clone();
-                }
-            })
-            .or_insert(edge);
+        map.entry(key).or_default().insert(candidate);
     }
-    let mut out: Vec<CompiledDependencyEdge> = map.into_values().collect();
+    let mut out: Vec<CompiledDependencyEdge> = map
+        .into_values()
+        .filter_map(EdgeKeySlot::finalize)
+        .map(|c| c.edge)
+        .collect();
     out.sort_by(|a, b| {
         b.confidence
             .total_cmp(&a.confidence)
@@ -10276,6 +11113,152 @@ mod incremental_tests {
     }
 
     #[tokio::test]
+    async fn world_compiler_remote_embeddings_bind_index_and_query_to_one_profile() {
+        use crate::services::embedding_service::EmbeddingService;
+        use crate::services::world_compiler_service::planner::PlannedWorldContextRequest;
+        use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+        use tt_domain::models::settings::WorldCompilerEmbeddingSource::{
+            Local, Remote as RemoteSource,
+        };
+        use tt_domain::models::{settings::WorldCompilerApi, world_info::WorldBookScope};
+        use tt_ports::repositories::vector_repository::{
+            RemoteEmbeddingBatch, RemoteEmbeddingCatalog, RemoteEmbeddingProtocol,
+            RemoteEmbeddingRepository, RemoteEmbeddingRequest,
+        };
+
+        #[derive(Default)]
+        struct Remote(Mutex<Vec<bool>>);
+        #[async_trait]
+        impl RemoteEmbeddingRepository for Remote {
+            async fn embed(
+                &self,
+                req: RemoteEmbeddingRequest,
+            ) -> Result<RemoteEmbeddingBatch, DomainError> {
+                let RemoteEmbeddingProtocol::OpenAi {
+                    model,
+                    base_url,
+                    api_key,
+                    user_configured_endpoint,
+                    ..
+                } = req.protocol
+                else {
+                    panic!("expected OpenAI-compatible transport");
+                };
+                assert!(user_configured_endpoint);
+                assert_eq!(base_url, "https://side.example/custom/v1");
+                assert_eq!(api_key, "scoped-key");
+                assert_eq!(model, "embed-model");
+                self.0.lock().await.push(req.is_query);
+                Ok(RemoteEmbeddingBatch {
+                    embeddings: vec![vec![3.0, 4.0]; req.texts.len()],
+                    reported_model: None,
+                })
+            }
+            async fn list_models(
+                &self,
+                _: RemoteEmbeddingCatalog,
+            ) -> Result<Vec<serde_json::Value>, DomainError> {
+                unreachable!()
+            }
+        }
+
+        let api = WorldCompilerApi {
+            model: "chat-model".into(),
+            embedding_model: Some("embed-model".into()),
+            base_url: "https://side.example/custom/v1".into(),
+            secret_id: "side-id".into(),
+        };
+        let remote = Arc::new(Remote::default());
+        let local = Arc::new(ConfigurableLocalEmbedder::new(2));
+        let embeddings = Arc::new(EmbeddingService::new(
+            remote.clone(),
+            local.clone(),
+            Arc::new(crate::test_support::TestSecretRepository::with_entries(&[
+                (&api.secret_slot(), Some("side-id"), "scoped-key"),
+            ])),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        ));
+        let book = "港口记录";
+        let wi = Arc::new(CountingWorldInfoRepo::default());
+        wi.put_book(
+            book,
+            1,
+            vec![make_test_entry(
+                book,
+                1,
+                "海雾灯塔",
+                &["海雾灯塔"],
+                "海雾灯塔位于北面的岬角。",
+                false,
+            )],
+        )
+        .await;
+        let vectors = Arc::new(CountingVectorRepo::default());
+        let service =
+            WorldCompilerService::new(wi, Arc::new(CountingMemoryCompilerRepo::default()))
+                .with_vector_recall(vectors.clone(), embeddings);
+        let scoped = service.for_embedding_source(RemoteSource, Some(&api), false);
+        scoped
+            .compile_books(&[book.to_owned()], &CompileBooksOptions::default(), None)
+            .await
+            .unwrap();
+        let request = PlannedWorldContextRequest {
+            scoped_books: vec![(WorldBookScope::Character, book.into())],
+            user_input: "前往海雾灯塔。".into(),
+            token_budget: 3000,
+            ..Default::default()
+        };
+        scoped.plan_world_context(&request, None).await.unwrap();
+        let calls = remote.0.lock().await.clone();
+        assert!(calls.contains(&false) && calls.contains(&true), "{calls:?}");
+        assert_eq!(local.embed_calls.load(Ordering::SeqCst), 0);
+        let profile = scoped.embedding_context(Default::default()).profile;
+        assert!(
+            vectors
+                .stores
+                .lock()
+                .await
+                .keys()
+                .any(|(_, _, p)| p == &profile)
+        );
+        assert_ne!(
+            profile,
+            service.embedding_context(Default::default()).profile
+        );
+        let mut other = api.clone();
+        other.base_url = "https://different.example/v1".into();
+        assert_ne!(
+            profile,
+            service
+                .for_embedding_source(RemoteSource, Some(&other), false)
+                .embedding_context(Default::default())
+                .profile
+        );
+        let mut missing_model = api.clone();
+        missing_model.embedding_model = None;
+        for (route, preview) in [
+            (Some(&api), true),
+            (None, false),
+            (Some(&missing_model), false),
+        ] {
+            let inactive = service.for_embedding_source(Default::default(), route, preview);
+            let result = inactive.plan_world_context(&request, None).await.unwrap();
+            assert!(result.brief.text.contains("海雾灯塔"));
+            assert!(result.trace.background_vector_sync_queued.is_empty());
+        }
+        assert_eq!(local.embed_calls.load(Ordering::SeqCst), 0);
+        let on_device = service.for_embedding_source(Local, Some(&api), false);
+        on_device.plan_world_context(&request, None).await.unwrap();
+        let before = local.embed_calls.load(Ordering::SeqCst);
+        assert!(before > 0);
+        let queued = on_device.clone();
+        service.invalidate_embedding_route();
+        queued.plan_world_context(&request, None).await.unwrap();
+        assert_eq!(local.embed_calls.load(Ordering::SeqCst), before);
+        assert_eq!(*remote.0.lock().await, calls);
+    }
+
+    #[tokio::test]
     async fn automatic_incremental_unit_vector_sync_covers_cold_warm_edit_model_switch_and_degradation()
      {
         use super::{compute_unit_vector_hash, unit_vector_collection_id};
@@ -11449,6 +12432,9 @@ mod incremental_tests {
                 polarity: None,
                 activation_confidence: None,
                 activation_condition: Some("  满月之夜  ".to_string()),
+                polarity_valid: false,
+                activation_confidence_provided: false,
+                activation_condition_provided: true,
             },
             super::LlmExtractedDependency {
                 target_raw: "旧式契约".to_string(),
@@ -11459,6 +12445,9 @@ mod incremental_tests {
                 polarity: Some("negated".to_string()),
                 activation_confidence: None,
                 activation_condition: None,
+                polarity_valid: true,
+                activation_confidence_provided: false,
+                activation_condition_provided: false,
             },
             super::LlmExtractedDependency {
                 target_raw: "旧式契约".to_string(),
@@ -11469,6 +12458,9 @@ mod incremental_tests {
                 polarity: Some("uncertain".to_string()),
                 activation_confidence: Some(1.5),
                 activation_condition: Some("除非持钥者许可".to_string()),
+                polarity_valid: true,
+                activation_confidence_provided: true,
+                activation_condition_provided: true,
             },
         ];
 
@@ -11503,5 +12495,2658 @@ mod incremental_tests {
         assert_eq!(e_unc.polarity, DependencyPolarity::Uncertain);
         assert!((e_unc.activation_confidence - 1.0).abs() < 1e-5);
         assert_eq!(e_unc.activation_condition, "除非持钥者许可");
+    }
+
+    #[test]
+    fn compiler_llm_request_includes_vnext13_dependency_schema_and_rules() {
+        let entry = make_test_entry(
+            "BookSchema",
+            1,
+            "银匕",
+            &["银匕"],
+            "将鲜血滴入银匕凹槽时不会触发暗影仪式而是会触发血月之誓。旧式契约已废止。",
+            false,
+        );
+        let bundle = tt_domain::models::world_info::compiler::compile_entry_locally(
+            &entry,
+            1_700_000_000_000,
+        );
+
+        let req_first =
+            super::build_compiler_llm_request(&entry, &bundle.entry, &bundle.units, 0, 2);
+        let req_cont =
+            super::build_compiler_llm_request(&entry, &bundle.entry, &bundle.units, 1, 2);
+
+        assert!(req_first.system_prompt.contains("\"core_card\""));
+        assert!(!req_cont.system_prompt.contains("\"core_card\""));
+
+        for req in [&req_first, &req_cont] {
+            assert!(req.system_prompt.contains("source_unit_id"));
+            assert!(req.system_prompt.contains("target_unit_id"));
+            assert!(req.system_prompt.contains("polarity"));
+            assert!(req.system_prompt.contains("activation_confidence"));
+            assert!(req.system_prompt.contains("activation_condition"));
+            assert!(req.system_prompt.contains("deprecated_or_superseded"));
+            assert!(req.system_prompt.contains("不会触发A而是会触发B"));
+            assert!(req.system_prompt.contains("将鲜血滴入银匕凹槽时"));
+            assert!(req.system_prompt.contains("unconditional"));
+        }
+    }
+
+    #[test]
+    fn merge_llm_enrichment_parses_vnext13_dependency_semantics_nulls_and_legacy_fallback() {
+        let entry = make_test_entry(
+            "BookMerge",
+            10,
+            "银匕规则",
+            &["银匕"],
+            &"银匕仪式与血月规则的详细说明文本。".repeat(30),
+            false,
+        );
+        let mut bundle = tt_domain::models::world_info::compiler::compile_entry_locally(
+            &entry,
+            1_700_000_000_000,
+        );
+        let unit_id = bundle.units[0].unit_id.clone();
+        let allowed: HashSet<String> = [unit_id.clone()].into_iter().collect();
+
+        // Includes explicit JSON `null`s, sentinel unconditional strings ("无"), negated
+        // contrast edge with over-high activation_confidence (must be capped <=0.15),
+        // deprecated_or_superseded edge, and a legacy mock dependency omitting new fields.
+        let raw_json = serde_json::json!({
+            "core_card": "银匕仪式核心规则",
+            "disambiguation_hints": ["银匕", "血月"],
+            "aliases": null,
+            "units": [{
+                "unit_id": unit_id,
+                "title": "银匕仪式",
+                "compact_text": "银匕触发血月之誓而非暗影仪式"
+            }],
+            "triples": null,
+            "dependencies": [
+                {
+                    "target": "暗影仪式",
+                    "source_unit_id": unit_id,
+                    "target_unit_id": null,
+                    "relation": "triggers",
+                    "polarity": "negated",
+                    "confidence": 0.92,
+                    "activation_confidence": 0.95,
+                    "activation_condition": null
+                },
+                {
+                    "target": "血月之誓",
+                    "source_unit_id": unit_id,
+                    "target_unit_id": "BookMerge#2#u01",
+                    "relation": "triggers",
+                    "polarity": "positive",
+                    "confidence": 0.91,
+                    "activation_confidence": 0.90,
+                    "activation_condition": "  将鲜血滴入\n银匕凹槽时  "
+                },
+                {
+                    "target": "旧式血契",
+                    "source_unit_id": unit_id,
+                    "target_unit_id": "",
+                    "relation": "supersedes",
+                    "confidence": 0.88,
+                    "activation_condition": "无"
+                },
+                {
+                    "target": "血月圣殿",
+                    "relation": "references",
+                    "confidence": 0.86
+                }
+            ]
+        });
+
+        let parsed: super::LlmCompileOutput =
+            serde_json::from_value(raw_json).expect("vNext.13 + null + legacy JSON parses");
+        let mut extras = super::LlmSemanticExtras::default();
+        let applied = super::merge_llm_enrichment(
+            &entry,
+            &mut bundle,
+            &mut extras,
+            parsed,
+            true,
+            &allowed,
+            Some(unit_id.as_str()),
+        );
+        assert!(applied);
+
+        assert_eq!(extras.dependencies.len(), 4);
+
+        let neg = &extras.dependencies[0];
+        assert_eq!(neg.target_raw, "暗影仪式");
+        assert_eq!(neg.polarity.as_deref(), Some("negated"));
+        assert!(neg.polarity_valid);
+        assert!(neg.activation_confidence_provided);
+        assert!(!neg.activation_condition_provided);
+        assert!(neg.activation_confidence.unwrap() <= 0.15);
+        assert!(neg.target_unit_id.is_empty());
+        assert!(neg.activation_condition.is_none());
+
+        let pos = &extras.dependencies[1];
+        assert_eq!(pos.target_raw, "血月之誓");
+        assert_eq!(pos.polarity.as_deref(), Some("positive"));
+        assert!(pos.polarity_valid);
+        assert!(pos.activation_confidence_provided);
+        assert!(pos.activation_condition_provided);
+        assert_eq!(pos.target_unit_id, "BookMerge#2#u01");
+        assert_eq!(
+            pos.activation_condition.as_deref(),
+            Some("将鲜血滴入 银匕凹槽时")
+        );
+
+        let dep_old = &extras.dependencies[2];
+        assert_eq!(dep_old.target_raw, "旧式血契");
+        assert_eq!(dep_old.relation, DependencyRelation::Supersedes);
+        assert_eq!(
+            dep_old.polarity.as_deref(),
+            Some("deprecated_or_superseded")
+        );
+        assert!(dep_old.polarity_valid);
+        assert!(!dep_old.activation_confidence_provided);
+        assert!(dep_old.activation_condition_provided);
+        assert!(dep_old.activation_confidence.unwrap() <= 0.15);
+        assert!(
+            dep_old.activation_condition.is_none(),
+            "sentinel '无' must sanitize to unconditional empty condition"
+        );
+
+        let legacy = &extras.dependencies[3];
+        assert_eq!(legacy.target_raw, "血月圣殿");
+        assert_eq!(legacy.source_unit_id, unit_id);
+        assert_eq!(legacy.polarity.as_deref(), Some("positive"));
+        assert!(!legacy.polarity_valid);
+        assert!(!legacy.activation_confidence_provided);
+        assert!(!legacy.activation_condition_provided);
+        assert!((legacy.activation_confidence.unwrap() - 0.92).abs() < 1e-5);
+        assert!(legacy.activation_condition.is_none());
+    }
+
+    type InlineMockLlmHandler = dyn Fn(
+            &super::super::CompilerLlmRequest,
+        ) -> Result<super::super::CompilerLlmResponse, crate::errors::ApplicationError>
+        + Send
+        + Sync;
+
+    struct InlineMockCompilerLlm {
+        calls: AtomicUsize,
+        gate: Option<Arc<tokio::sync::Notify>>,
+        entered: Option<Arc<tokio::sync::Notify>>,
+        fail_always: bool,
+        handler: Arc<InlineMockLlmHandler>,
+    }
+
+    #[async_trait]
+    impl super::super::WorldCompilerLlmClient for InlineMockCompilerLlm {
+        async fn complete(
+            &self,
+            request: super::super::CompilerLlmRequest,
+        ) -> Result<super::super::CompilerLlmResponse, crate::errors::ApplicationError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(entered) = &self.entered {
+                entered.notify_one();
+            }
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            if self.fail_always {
+                return Err(crate::errors::ApplicationError::Transient(
+                    "mock llm failure".to_string(),
+                ));
+            }
+            (self.handler)(&request)
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_compiled_edge_overrides_local_heuristic_edge_and_freshness_prevents_redundant_llm_calls()
+     {
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let book = "离线LLM语义升级书";
+
+        let target_a = make_test_entry(
+            book,
+            1,
+            "暗影仪式",
+            &["暗影仪式"],
+            "暗影仪式是旧纪元的禁忌术式。",
+            false,
+        );
+        let target_b = make_test_entry(
+            book,
+            2,
+            "血月之誓",
+            &["血月之誓"],
+            "血月之誓在满月鲜血献祭时激活。",
+            false,
+        );
+        let long_source_text = format!(
+            "银匕本身铭刻着古老契约：注意它绝不会触发【暗影仪式】而是会在将鲜血滴入银匕凹槽时唤醒【血月之誓】。\n{}",
+            "关于银匕的锻造细节、守望团传承与秘银纹路记录在教会档案库中，供守夜人查阅。".repeat(16)
+        );
+        let source = make_test_entry(book, 3, "银匕", &["银匕"], &long_source_text, false);
+        assert!(source.token_count > super::LLM_UPGRADE_TOKEN_THRESHOLD);
+
+        wi_repo
+            .put_book(book, 1, vec![target_a, target_b, source])
+            .await;
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+        // Step 1: Local-only compile stores `LocalHeuristic`.
+        service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("local compile succeeds");
+        let after_local = compiler_repo
+            .list_compiled_entries(&[book.to_string()])
+            .await
+            .unwrap();
+        let src_local = after_local.iter().find(|r| r.uid == 3).unwrap();
+        assert_eq!(
+            src_local.compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LocalHeuristic
+        );
+
+        // Step 2: Upgrade compile with LLM upgrades `LocalHeuristic` -> `LlmCompiled` and
+        // persists LLM-authoritative negated + conditional edges over local heuristic edges.
+        let llm = Arc::new(InlineMockCompilerLlm {
+            calls: AtomicUsize::new(0),
+            gate: None,
+            entered: None,
+            fail_always: false,
+            handler: Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let resp = serde_json::json!({
+                    "core_card": "银匕通过鲜血激活血月之誓，不触发暗影仪式。",
+                    "disambiguation_hints": ["银匕", "血月之誓"],
+                    "units": [{
+                        "unit_id": unit_id,
+                        "title": "银匕 · 触发规则",
+                        "compact_text": "滴血入槽触发血月之誓，不触发暗影仪式。"
+                    }],
+                    "triples": [],
+                    "dependencies": [
+                        {
+                            "target": "暗影仪式",
+                            "source_unit_id": unit_id,
+                            "target_unit_id": "",
+                            "relation": "triggers",
+                            "polarity": "negated",
+                            "confidence": 0.90,
+                            "activation_confidence": 0.05,
+                            "activation_condition": ""
+                        },
+                        {
+                            "target": "血月之誓",
+                            "source_unit_id": unit_id,
+                            "target_unit_id": "",
+                            "relation": "triggers",
+                            "polarity": "positive",
+                            "confidence": 0.90,
+                            "activation_confidence": 0.91,
+                            "activation_condition": "将鲜血滴入银匕凹槽时"
+                        }
+                    ]
+                });
+                Ok(super::super::CompilerLlmResponse {
+                    text: resp.to_string(),
+                    prompt_tokens: 180,
+                    completion_tokens: 90,
+                })
+            }),
+        });
+
+        let upgrade_report = service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(llm.as_ref()),
+            )
+            .await
+            .expect("LLM upgrade compile succeeds");
+        assert_eq!(upgrade_report.entries_compiled_llm, 1);
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+        let after_llm = compiler_repo
+            .list_compiled_entries(&[book.to_string()])
+            .await
+            .unwrap();
+        let src_llm = after_llm.iter().find(|r| r.uid == 3).unwrap();
+        assert_eq!(
+            src_llm.compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LlmCompiled
+        );
+
+        let deps = compiler_repo
+            .list_compiled_dependencies(&[book.to_string()])
+            .await
+            .unwrap();
+        let edge_a = deps
+            .iter()
+            .find(|e| e.source_uid == 3 && e.target_uid == 1)
+            .expect("edge to 暗影仪式 present");
+        assert_eq!(edge_a.resolution_source, EdgeResolutionSource::LlmCompiled);
+        assert_eq!(edge_a.polarity, DependencyPolarity::Negated);
+        assert!(edge_a.activation_confidence <= 0.15);
+
+        let edge_b = deps
+            .iter()
+            .find(|e| e.source_uid == 3 && e.target_uid == 2)
+            .expect("edge to 血月之誓 present");
+        assert_eq!(edge_b.resolution_source, EdgeResolutionSource::LlmCompiled);
+        assert_eq!(edge_b.polarity, DependencyPolarity::Positive);
+        assert_eq!(edge_b.activation_condition, "将鲜血滴入银匕凹槽时");
+
+        // Step 3: Subsequent compile with unchanged content treats `LlmCompiled` as fresh
+        // (zero redundant LLM calls!).
+        let repeat_report = service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(llm.as_ref()),
+            )
+            .await
+            .expect("repeat compile succeeds");
+        assert_eq!(repeat_report.entries_compiled_llm, 0);
+        assert_eq!(repeat_report.entries_skipped_cached, 3);
+        assert_eq!(
+            llm.calls.load(Ordering::SeqCst),
+            1,
+            "unchanged LlmCompiled entry must incur zero redundant LLM calls"
+        );
+    }
+
+    #[test]
+    fn background_llm_compile_queue_skips_gracefully_without_tokio_runtime() {
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let service = WorldCompilerService::new(wi_repo, compiler_repo);
+
+        let llm: Arc<dyn super::super::WorldCompilerLlmClient> = Arc::new(InlineMockCompilerLlm {
+            calls: AtomicUsize::new(0),
+            gate: None,
+            entered: None,
+            fail_always: false,
+            handler: Arc::new(|_| unreachable!("must not execute without tokio runtime")),
+        });
+
+        let mut diags = Vec::new();
+        let queued = service.schedule_background_llm_compile(
+            &["NoRuntimeBook".to_string()],
+            tt_ports::repositories::vector_repository::LocalEmbeddingModel::default(),
+            llm,
+            &mut diags,
+        );
+        assert!(queued.is_empty());
+        assert!(
+            diags
+                .iter()
+                .any(|d| d == "background_llm_compile_skipped: no_tokio_runtime"),
+            "expected no_tokio_runtime diagnostic, got {diags:?}"
+        );
+        assert!(
+            !service.has_in_flight_background_llm_compile(),
+            "RAII guard must release in-flight slot immediately when no runtime exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_llm_compile_queue_dedups_upgrades_releases_guard_and_preserves_model_ownership()
+     {
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let book = "后台LLM升级队列书";
+
+        let long_entry = make_test_entry(
+            book,
+            1,
+            "星环档案",
+            &["星环"],
+            &"星环观测塔记录着历代星象异变与守望团行动准则，详情保存在地底石室中。".repeat(20),
+            false,
+        );
+        assert!(long_entry.token_count > super::LLM_UPGRADE_TOKEN_THRESHOLD);
+        wi_repo.put_book(book, 1, vec![long_entry]).await;
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+        let local_model = tt_ports::repositories::vector_repository::LocalEmbeddingModel::default();
+
+        // Seed foreground model ownership before scheduling background LLM compile.
+        let claimed = service
+            .claim_foreground_embedding_model_for_books(&[book.to_string()], local_model)
+            .await;
+        assert!(claimed.contains_key(book));
+        let ownership_before = service.latest_model_ownership_snapshot(book);
+        assert!(ownership_before.is_some());
+
+        // Pre-compile locally first.
+        service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let llm_impl = Arc::new(InlineMockCompilerLlm {
+            calls: AtomicUsize::new(0),
+            gate: Some(Arc::clone(&gate)),
+            entered: Some(Arc::clone(&entered)),
+            fail_always: false,
+            handler: Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "星环观测塔核心摘要",
+                        "units": [{
+                            "unit_id": unit_id,
+                            "title": "星环观测塔",
+                            "compact_text": "记录星象异变与守望团准则。"
+                        }],
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 100,
+                    completion_tokens: 40,
+                })
+            }),
+        });
+        let llm: Arc<dyn super::super::WorldCompilerLlmClient> = llm_impl.clone();
+
+        let mut diags1 = Vec::new();
+        let q1 = service.schedule_background_llm_compile(
+            &[book.to_string(), format!(" {book} ")],
+            local_model,
+            Arc::clone(&llm),
+            &mut diags1,
+        );
+        assert_eq!(q1, vec![book.to_string()]);
+        assert!(service.has_in_flight_background_llm_compile());
+
+        // Wait until the background task actually enters the LLM call.
+        entered.notified().await;
+
+        // Second concurrent call for the same book must deduplicate without spawning!
+        let mut diags2 = Vec::new();
+        let q2 = service.schedule_background_llm_compile(
+            &[book.to_string()],
+            local_model,
+            Arc::clone(&llm),
+            &mut diags2,
+        );
+        assert!(q2.is_empty());
+
+        // Release gate and wait for background task completion.
+        gate.notify_one();
+        for _ in 0..100 {
+            if !service.has_in_flight_background_llm_compile() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!service.has_in_flight_background_llm_compile());
+        assert_eq!(llm_impl.calls.load(Ordering::SeqCst), 1);
+
+        // Verify entry upgraded to `LlmCompiled` and model ownership was NEVER disturbed.
+        let entries = compiler_repo
+            .list_compiled_entries(&[book.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            entries[0].compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LlmCompiled
+        );
+        assert_eq!(
+            service.latest_model_ownership_snapshot(book),
+            ownership_before,
+            "background LLM compile must never disturb latest_model_ownership_by_book"
+        );
+
+        // Verify RAII guard also cleans up when a failing LLM runs on another book.
+        let err_book = "后台LLM失败清理书";
+        let err_entry = make_test_entry(
+            err_book,
+            9,
+            "失败清理条",
+            &["失败清理"],
+            &"用于验证后台离线编译失败后 RAII 守卫立即释放队列占用的长条目文本。".repeat(20),
+            false,
+        );
+        wi_repo.put_book(err_book, 1, vec![err_entry]).await;
+        let failing_llm: Arc<dyn super::super::WorldCompilerLlmClient> =
+            Arc::new(InlineMockCompilerLlm {
+                calls: AtomicUsize::new(0),
+                gate: None,
+                entered: None,
+                fail_always: true,
+                handler: Arc::new(|_| unreachable!()),
+            });
+        let mut diags3 = Vec::new();
+        let q3 = service.schedule_background_llm_compile(
+            &[err_book.to_string()],
+            local_model,
+            failing_llm,
+            &mut diags3,
+        );
+        assert_eq!(q3, vec![err_book.to_string()]);
+        for _ in 0..100 {
+            if !service.has_in_flight_background_llm_compile() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !service.has_in_flight_background_llm_compile(),
+            "RAII guard must release in-flight book after LLM failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_llm_missing_or_invalid_semantics_never_overwrite_local_conditional_or_suppressed_edges()
+     {
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let book = "LLM缺失或非法语义保护书";
+
+        let target_eclipse = make_test_entry(
+            book,
+            1,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "月蚀仪式是满月时降临的禁术。",
+            false,
+        );
+        let target_shadow = make_test_entry(
+            book,
+            2,
+            "暗影仪式",
+            &["暗影仪式"],
+            "暗影仪式已被教会列为禁忌。",
+            false,
+        );
+        let target_abyss = make_test_entry(
+            book,
+            3,
+            "星渊法阵",
+            &["星渊法阵"],
+            "星渊法阵用于远古星象占卜。",
+            false,
+        );
+        let target_blood = make_test_entry(
+            book,
+            4,
+            "血月仪式",
+            &["血月仪式"],
+            "血月仪式需在红月升起时主持。",
+            false,
+        );
+
+        // Source 10: tests invalid `"unknown"` polarity on conditional, negated, and LLM-only edges.
+        let src_unknown_text = format!(
+            "银月短刃铭刻着誓约：只有在满月之夜才会触发【月蚀仪式】；并且它绝不会触发【暗影仪式】。\n{}",
+            "这把短刃由守望团历代锻造师以秘银与星辉石反复淬炼而成，收藏于银钟塔秘库中。".repeat(18)
+        );
+        let src_unknown = make_test_entry(
+            book,
+            10,
+            "银月短刃",
+            &["银月短刃"],
+            &src_unknown_text,
+            false,
+        );
+        assert!(src_unknown.token_count > super::LLM_UPGRADE_TOKEN_THRESHOLD);
+
+        // Source 11: tests omitted `activation_condition` and JSON `null` `activation_condition`
+        // against local conditional and local negated edges.
+        let src_missing_cond_text = format!(
+            "苍白圣杯的铭文记载：只有在满月之夜才会触发【月蚀仪式】；只有献上红月结晶时才会触发【血月仪式】；它绝不会触发【暗影仪式】。\n{}",
+            "圣杯由古教廷仪轨师打造，平时封存于钟楼地下密室，供守夜人长老团保管与考证。".repeat(18)
+        );
+        let src_missing_cond = make_test_entry(
+            book,
+            11,
+            "苍白圣杯",
+            &["苍白圣杯"],
+            &src_missing_cond_text,
+            false,
+        );
+        assert!(src_missing_cond.token_count > super::LLM_UPGRADE_TOKEN_THRESHOLD);
+
+        // Source 12: verifies explicit valid `polarity: "positive"` + explicit `activation_condition: ""`
+        // still retains authoritative override over a local conditional edge.
+        let src_explicit_text = format!(
+            "白昼权杖铭文称：只有在满月之夜才会触发【月蚀仪式】。\n{}",
+            "权杖的镶嵌宝石记录着古代太阳神殿的历法与祭祀序列，供高阶司祭研究使用。".repeat(18)
+        );
+        let src_explicit = make_test_entry(
+            book,
+            12,
+            "白昼权杖",
+            &["白昼权杖"],
+            &src_explicit_text,
+            false,
+        );
+        assert!(src_explicit.token_count > super::LLM_UPGRADE_TOKEN_THRESHOLD);
+
+        wi_repo
+            .put_book(
+                book,
+                1,
+                vec![
+                    target_eclipse,
+                    target_shadow,
+                    target_abyss,
+                    target_blood,
+                    src_unknown,
+                    src_missing_cond,
+                    src_explicit,
+                ],
+            )
+            .await;
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+        let llm = InlineMockCompilerLlm {
+            calls: AtomicUsize::new(0),
+            gate: None,
+            entered: None,
+            fail_always: false,
+            handler: Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let uid = parsed["uid"].as_i64().unwrap_or(0);
+                let resp = match uid {
+                    10 => serde_json::json!({
+                        "core_card": "银月短刃触发规则摘要",
+                        "units": [{ "unit_id": unit_id, "title": "银月短刃" }],
+                        "dependencies": [
+                            {
+                                "target": "月蚀仪式",
+                                "relation": "triggers",
+                                "confidence": 0.95,
+                                "polarity": "unknown"
+                            },
+                            {
+                                "target": "暗影仪式",
+                                "relation": "triggers",
+                                "confidence": 0.95,
+                                "polarity": "unknown"
+                            },
+                            {
+                                "target": "星渊法阵",
+                                "relation": "triggers",
+                                "confidence": 0.95,
+                                "polarity": "unknown",
+                                "activation_confidence": 0.95
+                            }
+                        ]
+                    }),
+                    11 => serde_json::json!({
+                        "core_card": "苍白圣杯触发规则摘要",
+                        "units": [{ "unit_id": unit_id, "title": "苍白圣杯" }],
+                        "dependencies": [
+                            {
+                                "target": "月蚀仪式",
+                                "relation": "triggers",
+                                "confidence": 0.95,
+                                "polarity": "positive"
+                            },
+                            {
+                                "target": "血月仪式",
+                                "relation": "triggers",
+                                "confidence": 0.95,
+                                "polarity": "positive",
+                                "activation_condition": null
+                            },
+                            {
+                                "target": "暗影仪式",
+                                "relation": "triggers",
+                                "confidence": 0.95,
+                                "polarity": "positive",
+                                "activation_condition": null
+                            }
+                        ]
+                    }),
+                    12 => serde_json::json!({
+                        "core_card": "白昼权杖无条件触发月蚀仪式",
+                        "units": [{ "unit_id": unit_id, "title": "白昼权杖" }],
+                        "dependencies": [
+                            {
+                                "target": "月蚀仪式",
+                                "relation": "triggers",
+                                "confidence": 0.95,
+                                "polarity": "positive",
+                                "activation_confidence": 0.94,
+                                "activation_condition": ""
+                            }
+                        ]
+                    }),
+                    _ => unreachable!("unexpected uid {uid}"),
+                };
+                Ok(super::super::CompilerLlmResponse {
+                    text: resp.to_string(),
+                    prompt_tokens: 120,
+                    completion_tokens: 60,
+                })
+            }),
+        };
+
+        let report = service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(&llm),
+            )
+            .await
+            .expect("compile with LLM succeeds");
+        assert_eq!(report.entries_compiled_llm, 3);
+
+        let deps = compiler_repo
+            .list_compiled_dependencies(&[book.to_string()])
+            .await
+            .unwrap();
+
+        // Source 10 -> 月蚀仪式: unrecognized `"unknown"` polarity must degrade to Uncertain (<= 0.58),
+        // preserve local `"只有在满月之夜"` condition, and NEVER be auto-expandable!
+        let e10_eclipse = deps
+            .iter()
+            .find(|e| e.source_uid == 10 && e.target_uid == 1)
+            .expect("edge 10 -> 月蚀仪式 present");
+        assert_eq!(e10_eclipse.polarity, DependencyPolarity::Uncertain);
+        assert!(
+            e10_eclipse.activation_confidence <= super::LLM_UNCERTAIN_ACTIVATION_CONFIDENCE + 1e-5
+        );
+        assert!(
+            e10_eclipse.activation_condition.contains("满月之夜"),
+            "local condition must be preserved: {e10_eclipse:?}"
+        );
+        assert!(!e10_eclipse.is_auto_expandable_in_closure());
+
+        // Source 10 -> 暗影仪式: local Negated edge must NEVER be unsuppressed by `"unknown"` polarity.
+        let e10_shadow = deps
+            .iter()
+            .find(|e| e.source_uid == 10 && e.target_uid == 2)
+            .expect("edge 10 -> 暗影仪式 present");
+        assert_eq!(e10_shadow.polarity, DependencyPolarity::Negated);
+        assert!(e10_shadow.is_suppressed_in_closure());
+        assert!(!e10_shadow.is_auto_expandable_in_closure());
+
+        // Source 10 -> 星渊法阵 (no local edge): invalid `"unknown"` polarity must still become
+        // Uncertain with activation_confidence capped <= 0.58 and NEVER auto-expandable!
+        let e10_abyss = deps
+            .iter()
+            .find(|e| e.source_uid == 10 && e.target_uid == 3)
+            .expect("edge 10 -> 星渊法阵 present");
+        assert_eq!(e10_abyss.polarity, DependencyPolarity::Uncertain);
+        assert!(
+            e10_abyss.activation_confidence <= super::LLM_UNCERTAIN_ACTIVATION_CONFIDENCE + 1e-5
+        );
+        assert!(!e10_abyss.is_auto_expandable_in_closure());
+
+        // Source 11 -> 月蚀仪式 (omitted activation_condition) & 血月仪式 (null activation_condition):
+        // local activation conditions MUST be preserved and NEVER flattened to auto-expandable!
+        let e11_eclipse = deps
+            .iter()
+            .find(|e| e.source_uid == 11 && e.target_uid == 1)
+            .expect("edge 11 -> 月蚀仪式 present");
+        assert!(
+            e11_eclipse.activation_condition.contains("满月之夜"),
+            "omitted activation_condition must preserve local condition: {e11_eclipse:?}"
+        );
+        assert!(!e11_eclipse.is_auto_expandable_in_closure());
+
+        let e11_blood = deps
+            .iter()
+            .find(|e| e.source_uid == 11 && e.target_uid == 4)
+            .expect("edge 11 -> 血月仪式 present");
+        assert!(
+            e11_blood.has_activation_condition(),
+            "null activation_condition must preserve local condition: {e11_blood:?}"
+        );
+        assert!(!e11_blood.is_auto_expandable_in_closure());
+
+        // Source 11 -> 暗影仪式: null activation_condition must NEVER unsuppress local Negated edge!
+        let e11_shadow = deps
+            .iter()
+            .find(|e| e.source_uid == 11 && e.target_uid == 2)
+            .expect("edge 11 -> 暗影仪式 present");
+        assert_eq!(e11_shadow.polarity, DependencyPolarity::Negated);
+        assert!(e11_shadow.is_suppressed_in_closure());
+        assert!(!e11_shadow.is_auto_expandable_in_closure());
+
+        // Source 12 -> 月蚀仪式: explicit valid `polarity: "positive"` + explicit `activation_condition: ""`
+        // still retains authoritative override as unconditional auto-expandable LlmCompiled edge.
+        let e12_eclipse = deps
+            .iter()
+            .find(|e| e.source_uid == 12 && e.target_uid == 1)
+            .expect("edge 12 -> 月蚀仪式 present");
+        assert_eq!(
+            e12_eclipse.resolution_source,
+            EdgeResolutionSource::LlmCompiled
+        );
+        assert_eq!(e12_eclipse.polarity, DependencyPolarity::Positive);
+        assert!(!e12_eclipse.has_activation_condition());
+        assert!(e12_eclipse.is_auto_expandable_in_closure());
+    }
+
+    #[tokio::test]
+    async fn incremental_rebuild_preserves_cached_llm_aliases_and_deps_when_body_loaded_for_cache_verification()
+     {
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let book = "缓存校验保留LLM别名与边书";
+
+        // Entry A (uid=1): long foreground entry compiled by LLM with an LLM-only alias ("星环密教")
+        // and an LLM-only dependency edge targeting Entry C ("秘银圣殿", NOT mentioned in A's prose).
+        // `extra_raw_json` ("direct" policy) keeps Entry A eligible for semantic graph while
+        // forcing Stage 3 to load Entry A's body for cache verification (`loaded_cached_entries`).
+        let entry_a_content = format!(
+            "苍穹议会是负责观测星轨与维持旧世界秩序的古老组织。\n{}",
+            "议会成员长年驻守在高原天文台，以星盘推演季节与潮汐变化，并向各地学派发布历法公告。"
+                .repeat(18)
+        );
+        let mut entry_a =
+            make_test_entry(book, 1, "苍穹议会", &["苍穹议会"], &entry_a_content, false);
+        entry_a.extra_raw_json = r#"{"world_compiler_policy":"direct"}"#.to_string();
+        assert!(entry_a.token_count > super::LLM_UPGRADE_TOKEN_THRESHOLD);
+
+        let entry_b = make_test_entry(
+            book,
+            2,
+            "白塔学徒",
+            &["白塔学徒"],
+            "白塔学徒负责抄录议会的日常观星记录。",
+            false,
+        );
+        let entry_c = make_test_entry(
+            book,
+            3,
+            "秘银圣殿",
+            &["秘银圣殿"],
+            "秘银圣殿位于雪山之巅，封存着失落的星辰典籍。",
+            false,
+        );
+
+        wi_repo
+            .put_book(
+                book,
+                1,
+                vec![entry_a.clone(), entry_b.clone(), entry_c.clone()],
+            )
+            .await;
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+        let llm = InlineMockCompilerLlm {
+            calls: AtomicUsize::new(0),
+            gate: None,
+            entered: None,
+            fail_always: false,
+            handler: Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let resp = serde_json::json!({
+                    "core_card": "苍穹议会（星环密教）观测星轨并关联秘银圣殿。",
+                    "disambiguation_hints": ["苍穹议会", "星环密教"],
+                    "aliases": ["星环密教"],
+                    "units": [{
+                        "unit_id": unit_id,
+                        "title": "苍穹议会 · 组织概览",
+                        "compact_text": "苍穹议会负责观星并秘密维护秘银圣殿。"
+                    }],
+                    "triples": [],
+                    "dependencies": [{
+                        "target": "秘银圣殿",
+                        "source_unit_id": unit_id,
+                        "relation": "requires",
+                        "polarity": "positive",
+                        "confidence": 0.91,
+                        "activation_confidence": 0.90,
+                        "activation_condition": ""
+                    }]
+                });
+                Ok(super::super::CompilerLlmResponse {
+                    text: resp.to_string(),
+                    prompt_tokens: 150,
+                    completion_tokens: 75,
+                })
+            }),
+        };
+
+        // Step 1: Initial compile upgrades Entry A via LLM and persists LLM alias + LLM edge.
+        let r1 = service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(&llm),
+            )
+            .await
+            .expect("initial LLM compile succeeds");
+        assert_eq!(r1.entries_compiled_llm, 1);
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+        let aliases_initial = compiler_repo
+            .list_compiled_entity_aliases(&[book.to_string()])
+            .await
+            .unwrap();
+        assert!(
+            aliases_initial
+                .iter()
+                .any(|a| a.uid == 1 && a.alias_source == "llm" && a.alias_raw == "星环密教"),
+            "initial compile must persist Entry A's LLM alias: {aliases_initial:?}"
+        );
+        let deps_initial = compiler_repo
+            .list_compiled_dependencies(&[book.to_string()])
+            .await
+            .unwrap();
+        assert!(
+            deps_initial.iter().any(|d| d.source_uid == 1
+                && d.target_uid == 3
+                && d.resolution_source == EdgeResolutionSource::LlmCompiled),
+            "initial compile must persist Entry A's LlmCompiled edge: {deps_initial:?}"
+        );
+
+        // Step 2: Mutate sibling Entry B while leaving Entry A untouched. Because Entry A carries
+        // `extra_raw_json`, `is_header_fresh` is conservative and Stage 3 loads Entry A's body
+        // for cache verification (`loaded_cached_entries`), while Entry C stays header-fresh
+        // (exercising the incremental `try_build_incremental_book_plan` path).
+        let entry_b_mutated = make_test_entry(
+            book,
+            2,
+            "白塔学徒",
+            &["白塔学徒"],
+            "白塔学徒现已升任观星记录员，负责整理高原天文台档案。",
+            false,
+        );
+        wi_repo.reset_counts();
+        wi_repo
+            .put_book(
+                book,
+                2,
+                vec![entry_a.clone(), entry_b_mutated, entry_c.clone()],
+            )
+            .await;
+
+        let r2 = service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(&llm),
+            )
+            .await
+            .expect("incremental rebuild succeeds");
+        assert_eq!(r2.entries_compiled_llm, 0);
+        assert_eq!(r2.entries_skipped_cached, 2);
+        assert_eq!(
+            llm.calls.load(Ordering::SeqCst),
+            1,
+            "Entry A must NOT be recompiled with LLM when its content is unchanged"
+        );
+        assert!(
+            wi_repo.get_entries_by_keys_calls.load(Ordering::SeqCst) > 0,
+            "incremental path must have loaded Entry A's body for cache verification"
+        );
+        assert!(
+            wi_repo
+                .get_entries_by_keys_total_keys
+                .load(Ordering::SeqCst)
+                >= 2,
+            "incremental path must have fetched both Entry A (cache verify) and Entry B (mutated)"
+        );
+
+        let aliases_after_inc = compiler_repo
+            .list_compiled_entity_aliases(&[book.to_string()])
+            .await
+            .unwrap();
+        assert!(
+            aliases_after_inc
+                .iter()
+                .any(|a| a.uid == 1 && a.alias_source == "llm" && a.alias_raw == "星环密教"),
+            "incremental rebuild with cache-verified loaded body must preserve Entry A's LLM alias: {aliases_after_inc:?}"
+        );
+        let deps_after_inc = compiler_repo
+            .list_compiled_dependencies(&[book.to_string()])
+            .await
+            .unwrap();
+        assert!(
+            deps_after_inc.iter().any(|d| d.source_uid == 1
+                && d.target_uid == 3
+                && d.resolution_source == EdgeResolutionSource::LlmCompiled),
+            "incremental rebuild with cache-verified loaded body must preserve Entry A's LlmCompiled edge: {deps_after_inc:?}"
+        );
+
+        // Step 3: Force full-book fallback (`dirty_headers.len() == headers.len()`) by mutating
+        // both Entry B and Entry C while Entry A remains unchanged — EVERY entry body is loaded
+        // via `build_full_book_plan`, yet Entry A is still cached (`loaded_cached_entries`) and
+        // NOT recompiled.
+        let entry_b_mutated_2 = make_test_entry(
+            book,
+            2,
+            "白塔学徒",
+            &["白塔学徒"],
+            "白塔学徒调任星盘校准员，协助校准南塔观测仪。",
+            false,
+        );
+        let entry_c_mutated = make_test_entry(
+            book,
+            3,
+            "秘银圣殿",
+            &["秘银圣殿"],
+            "秘银圣殿位于雪山之巅，新增了冬季冰封期的防卫铭文。",
+            false,
+        );
+        wi_repo.reset_counts();
+        wi_repo
+            .put_book(book, 3, vec![entry_a, entry_b_mutated_2, entry_c_mutated])
+            .await;
+
+        let r3 = service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(&llm),
+            )
+            .await
+            .expect("full-book fallback rebuild succeeds");
+        assert_eq!(r3.entries_compiled_llm, 0);
+        assert_eq!(r3.entries_skipped_cached, 1);
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            wi_repo.list_entries_calls.load(Ordering::SeqCst) > 0,
+            "full-book fallback must have loaded all entry bodies"
+        );
+
+        let aliases_after_full = compiler_repo
+            .list_compiled_entity_aliases(&[book.to_string()])
+            .await
+            .unwrap();
+        assert!(
+            aliases_after_full
+                .iter()
+                .any(|a| a.uid == 1 && a.alias_source == "llm" && a.alias_raw == "星环密教"),
+            "full-book fallback rebuild must preserve Entry A's LLM alias: {aliases_after_full:?}"
+        );
+        let deps_after_full = compiler_repo
+            .list_compiled_dependencies(&[book.to_string()])
+            .await
+            .unwrap();
+        assert!(
+            deps_after_full.iter().any(|d| d.source_uid == 1
+                && d.target_uid == 3
+                && d.resolution_source == EdgeResolutionSource::LlmCompiled),
+            "full-book fallback rebuild must preserve Entry A's LlmCompiled edge: {deps_after_full:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_llm_json_stays_local_heuristic_and_retries_cleanly() {
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let book = "空JSON不升级重试书";
+
+        let long_entry = make_test_entry(
+            book,
+            1,
+            "风暴灯塔",
+            &["风暴灯塔"],
+            &"风暴灯塔矗立在北海断崖之上，以共鸣水晶指引航船穿越暗礁与风暴群岛，由守灯人世代值守。"
+                .repeat(18),
+            false,
+        );
+        assert!(long_entry.token_count > super::LLM_UPGRADE_TOKEN_THRESHOLD);
+        wi_repo.put_book(book, 1, vec![long_entry]).await;
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+        // Attempt 1: LLM returns `{}` — must NOT upgrade to `LlmCompiled`.
+        let empty_obj_llm = InlineMockCompilerLlm {
+            calls: AtomicUsize::new(0),
+            gate: None,
+            entered: None,
+            fail_always: false,
+            handler: Arc::new(|_| {
+                Ok(super::super::CompilerLlmResponse {
+                    text: "{}".to_string(),
+                    prompt_tokens: 80,
+                    completion_tokens: 2,
+                })
+            }),
+        };
+        let r1 = service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(&empty_obj_llm),
+            )
+            .await
+            .expect("empty {} compile does not crash");
+        assert_eq!(r1.entries_compiled_llm, 0);
+        assert_eq!(r1.entries_compiled_local, 1);
+        assert!(
+            r1.diagnostics
+                .iter()
+                .any(|d| d.contains("empty_enrichment")),
+            "expected empty_enrichment diagnostic, got {:?}",
+            r1.diagnostics
+        );
+        let after_r1 = compiler_repo
+            .list_compiled_entries(&[book.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            after_r1[0].compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LocalHeuristic
+        );
+
+        // Attempt 2: LLM returns `{"units":[],"triples":[],"dependencies":[]}` — must retry and
+        // still stay `LocalHeuristic` with `empty_enrichment` diagnostic.
+        let empty_arrays_llm = InlineMockCompilerLlm {
+            calls: AtomicUsize::new(0),
+            gate: None,
+            entered: None,
+            fail_always: false,
+            handler: Arc::new(|_| {
+                Ok(super::super::CompilerLlmResponse {
+                    text: r#"{"units":[],"triples":[],"dependencies":[]}"#.to_string(),
+                    prompt_tokens: 85,
+                    completion_tokens: 10,
+                })
+            }),
+        };
+        let r2 = service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(&empty_arrays_llm),
+            )
+            .await
+            .expect("empty arrays retry compile does not crash");
+        assert_eq!(empty_arrays_llm.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r2.entries_compiled_llm, 0);
+        assert!(
+            r2.diagnostics
+                .iter()
+                .any(|d| d.contains("empty_enrichment")),
+            "expected empty_enrichment diagnostic on empty arrays, got {:?}",
+            r2.diagnostics
+        );
+        let after_r2 = compiler_repo
+            .list_compiled_entries(&[book.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            after_r2[0].compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LocalHeuristic
+        );
+
+        // Attempt 3: Subsequent compile with usable semantic enrichment retries and upgrades cleanly!
+        let valid_llm = InlineMockCompilerLlm {
+            calls: AtomicUsize::new(0),
+            gate: None,
+            entered: None,
+            fail_always: false,
+            handler: Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "风暴灯塔以共鸣水晶指引北海航船。",
+                        "disambiguation_hints": ["风暴灯塔", "共鸣水晶"],
+                        "units": [{
+                            "unit_id": unit_id,
+                            "title": "风暴灯塔 · 导航机制",
+                            "compact_text": "共鸣水晶指引航船穿越北海暗礁。"
+                        }],
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 110,
+                    completion_tokens: 48,
+                })
+            }),
+        };
+        let r3 = service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(&valid_llm),
+            )
+            .await
+            .expect("valid retry compile succeeds");
+        assert_eq!(valid_llm.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r3.entries_compiled_llm, 1);
+        let after_r3 = compiler_repo
+            .list_compiled_entries(&[book.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            after_r3[0].compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LlmCompiled
+        );
+    }
+
+    #[test]
+    fn deduplicate_and_sort_candidate_edges_is_order_invariant_across_multi_llm_and_local_candidates()
+     {
+        use super::{
+            CandidateCompiledEdge, LlmEdgeSemanticProvenance, deduplicate_and_sort_candidate_edges,
+        };
+        use tt_domain::models::world_info::compiler::{
+            CompiledDependencyEdge, DependencyPolarity, DependencyRelation, EdgeResolutionSource,
+        };
+
+        let make_edge = |polarity: DependencyPolarity,
+                         confidence: f32,
+                         activation_confidence: f32,
+                         activation_condition: &str,
+                         resolution_source: EdgeResolutionSource,
+                         matched_mention: &str| {
+            CompiledDependencyEdge {
+                source_book: "BookOrder".to_string(),
+                source_uid: 10,
+                source_unit_id: "BookOrder#10#u01".to_string(),
+                target_book: "BookOrder".to_string(),
+                target_uid: 1,
+                target_unit_id: "BookOrder#1#u01".to_string(),
+                relation: DependencyRelation::Triggers,
+                polarity,
+                confidence,
+                activation_confidence,
+                activation_condition: activation_condition.to_string(),
+                resolution_source,
+                matched_mention: matched_mention.to_string(),
+            }
+        };
+
+        // Case 1: One local conditional edge + TWO LLM edges on the same 6-tuple key that BOTH
+        // omit `activation_condition` (confidence 0.90 vs 0.99). ALL 6 permutations must produce
+        // the exact same edge: confidence 0.99, preserved local condition, NOT auto-expandable!
+        let local_cond = CandidateCompiledEdge::local(make_edge(
+            DependencyPolarity::Positive,
+            0.90,
+            0.72,
+            "只有在满月之夜",
+            EdgeResolutionSource::ExactAlias,
+            "月蚀仪式",
+        ));
+        let omitted_prov = LlmEdgeSemanticProvenance {
+            polarity_valid: true,
+            activation_confidence_provided: false,
+            activation_condition_provided: false,
+        };
+        let llm_low = CandidateCompiledEdge::llm(
+            make_edge(
+                DependencyPolarity::Positive,
+                0.90,
+                0.90,
+                "",
+                EdgeResolutionSource::LlmCompiled,
+                "月蚀仪式",
+            ),
+            omitted_prov,
+        );
+        let llm_high = CandidateCompiledEdge::llm(
+            make_edge(
+                DependencyPolarity::Positive,
+                0.99,
+                0.99,
+                "",
+                EdgeResolutionSource::LlmCompiled,
+                "月蚀",
+            ),
+            omitted_prov,
+        );
+
+        let permutations = [
+            vec![local_cond.clone(), llm_low.clone(), llm_high.clone()],
+            vec![local_cond.clone(), llm_high.clone(), llm_low.clone()],
+            vec![llm_low.clone(), llm_high.clone(), local_cond.clone()],
+            vec![llm_high.clone(), llm_low.clone(), local_cond.clone()],
+            vec![llm_low.clone(), local_cond.clone(), llm_high.clone()],
+            vec![llm_high.clone(), local_cond.clone(), llm_low.clone()],
+        ];
+        let mut baseline: Option<CompiledDependencyEdge> = None;
+        for (idx, perm) in permutations.into_iter().enumerate() {
+            let deduped = deduplicate_and_sort_candidate_edges(perm);
+            assert_eq!(deduped.len(), 1, "perm {idx} should fold to 1 edge");
+            let edge = &deduped[0];
+            assert_eq!(edge.resolution_source, EdgeResolutionSource::LlmCompiled);
+            assert_eq!(edge.polarity, DependencyPolarity::Positive);
+            assert!(
+                (edge.confidence - 0.99).abs() < 1e-5,
+                "perm {idx} expected conf 0.99, got {edge:?}"
+            );
+            assert!(
+                edge.activation_condition.contains("满月之夜"),
+                "perm {idx} dropped local condition: {edge:?}"
+            );
+            assert!(
+                edge.activation_confidence <= 0.72 + 1e-5,
+                "perm {idx} should inherit capped local activation_confidence: {edge:?}"
+            );
+            assert!(
+                !edge.is_auto_expandable_in_closure(),
+                "perm {idx} must NOT flatten conditional edge to auto-expandable: {edge:?}"
+            );
+            if let Some(ref expected) = baseline {
+                assert_eq!(
+                    edge, expected,
+                    "perm {idx} diverged from permutation 0 baseline"
+                );
+            } else {
+                baseline = Some(edge.clone());
+            }
+        }
+
+        // Case 2: Semantically complete explicit conditional LLM edge (0.86) vs higher-confidence
+        // omitted-condition LLM edge (0.99) — complete explicit semantics must win in BOTH orders
+        // even without a local edge.
+        let llm_explicit_cond = CandidateCompiledEdge::llm(
+            make_edge(
+                DependencyPolarity::Positive,
+                0.86,
+                0.72,
+                "仅在血月升起时",
+                EdgeResolutionSource::LlmCompiled,
+                "月蚀仪式",
+            ),
+            LlmEdgeSemanticProvenance::complete(),
+        );
+        let fwd =
+            deduplicate_and_sort_candidate_edges(vec![llm_explicit_cond.clone(), llm_high.clone()]);
+        let rev =
+            deduplicate_and_sort_candidate_edges(vec![llm_high.clone(), llm_explicit_cond.clone()]);
+        assert_eq!(fwd, rev);
+        assert_eq!(fwd.len(), 1);
+        assert_eq!(fwd[0].activation_condition, "仅在血月升起时");
+        assert!(!fwd[0].is_auto_expandable_in_closure());
+
+        // Case 3: Local Negated suppression + TWO incomplete LLM edges (0.90 and 0.99) — local
+        // suppression must stay intact in BOTH orders.
+        let local_neg = CandidateCompiledEdge::local(make_edge(
+            DependencyPolarity::Negated,
+            0.90,
+            0.05,
+            "",
+            EdgeResolutionSource::ExactAlias,
+            "月蚀仪式",
+        ));
+        let neg_fwd = deduplicate_and_sort_candidate_edges(vec![
+            local_neg.clone(),
+            llm_low.clone(),
+            llm_high.clone(),
+        ]);
+        let neg_rev = deduplicate_and_sort_candidate_edges(vec![
+            llm_high.clone(),
+            llm_low.clone(),
+            local_neg.clone(),
+        ]);
+        assert_eq!(neg_fwd, neg_rev);
+        assert_eq!(neg_fwd.len(), 1);
+        assert_eq!(neg_fwd[0].polarity, DependencyPolarity::Negated);
+        assert!(neg_fwd[0].is_suppressed_in_closure());
+    }
+
+    #[tokio::test]
+    async fn compile_books_multi_llm_omitted_condition_edges_preserve_local_condition_in_both_orders()
+     {
+        use tt_domain::models::world_info::compiler::{DependencyPolarity, EdgeResolutionSource};
+
+        async fn run_with_order(
+            first: (&'static str, f32),
+            second: (&'static str, f32),
+        ) -> CompiledDependencyEdge {
+            let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+            let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+            let book = "多LLM同键顺序无关书";
+            let padding =
+                "仪轨档案由古老星象学派保管，用于记录每次星辰交汇的细节与禁忌。".repeat(16);
+
+            let target_eclipse = make_test_entry(
+                book,
+                1,
+                "月蚀仪式",
+                &["月蚀仪式", "月蚀"],
+                "月蚀仪式会召来深红潮汐。",
+                false,
+            );
+            let source_entry = make_test_entry(
+                book,
+                10,
+                "银匕规则",
+                &["银匕"],
+                &format!("只有在满月之夜，银匕才会触发月蚀仪式。{padding}"),
+                false,
+            );
+            wi_repo
+                .put_book(book, 1, vec![target_eclipse, source_entry])
+                .await;
+
+            let llm = InlineMockCompilerLlm {
+                calls: AtomicUsize::new(0),
+                gate: None,
+                entered: None,
+                fail_always: false,
+                handler: Arc::new(move |req| {
+                    let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                    let unit_id = parsed["units"][0]["unit_id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    Ok(super::super::CompilerLlmResponse {
+                        text: serde_json::json!({
+                            "core_card": "银匕与月蚀仪式的关联规则",
+                            "units": [{
+                                "unit_id": unit_id,
+                                "title": "银匕触发",
+                                "compact_text": "只有在满月之夜，银匕才会触发月蚀仪式。"
+                            }],
+                            "dependencies": [
+                                {
+                                    "target": first.0,
+                                    "source_unit_id": unit_id,
+                                    "relation": "triggers",
+                                    "polarity": "positive",
+                                    "confidence": first.1
+                                },
+                                {
+                                    "target": second.0,
+                                    "source_unit_id": unit_id,
+                                    "relation": "triggers",
+                                    "polarity": "positive",
+                                    "confidence": second.1
+                                }
+                            ]
+                        })
+                        .to_string(),
+                        prompt_tokens: 120,
+                        completion_tokens: 70,
+                    })
+                }),
+            };
+
+            let service = WorldCompilerService::new(wi_repo, compiler_repo.clone());
+            service
+                .compile_books(
+                    &[book.to_string()],
+                    &CompileBooksOptions {
+                        use_llm: true,
+                        sync_unit_vectors: false,
+                        ..Default::default()
+                    },
+                    Some(&llm),
+                )
+                .await
+                .expect("compile succeeds");
+
+            let deps = compiler_repo
+                .list_compiled_dependencies(&[book.to_string()])
+                .await
+                .unwrap();
+            deps.into_iter()
+                .find(|e| e.source_uid == 10 && e.target_uid == 1)
+                .expect("edge 10 -> 月蚀仪式 present")
+        }
+
+        let dep_low = ("月蚀仪式", 0.90);
+        let dep_high = ("月蚀", 0.99);
+        let forward = run_with_order(dep_low, dep_high).await;
+        let reverse = run_with_order(dep_high, dep_low).await;
+
+        assert_eq!(forward.resolution_source, EdgeResolutionSource::LlmCompiled);
+        assert_eq!(forward.polarity, DependencyPolarity::Positive);
+        assert!(
+            (forward.confidence - 0.99).abs() < 1e-5,
+            "forward={forward:?}"
+        );
+        assert!(
+            forward.activation_condition.contains("满月之夜"),
+            "forward dropped local condition: {forward:?}"
+        );
+        assert!(!forward.is_auto_expandable_in_closure());
+        assert_eq!(
+            forward, reverse,
+            "forward [0.90, 0.99] and reverse [0.99, 0.90] MUST yield identical edge"
+        );
+    }
+
+    struct RoutedMockCompilerLlm {
+        route: String,
+        calls: AtomicUsize,
+        calls_by_uid: std::sync::Mutex<HashMap<i64, usize>>,
+        calls_by_batch: std::sync::Mutex<HashMap<(i64, usize), usize>>,
+        handler: Arc<InlineMockLlmHandler>,
+    }
+
+    impl RoutedMockCompilerLlm {
+        fn new(route: &str, handler: Arc<InlineMockLlmHandler>) -> Self {
+            Self {
+                route: route.to_string(),
+                calls: AtomicUsize::new(0),
+                calls_by_uid: std::sync::Mutex::new(HashMap::new()),
+                calls_by_batch: std::sync::Mutex::new(HashMap::new()),
+                handler,
+            }
+        }
+
+        fn uid_calls(&self, uid: i64) -> usize {
+            *self.calls_by_uid.lock().unwrap().get(&uid).unwrap_or(&0)
+        }
+
+        fn batch_calls(&self, uid: i64, batch_idx: usize) -> usize {
+            *self
+                .calls_by_batch
+                .lock()
+                .unwrap()
+                .get(&(uid, batch_idx))
+                .unwrap_or(&0)
+        }
+    }
+
+    #[async_trait]
+    impl super::super::WorldCompilerLlmClient for RoutedMockCompilerLlm {
+        async fn complete(
+            &self,
+            request: super::super::CompilerLlmRequest,
+        ) -> Result<super::super::CompilerLlmResponse, crate::errors::ApplicationError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&request.user_prompt) {
+                let uid = parsed["uid"].as_i64().unwrap_or(-1);
+                let batch_idx = parsed["batch_index"].as_u64().unwrap_or(0) as usize;
+                *self.calls_by_uid.lock().unwrap().entry(uid).or_default() += 1;
+                *self
+                    .calls_by_batch
+                    .lock()
+                    .unwrap()
+                    .entry((uid, batch_idx))
+                    .or_default() += 1;
+            }
+            (self.handler)(&request)
+        }
+
+        async fn route_identity(&self) -> String {
+            self.route.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn background_llm_invalid_json_backoff_quarantine_sibling_isolation_recovery_and_manual_bypass()
+     {
+        use super::super::BackgroundLlmGovernanceConfig;
+        use std::sync::atomic::AtomicI64;
+
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let clock_ms = Arc::new(AtomicI64::new(1_000_000));
+        let clock_clone = Arc::clone(&clock_ms);
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_background_llm_governance_and_clock(
+                BackgroundLlmGovernanceConfig {
+                    max_entry_attempts: 3,
+                    base_backoff_ms: 60_000,
+                    max_backoff_ms: 300_000,
+                    ..Default::default()
+                },
+                Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+            );
+        let local_model = tt_ports::repositories::vector_repository::LocalEmbeddingModel::default();
+
+        // Book A: failing ~506-token entry (uid=1) returning `invalid-json`.
+        let book_fail = "后台失败隔离书";
+        let failing_body = "未触发的长前景世界书条目，记载银钟塔古老仪轨与星象观察规范，确保超过五百 token 阈值以便稳定触发后台语义编译升级。".repeat(16);
+        let entry_fail = make_test_entry(
+            book_fail,
+            1,
+            "银钟塔密档",
+            &["银钟塔"],
+            &failing_body,
+            false,
+        );
+        assert!(
+            entry_fail.token_count >= 400,
+            "expected ~500-token entry, got {}",
+            entry_fail.token_count
+        );
+        wi_repo
+            .put_book(book_fail, 1, vec![entry_fail.clone()])
+            .await;
+
+        // Book B: healthy control ~506-token entry (uid=1) returning valid JSON.
+        let book_ok = "后台成功对照书";
+        let entry_ok = make_test_entry(book_ok, 1, "翡翠法典", &["翡翠法典"], &failing_body, false);
+        wi_repo.put_book(book_ok, 1, vec![entry_ok]).await;
+
+        // Seed initial LocalHeuristic IR (matching chat Step 0).
+        service
+            .compile_books(
+                &[book_fail.to_string(), book_ok.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let invalid_llm = Arc::new(RoutedMockCompilerLlm::new(
+            "route-a",
+            Arc::new(|_| {
+                Ok(super::super::CompilerLlmResponse {
+                    text:
+                        "invalid-json-not-a-brace SECRET_LORE_SHOULD_NOT_APPEAR sk-fake-secret-999"
+                            .to_string(),
+                    prompt_tokens: 420,
+                    completion_tokens: 24,
+                })
+            }),
+        ));
+        let ok_llm = Arc::new(RoutedMockCompilerLlm::new(
+            "route-a",
+            Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let uid = parsed["uid"].as_i64().unwrap_or(0);
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": format!("条目#{uid}核心摘要"),
+                        "units": [{
+                            "unit_id": unit_id,
+                            "title": format!("条目#{uid}"),
+                            "compact_text": "已成功语义编译。"
+                        }],
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 410,
+                    completion_tokens: 45,
+                })
+            }),
+        ));
+
+        // 1) Three consecutive chat turns (5s apart): failing entry MUST be 1/0/0 (not 1/1/1),
+        // matching the success control 1/0/0!
+        let mut fail_turn_deltas = Vec::new();
+        let mut ok_turn_deltas = Vec::new();
+        for turn in 0..3 {
+            clock_ms.store(1_000_000 + turn * 5_000, Ordering::SeqCst);
+            let before_fail = invalid_llm.calls.load(Ordering::SeqCst);
+            let mut diags_f = Vec::new();
+            let _ = service
+                .maybe_schedule_background_llm_compile(
+                    &[book_fail.to_string()],
+                    local_model,
+                    invalid_llm.clone(),
+                    &mut diags_f,
+                )
+                .await;
+            service.wait_for_background_llm_compiles().await;
+            fail_turn_deltas.push(invalid_llm.calls.load(Ordering::SeqCst) - before_fail);
+            for d in &diags_f {
+                assert!(
+                    !d.contains("SECRET_LORE_SHOULD_NOT_APPEAR") && !d.contains("sk-fake-secret"),
+                    "diagnostics leaked secret/body: {d}"
+                );
+            }
+
+            let before_ok = ok_llm.calls.load(Ordering::SeqCst);
+            let mut diags_ok = Vec::new();
+            let _ = service
+                .maybe_schedule_background_llm_compile(
+                    &[book_ok.to_string()],
+                    local_model,
+                    ok_llm.clone(),
+                    &mut diags_ok,
+                )
+                .await;
+            service.wait_for_background_llm_compiles().await;
+            ok_turn_deltas.push(ok_llm.calls.load(Ordering::SeqCst) - before_ok);
+        }
+        assert_eq!(
+            fail_turn_deltas,
+            vec![1, 0, 0],
+            "failing entry must back off 1/0/0"
+        );
+        assert_eq!(
+            ok_turn_deltas,
+            vec![1, 0, 0],
+            "success control must cache 1/0/0"
+        );
+
+        // 2) Same-book sibling scheduling MUST NOT bypass uid=1 isolation!
+        // Add sibling uid=2 to `book_fail` and run Step 0 local compile.
+        let sibling_entry = make_test_entry(
+            book_fail,
+            2,
+            "白塔契约",
+            &["白塔契约"],
+            &format!("白塔契约独立条款。{failing_body}"),
+            false,
+        );
+        wi_repo
+            .put_book(
+                book_fail,
+                2,
+                vec![entry_fail.clone(), sibling_entry.clone()],
+            )
+            .await;
+        service
+            .compile_books(
+                &[book_fail.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Schedule `book_fail` with `route-a` while uid=1 is still in cooldown:
+        // uid=2 MUST upgrade to LlmCompiled, while uid=1 MUST incur ZERO extra LLM calls!
+        let mixed_route_a = Arc::new(RoutedMockCompilerLlm::new(
+            "route-a",
+            Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let uid = parsed["uid"].as_i64().unwrap_or(0);
+                if uid == 1 {
+                    panic!("sibling scheduling in same book bypassed uid=1 cooldown!");
+                }
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "白塔契约摘要",
+                        "units": [{
+                            "unit_id": unit_id,
+                            "title": "白塔契约",
+                            "compact_text": "白塔契约已升级。"
+                        }],
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 390,
+                    completion_tokens: 35,
+                })
+            }),
+        ));
+        let mut diags_sib = Vec::new();
+        let queued_sib = service
+            .maybe_schedule_background_llm_compile(
+                &[book_fail.to_string()],
+                local_model,
+                mixed_route_a.clone(),
+                &mut diags_sib,
+            )
+            .await;
+        assert_eq!(queued_sib, vec![book_fail.to_string()]);
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(mixed_route_a.uid_calls(1), 0, "uid=1 must NOT be called");
+        assert_eq!(
+            mixed_route_a.uid_calls(2),
+            1,
+            "sibling uid=2 must be upgraded"
+        );
+        let entries_after_sib = compiler_repo
+            .list_compiled_entries(&[book_fail.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            entries_after_sib
+                .iter()
+                .find(|e| e.uid == 2)
+                .unwrap()
+                .compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LlmCompiled
+        );
+        assert_eq!(
+            entries_after_sib
+                .iter()
+                .find(|e| e.uid == 1)
+                .unwrap()
+                .compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LocalHeuristic
+        );
+
+        // Even direct `schedule_background_llm_compile` on `book_fail` MUST NOT bypass uid=1!
+        let mut direct_diags = Vec::new();
+        let _ = service.schedule_background_llm_compile(
+            &[book_fail.to_string()],
+            local_model,
+            mixed_route_a.clone(),
+            &mut direct_diags,
+        );
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(mixed_route_a.uid_calls(1), 0);
+
+        // 3) Exhaust remaining retries (attempt 2 after +60s, attempt 3 after +120s) -> quarantine!
+        clock_ms.store(1_000_000 + 61_000, Ordering::SeqCst);
+        let mut diags_a2 = Vec::new();
+        service
+            .maybe_schedule_background_llm_compile(
+                &[book_fail.to_string()],
+                local_model,
+                invalid_llm.clone(),
+                &mut diags_a2,
+            )
+            .await;
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(
+            invalid_llm.uid_calls(1),
+            2,
+            "attempt 2 should run after 60s backoff"
+        );
+
+        // Still inside 120s backoff at +61s + 60s = +121s -> skipped.
+        clock_ms.store(1_000_000 + 121_000, Ordering::SeqCst);
+        let mut diags_mid = Vec::new();
+        let q_mid = service
+            .maybe_schedule_background_llm_compile(
+                &[book_fail.to_string()],
+                local_model,
+                invalid_llm.clone(),
+                &mut diags_mid,
+            )
+            .await;
+        assert!(
+            q_mid.is_empty(),
+            "attempt 2 backoff is 120s, must still skip at +60s"
+        );
+        assert_eq!(invalid_llm.uid_calls(1), 2);
+
+        // After 120s backoff expires -> attempt 3 runs, fails, and quarantines uid=1!
+        clock_ms.store(1_000_000 + 182_000, Ordering::SeqCst);
+        let mut diags_a3 = Vec::new();
+        service
+            .maybe_schedule_background_llm_compile(
+                &[book_fail.to_string()],
+                local_model,
+                invalid_llm.clone(),
+                &mut diags_a3,
+            )
+            .await;
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(
+            invalid_llm.uid_calls(1),
+            3,
+            "attempt 3 should run and quarantine"
+        );
+
+        // Even 24 hours later on same content & route-a, quarantined entry MUST stay skipped!
+        clock_ms.store(1_000_000 + 86_400_000, Ordering::SeqCst);
+        let mut diags_q = Vec::new();
+        let q_after_day = service
+            .maybe_schedule_background_llm_compile(
+                &[book_fail.to_string()],
+                local_model,
+                invalid_llm.clone(),
+                &mut diags_q,
+            )
+            .await;
+        assert!(q_after_day.is_empty());
+        assert!(
+            diags_q.iter().any(|d| d.contains("quarantined=1")),
+            "expected quarantined diagnostic, got {diags_q:?}"
+        );
+        assert_eq!(invalid_llm.uid_calls(1), 3);
+
+        // 4) Switching model route (`route-a` -> `route-b`) immediately recovers even while
+        // `route-a` is quarantined!
+        let route_b_fail = Arc::new(RoutedMockCompilerLlm::new(
+            "route-b",
+            Arc::new(|_| {
+                Ok(super::super::CompilerLlmResponse {
+                    text: "still-bad-on-route-b".to_string(),
+                    prompt_tokens: 300,
+                    completion_tokens: 10,
+                })
+            }),
+        ));
+        let mut diags_rb = Vec::new();
+        let q_rb = service
+            .maybe_schedule_background_llm_compile(
+                &[book_fail.to_string()],
+                local_model,
+                route_b_fail.clone(),
+                &mut diags_rb,
+            )
+            .await;
+        assert_eq!(q_rb, vec![book_fail.to_string()]);
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(
+            route_b_fail.uid_calls(1),
+            1,
+            "switching model route must recover immediately"
+        );
+
+        // 5) Editing content fingerprint immediately recovers on `route-a` too!
+        let edited_entry_1 = make_test_entry(
+            book_fail,
+            1,
+            "银钟塔密档",
+            &["银钟塔"],
+            &format!("修订版正文触发新指纹。{failing_body}"),
+            false,
+        );
+        wi_repo
+            .put_book(book_fail, 3, vec![edited_entry_1, sibling_entry.clone()])
+            .await;
+        service
+            .compile_books(
+                &[book_fail.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mut diags_edit = Vec::new();
+        let q_edit = service
+            .maybe_schedule_background_llm_compile(
+                &[book_fail.to_string()],
+                local_model,
+                ok_llm.clone(),
+                &mut diags_edit,
+            )
+            .await;
+        assert_eq!(q_edit, vec![book_fail.to_string()]);
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(
+            ok_llm.uid_calls(1),
+            2,
+            "edited content must recover on route-a (book_ok uid=1 was 1, book_fail uid=1 is 2)"
+        );
+        let final_entries = compiler_repo
+            .list_compiled_entries(&[book_fail.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            final_entries
+                .iter()
+                .find(|e| e.uid == 1)
+                .unwrap()
+                .compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LlmCompiled
+        );
+
+        // 6) Manual `compile_books(use_llm: true)` MUST NEVER be blocked by automatic quarantine!
+        let manual_book = "手动重编不受限书";
+        let manual_entry =
+            make_test_entry(manual_book, 7, "手动条", &["手动条"], &failing_body, false);
+        wi_repo.put_book(manual_book, 1, vec![manual_entry]).await;
+        service
+            .compile_books(
+                &[manual_book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // Trigger 1 automatic failure so manual_book#7 enters cooldown on route-a.
+        let mut d_man = Vec::new();
+        service
+            .maybe_schedule_background_llm_compile(
+                &[manual_book.to_string()],
+                local_model,
+                invalid_llm.clone(),
+                &mut d_man,
+            )
+            .await;
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(invalid_llm.uid_calls(7), 1);
+
+        // Manual `compile_books` immediately bypasses automatic cooldown and upgrades to LlmCompiled!
+        let manual_report = service
+            .compile_books(
+                &[manual_book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                Some(ok_llm.as_ref()),
+            )
+            .await
+            .expect("manual compile succeeds");
+        assert_eq!(manual_report.entries_compiled_llm, 1);
+        assert_eq!(ok_llm.uid_calls(7), 1);
+
+        // Subsequent automatic check sees persisted LlmCompiled cache -> 0 calls!
+        let mut d_after_man = Vec::new();
+        let q_after_man = service
+            .maybe_schedule_background_llm_compile(
+                &[manual_book.to_string()],
+                local_model,
+                ok_llm.clone(),
+                &mut d_after_man,
+            )
+            .await;
+        assert!(q_after_man.is_empty());
+        assert_eq!(ok_llm.uid_calls(7), 1);
+    }
+
+    #[tokio::test]
+    async fn background_llm_multi_batch_partial_failure_reuses_succeeded_batch_with_bounded_cache()
+    {
+        use super::super::BackgroundLlmGovernanceConfig;
+        use std::sync::atomic::AtomicI64;
+
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let clock_ms = Arc::new(AtomicI64::new(5_000_000));
+        let clock_clone = Arc::clone(&clock_ms);
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_background_llm_governance_and_clock(
+                BackgroundLlmGovernanceConfig {
+                    max_entry_attempts: 3,
+                    base_backoff_ms: 30_000,
+                    max_cached_batches: 2,
+                    ..Default::default()
+                },
+                Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+            );
+        let local_model = tt_ports::repositories::vector_repository::LocalEmbeddingModel::default();
+
+        // Build a structured entry with 8 distinct sections (>650 tokens total, >40 tokens/section)
+        // so `compile_entry_locally` deterministically splits into > MAX_UNITS_PER_LLM_BATCH (6)
+        // units -> 2 LLM batches.
+        let mut multi_batch_body = String::new();
+        for idx in 1..=8 {
+            multi_batch_body.push_str(&format!(
+                "## 第{idx}章·星塔秘录\n星塔第{idx}层保存着独立的秘银观测装置、星轨日志、守夜轮班表与古代誓约条款，供高阶守望学者按编号归档查阅。{}",
+                format!("第{idx}层档案编号 STAR_TOWER_SEC_{idx:02} 详述历代星象异变记录、校准仪器维护规程与秘库封印清点明细，不与其他楼层混编。").repeat(3)
+            ));
+            multi_batch_body.push_str("\n\n");
+        }
+        let book = "多批次缓存复用书";
+        let entry = make_test_entry(
+            book,
+            10,
+            "星塔全录",
+            &["星塔全录"],
+            &multi_batch_body,
+            false,
+        );
+        let probe_bundle =
+            tt_domain::models::world_info::compiler::compile_entry_locally(&entry, 1);
+        assert!(
+            probe_bundle.units.len() > super::MAX_UNITS_PER_LLM_BATCH,
+            "fixture must produce >1 LLM batch, got {} units",
+            probe_bundle.units.len()
+        );
+        wi_repo.put_book(book, 1, vec![entry]).await;
+        service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Attempt 1: batch 0 succeeds, batch 1 returns invalid-json.
+        let fail_batch_1 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_batch_1);
+        let llm = Arc::new(RoutedMockCompilerLlm::new(
+            "route-multi",
+            Arc::new(move |req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let batch_idx = parsed["batch_index"].as_u64().unwrap_or(0);
+                if batch_idx == 1 && fail_flag.load(Ordering::SeqCst) {
+                    return Ok(super::super::CompilerLlmResponse {
+                        text: "broken-json-on-batch-1".to_string(),
+                        prompt_tokens: 300,
+                        completion_tokens: 15,
+                    });
+                }
+                let units: Vec<serde_json::Value> = parsed["units"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|u| {
+                        let uid_str = u["unit_id"].as_str().unwrap_or("").to_string();
+                        serde_json::json!({
+                            "unit_id": uid_str,
+                            "title": format!("已升级批次{batch_idx}"),
+                            "compact_text": format!("批次{batch_idx}已由离线LLM蒸馏。")
+                        })
+                    })
+                    .collect();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "星塔全录总览",
+                        "units": units,
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 350,
+                    completion_tokens: 90,
+                })
+            }),
+        ));
+
+        let mut diags1 = Vec::new();
+        service
+            .maybe_schedule_background_llm_compile(
+                &[book.to_string()],
+                local_model,
+                llm.clone(),
+                &mut diags1,
+            )
+            .await;
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(llm.batch_calls(10, 0), 1);
+        assert_eq!(llm.batch_calls(10, 1), 1);
+        let snap1 = service.background_llm_governance_snapshot();
+        assert_eq!(snap1.total_failed_entries, 1);
+        assert_eq!(
+            snap1.active_batch_cache_entries, 1,
+            "succeeded batch 0 must remain cached for retry"
+        );
+
+        // Attempt 2 after backoff expires: batch 0 MUST reuse bounded memory cache (0 LLM calls!),
+        // only batch 1 runs and upgrades the full entry to LlmCompiled, then clears batch cache!
+        fail_batch_1.store(false, Ordering::SeqCst);
+        clock_ms.store(5_000_000 + 31_000, Ordering::SeqCst);
+        let mut diags2 = Vec::new();
+        service
+            .maybe_schedule_background_llm_compile(
+                &[book.to_string()],
+                local_model,
+                llm.clone(),
+                &mut diags2,
+            )
+            .await;
+        service.wait_for_background_llm_compiles().await;
+
+        assert_eq!(
+            llm.batch_calls(10, 0),
+            1,
+            "batch 0 MUST NOT be re-billed on retry"
+        );
+        assert_eq!(llm.batch_calls(10, 1), 2, "only batch 1 should be retried");
+
+        let snap2 = service.background_llm_governance_snapshot();
+        assert_eq!(snap2.total_batch_cache_hits, 1);
+        assert_eq!(snap2.total_succeeded_entries, 1);
+        assert_eq!(
+            snap2.active_batch_cache_entries, 0,
+            "persisted LlmCompiled entry must release its temporary batch cache"
+        );
+        let persisted = compiler_repo
+            .list_compiled_entries(&[book.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted[0].compiler_mode,
+            tt_domain::models::world_info::compiler::CompilerSourceMode::LlmCompiled
+        );
+
+        // Verify bounded cache eviction when `max_cached_batches = 2` is exceeded by 3 partial entries.
+        let mut entries_bound = Vec::new();
+        for uid in 21..=23 {
+            entries_bound.push(make_test_entry(
+                "缓存有界书",
+                uid,
+                &format!("长条{uid}"),
+                &[&format!("长条{uid}")],
+                &multi_batch_body,
+                false,
+            ));
+        }
+        wi_repo.put_book("缓存有界书", 1, entries_bound).await;
+        service
+            .compile_books(
+                &["缓存有界书".to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        fail_batch_1.store(true, Ordering::SeqCst);
+        let mut diags_bound = Vec::new();
+        service
+            .maybe_schedule_background_llm_compile(
+                &["缓存有界书".to_string()],
+                local_model,
+                llm.clone(),
+                &mut diags_bound,
+            )
+            .await;
+        service.wait_for_background_llm_compiles().await;
+        let snap_bound = service.background_llm_governance_snapshot();
+        assert!(
+            snap_bound.active_batch_cache_entries <= 2,
+            "batch cache MUST respect max_cached_batches=2, got {}",
+            snap_bound.active_batch_cache_entries
+        );
+    }
+
+    #[tokio::test]
+    async fn background_llm_independent_budget_defers_without_failure_penalty_and_tracks_estimates_safely()
+     {
+        use super::super::BackgroundLlmGovernanceConfig;
+        use std::sync::atomic::AtomicI64;
+
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let clock_ms = Arc::new(AtomicI64::new(9_000_000));
+        let clock_clone = Arc::clone(&clock_ms);
+
+        // Tight independent background budgets: 1 call per run, 2 calls per 10-min window.
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_background_llm_governance_and_clock(
+                BackgroundLlmGovernanceConfig {
+                    max_calls_per_run: 1,
+                    max_tokens_per_run: 20_000,
+                    window_ms: 600_000,
+                    max_calls_per_window: 2,
+                    max_tokens_per_window: 40_000,
+                    ..Default::default()
+                },
+                Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+            );
+        let local_model = tt_ports::repositories::vector_repository::LocalEmbeddingModel::default();
+        let book = "后台独立预算书";
+        let body = "记录独立后台预算治理验证的长世界书正文片段，确保超过升级阈值。".repeat(18);
+        wi_repo
+            .put_book(
+                book,
+                1,
+                vec![
+                    make_test_entry(book, 1, "预算条甲", &["预算条甲"], &body, false),
+                    make_test_entry(book, 2, "预算条乙", &["预算条乙"], &body, false),
+                    make_test_entry(book, 3, "预算条丙", &["预算条丙"], &body, false),
+                ],
+            )
+            .await;
+        service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Provider omits usage (`prompt_tokens=0, completion_tokens=0`) to verify estimated fallback
+        // accounting is explicitly flagged (`accounting_has_estimates == true`).
+        let llm = Arc::new(RoutedMockCompilerLlm::new(
+            "route-budget",
+            Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "预算条目摘要",
+                        "units": [{
+                            "unit_id": unit_id,
+                            "title": "预算条目",
+                            "compact_text": "预算条蒸馏文本。"
+                        }],
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                })
+            }),
+        ));
+
+        // Run 1: per-run cap = 1 -> upgrades 1 entry, defers remaining 2 WITHOUT recording failures!
+        let mut d1 = Vec::new();
+        let q1 = service
+            .maybe_schedule_background_llm_compile(
+                &[book.to_string()],
+                local_model,
+                llm.clone(),
+                &mut d1,
+            )
+            .await;
+        assert_eq!(q1, vec![book.to_string()]);
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+        let snap1 = service.background_llm_governance_snapshot();
+        assert_eq!(snap1.total_llm_calls, 1);
+        assert_eq!(snap1.total_succeeded_entries, 1);
+        assert_eq!(
+            snap1.total_failed_entries, 0,
+            "budget deferral MUST NOT count as failure"
+        );
+        assert_eq!(
+            snap1.active_failure_entries, 0,
+            "budget deferral MUST NOT trigger backoff"
+        );
+        assert!(snap1.total_deferred_budget_entries >= 2);
+        assert_eq!(snap1.reported_prompt_tokens, 0);
+        assert_eq!(snap1.reported_completion_tokens, 0);
+        assert!(snap1.estimated_prompt_tokens > 0);
+        assert!(snap1.estimated_completion_tokens > 0);
+        assert!(snap1.accounting_has_estimates);
+        assert_eq!(
+            snap1.total_budget_tokens_charged,
+            snap1.estimated_prompt_tokens + snap1.estimated_completion_tokens
+        );
+
+        // Run 2 (immediately, same timestamp): deferred entries were NOT backed off, so 2nd entry upgrades!
+        let mut d2 = Vec::new();
+        let q2 = service
+            .maybe_schedule_background_llm_compile(
+                &[book.to_string()],
+                local_model,
+                llm.clone(),
+                &mut d2,
+            )
+            .await;
+        assert_eq!(q2, vec![book.to_string()]);
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 2);
+        let snap2 = service.background_llm_governance_snapshot();
+        assert_eq!(snap2.total_succeeded_entries, 2);
+        assert_eq!(snap2.total_failed_entries, 0);
+        assert_eq!(snap2.window_calls_used, 2);
+
+        // Run 3 (still inside window): window call cap (2/2) defers BEFORE spawning -> 0 calls, 0 failures!
+        let mut d3 = Vec::new();
+        let q3 = service
+            .maybe_schedule_background_llm_compile(
+                &[book.to_string()],
+                local_model,
+                llm.clone(),
+                &mut d3,
+            )
+            .await;
+        assert!(q3.is_empty(), "window cap exhausted must defer scheduling");
+        assert!(
+            d3.iter()
+                .any(|d| d.contains("background_llm_compile_deferred")
+                    && d.contains("window_calls_cap")),
+            "expected window_calls_cap deferral diagnostic, got {d3:?}"
+        );
+        assert!(
+            d3.iter()
+                .any(|d| d.contains("background_llm_usage:") && d.contains("est_used=true")),
+            "expected safe usage diagnostic marking estimates, got {d3:?}"
+        );
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            service
+                .background_llm_governance_snapshot()
+                .total_failed_entries,
+            0
+        );
+
+        // Run 4 (after rolling window expires): 3rd entry automatically resumes and completes!
+        clock_ms.store(9_000_000 + 601_000, Ordering::SeqCst);
+        let mut d4 = Vec::new();
+        let q4 = service
+            .maybe_schedule_background_llm_compile(
+                &[book.to_string()],
+                local_model,
+                llm.clone(),
+                &mut d4,
+            )
+            .await;
+        assert_eq!(q4, vec![book.to_string()]);
+        service.wait_for_background_llm_compiles().await;
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 3);
+        let snap4 = service.background_llm_governance_snapshot();
+        assert_eq!(snap4.total_succeeded_entries, 3);
+        assert_eq!(snap4.total_failed_entries, 0);
+    }
+
+    #[tokio::test]
+    async fn background_llm_budget_reservation_covers_full_request_max_tokens_and_defers_cleanly_at_2550()
+     {
+        use super::super::BackgroundLlmGovernanceConfig;
+        use std::sync::atomic::AtomicI64;
+
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let clock_ms = Arc::new(AtomicI64::new(12_000_000));
+        let clock_clone = Arc::clone(&clock_ms);
+
+        let book = "预占全额MaxTokens预算书";
+        let body = "银月秘录详载星象观测仪式与古老法典条目，用以构造约五百 token 的长世界书条目，结合系统提示词使预估输入约一千四百余 token。".repeat(14);
+        let entry = make_test_entry(book, 1, "银月秘录", &["银月秘录"], &body, false);
+        wi_repo.put_book(book, 1, vec![entry]).await;
+
+        // Seed LocalHeuristic IR first.
+        let seed_service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+        seed_service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Case 1: Reproduce exact tight budget `max_tokens_per_run = max_tokens_per_window = 2550`
+        // where `estimated_prompt_tokens (~1428) + request.max_tokens (2400) > 2550`.
+        // Must clean-defer with ZERO LLM calls and ZERO failure/quarantine penalty (never admit
+        // on a 600-token under-reservation only to settle at 3428!).
+        let service_tight = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_background_llm_governance_and_clock(
+                BackgroundLlmGovernanceConfig {
+                    max_calls_per_run: 4,
+                    max_tokens_per_run: 2_550,
+                    max_calls_per_window: 8,
+                    max_tokens_per_window: 2_550,
+                    ..Default::default()
+                },
+                Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+            );
+        let local_model = tt_ports::repositories::vector_repository::LocalEmbeddingModel::default();
+
+        let large_completion_llm = Arc::new(RoutedMockCompilerLlm::new(
+            "route-2550",
+            Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "银月秘录核心摘要",
+                        "units": [{
+                            "unit_id": unit_id,
+                            "title": "银月秘录",
+                            "compact_text": "星象观测仪式与古老法典规范。"
+                        }],
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 1_428,
+                    completion_tokens: 2_000,
+                })
+            }),
+        ));
+
+        let mut d_tight = Vec::new();
+        let _ = service_tight
+            .maybe_schedule_background_llm_compile(
+                &[book.to_string()],
+                local_model,
+                large_completion_llm.clone(),
+                &mut d_tight,
+            )
+            .await;
+        service_tight.wait_for_background_llm_compiles().await;
+
+        assert_eq!(
+            large_completion_llm.calls.load(Ordering::SeqCst),
+            0,
+            "2550 token budget cannot fit est_prompt + request.max_tokens(2400); must clean-defer with 0 LLM calls"
+        );
+        let snap_tight = service_tight.background_llm_governance_snapshot();
+        assert_eq!(snap_tight.total_llm_calls, 0);
+        assert_eq!(snap_tight.total_budget_tokens_charged, 0);
+        assert_eq!(
+            snap_tight.total_failed_entries, 0,
+            "budget deferral MUST NOT be counted as failure"
+        );
+        assert_eq!(
+            snap_tight.active_failure_entries, 0,
+            "budget deferral MUST NOT trigger failure backoff/quarantine"
+        );
+        assert_eq!(snap_tight.total_deferred_budget_entries, 1);
+        assert_eq!(snap_tight.total_deferred_budget_batches, 1);
+
+        // Case 2: When budget covers `estimated_prompt_tokens + request.max_tokens (2400)`,
+        // the request is admitted and settles within budget even with a 2000-token completion!
+        let clock_ok = Arc::new(AtomicI64::new(12_000_000));
+        let clock_ok_clone = Arc::clone(&clock_ok);
+        let service_fit = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_background_llm_governance_and_clock(
+                BackgroundLlmGovernanceConfig {
+                    max_calls_per_run: 4,
+                    max_tokens_per_run: 4_500,
+                    max_calls_per_window: 8,
+                    max_tokens_per_window: 4_500,
+                    ..Default::default()
+                },
+                Arc::new(move || clock_ok_clone.load(Ordering::SeqCst)),
+            );
+
+        let mut d_fit = Vec::new();
+        let q_fit = service_fit
+            .maybe_schedule_background_llm_compile(
+                &[book.to_string()],
+                local_model,
+                large_completion_llm.clone(),
+                &mut d_fit,
+            )
+            .await;
+        assert_eq!(q_fit, vec![book.to_string()]);
+        service_fit.wait_for_background_llm_compiles().await;
+
+        assert_eq!(large_completion_llm.calls.load(Ordering::SeqCst), 1);
+        let snap_fit = service_fit.background_llm_governance_snapshot();
+        assert_eq!(snap_fit.total_llm_calls, 1);
+        assert_eq!(snap_fit.total_succeeded_entries, 1);
+        assert_eq!(snap_fit.total_failed_entries, 0);
+        assert_eq!(snap_fit.reported_prompt_tokens, 1_428);
+        assert_eq!(snap_fit.reported_completion_tokens, 2_000);
+        assert_eq!(snap_fit.total_budget_tokens_charged, 3_428);
+        assert!(snap_fit.total_budget_tokens_charged <= 4_500);
+        assert!(!snap_fit.accounting_has_estimates);
     }
 }
