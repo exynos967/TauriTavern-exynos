@@ -4,6 +4,7 @@ import {
 } from '../../../tauri-bridge.js';
 import { renderExtensionTemplateAsync } from '../../extensions.js';
 import { translate } from '../../i18n.js';
+import { getSillyTavernLocale } from '../../../tauri/main/adapters/st/sillytavern-i18n.js';
 import { extractErrorText, toUserFacingErrorText } from '../../util/user-facing-error.js';
 
 const MODULE_NAME = 'tauritavern-world-compiler';
@@ -24,7 +25,7 @@ export const LOCAL_EMBEDDING_MODELS = Object.freeze([
 
 export const WORLD_COMPILER_LIMITS = Object.freeze({
     agentMaxSteps: Object.freeze({ min: 1, max: 4, step: 1, default: 3 }),
-    agentMaxTotalTokens: Object.freeze({ min: 2000, max: 64000, step: 1000, default: 12000 }),
+    agentMaxTotalTokens: Object.freeze({ min: 2000, max: 0xFFFFFFFF, step: 1000, default: 32000 }),
     agentTimeoutMs: Object.freeze({ min: 2000, max: 60000, step: 1000, default: 12000 }),
     vectorTopK: Object.freeze({ min: 8, max: 128, step: 4, default: 32 }),
     vectorMinScore: Object.freeze({ min: 0.10, max: 0.90, step: 0.05, default: 0.35 }),
@@ -32,9 +33,11 @@ export const WORLD_COMPILER_LIMITS = Object.freeze({
 
 export const DEFAULT_WORLD_COMPILER_SETTINGS = Object.freeze({
     mode: 'legacy',
+    embedding_source: 'remote',
     auto_vector_index_enabled: true,
     local_embedding_model: LOCAL_EMBEDDING_MODELS[0],
     adaptive_retrieval_agent_enabled: true,
+    offline_llm_compile_enabled: true,
     agent_max_steps: WORLD_COMPILER_LIMITS.agentMaxSteps.default,
     agent_max_total_tokens: WORLD_COMPILER_LIMITS.agentMaxTotalTokens.default,
     agent_timeout_ms: WORLD_COMPILER_LIMITS.agentTimeoutMs.default,
@@ -46,15 +49,15 @@ export const DEFAULT_WORLD_COMPILER_SETTINGS = Object.freeze({
 const MODE_HINT_KEYS = Object.freeze({
     legacy: Object.freeze({
         key: 'ttwc.mode_hint_legacy',
-        fallback: 'Classic green-light keyword scanning with no compiler rewrite.',
+        fallback: 'Classic native green-light keyword scanning (default) with no World Compiler.',
     }),
     compiler_local: Object.freeze({
         key: 'ttwc.mode_hint_compiler_local',
-        fallback: 'Local structured index and semantic recall with zero extra LLM calls.',
+        fallback: 'Local fallback when no LLM is available: lightweight structured index and local vector recall with zero extra LLM calls.',
     }),
     compiler_llm: Object.freeze({
         key: 'ttwc.mode_hint_compiler_llm',
-        fallback: 'LLM scene reconstructor with optional adaptive multi-step retrieval.',
+        fallback: 'Primary World Compiler mode: first-class LLM runtime condition evaluation, adaptive multi-step retrieval agent, and cached offline LLM semantic compilation.',
     }),
 });
 
@@ -65,6 +68,7 @@ const MODE_INHERITED_LEGACY_NOTE = Object.freeze({
 
 const AGENT_CONTROL_IDS = new Set([
     'ttwc_adaptive_retrieval_agent_enabled',
+    'ttwc_offline_llm_compile_enabled',
     'ttwc_agent_max_steps',
     'ttwc_agent_max_total_tokens',
     'ttwc_agent_timeout_ms',
@@ -147,7 +151,7 @@ export function normalizeAgentMaxSteps(value, fallback = DEFAULT_WORLD_COMPILER_
 }
 
 /**
- * Clamps agent_max_total_tokens into [2000, 64000].
+ * Preserve large user budgets within the backend's unsigned 32-bit field.
  * @param {unknown} value
  * @param {number} [fallback]
  * @returns {number}
@@ -225,6 +229,15 @@ export function normalizeAgentModelOverride(value) {
     return value.trim();
 }
 
+function normalizeApi(api) {
+    if (!api?.base_url) return null;
+    return {
+        base_url: String(api.base_url),
+        model: String(api.model ?? ''),
+        embedding_model: api.embedding_model || null,
+    };
+}
+
 /**
  * Normalizes a raw `world_compiler` settings object from TauriTavern settings.
  * @param {unknown} raw
@@ -240,6 +253,8 @@ export function normalizeWorldCompilerSettings(raw = null) {
     const modeInheritedFromLegacy = Boolean(source.mode_inherited_from_legacy) && explicitMode === null;
     return {
         mode: effectiveMode,
+        embedding_source: source.embedding_source === 'local' ? 'local' : 'remote',
+        ...(source.api ? { api: normalizeApi(source.api) } : {}),
         explicitMode,
         modeInheritedFromLegacy,
         auto_vector_index_enabled: typeof source.auto_vector_index_enabled === 'boolean'
@@ -249,6 +264,9 @@ export function normalizeWorldCompilerSettings(raw = null) {
         adaptive_retrieval_agent_enabled: typeof source.adaptive_retrieval_agent_enabled === 'boolean'
             ? source.adaptive_retrieval_agent_enabled
             : DEFAULT_WORLD_COMPILER_SETTINGS.adaptive_retrieval_agent_enabled,
+        offline_llm_compile_enabled: typeof source.offline_llm_compile_enabled === 'boolean'
+            ? source.offline_llm_compile_enabled
+            : DEFAULT_WORLD_COMPILER_SETTINGS.offline_llm_compile_enabled,
         agent_max_steps: normalizeAgentMaxSteps(source.agent_max_steps),
         agent_max_total_tokens: normalizeAgentMaxTotalTokens(source.agent_max_total_tokens),
         agent_timeout_ms: normalizeAgentTimeoutMs(source.agent_timeout_ms),
@@ -271,6 +289,8 @@ function applyWorldCompilerPatch(base, patch) {
     const nextInherited = hasMode ? false : base.modeInheritedFromLegacy;
     return {
         ...base,
+        ...(Object.hasOwn(patch, 'api') ? { api: normalizeApi(patch.api) } : {}),
+        embedding_source: patch.embedding_source ?? base.embedding_source,
         mode: nextMode,
         explicitMode: nextExplicitMode,
         modeInheritedFromLegacy: nextInherited,
@@ -287,6 +307,11 @@ function applyWorldCompilerPatch(base, patch) {
                 ? patch.adaptive_retrieval_agent_enabled
                 : base.adaptive_retrieval_agent_enabled)
             : base.adaptive_retrieval_agent_enabled,
+        offline_llm_compile_enabled: Object.hasOwn(patch, 'offline_llm_compile_enabled')
+            ? (typeof patch.offline_llm_compile_enabled === 'boolean'
+                ? patch.offline_llm_compile_enabled
+                : base.offline_llm_compile_enabled)
+            : base.offline_llm_compile_enabled,
         agent_max_steps: Object.hasOwn(patch, 'agent_max_steps')
             ? normalizeAgentMaxSteps(patch.agent_max_steps, base.agent_max_steps)
             : base.agent_max_steps,
@@ -371,6 +396,11 @@ function renderSettings(root, settings) {
         adaptiveAgentInput.checked = settings.adaptive_retrieval_agent_enabled;
     }
 
+    const offlineLlmCompileInput = root.querySelector('#ttwc_offline_llm_compile_enabled');
+    if (offlineLlmCompileInput instanceof HTMLInputElement) {
+        offlineLlmCompileInput.checked = settings.offline_llm_compile_enabled;
+    }
+
     const maxStepsInput = root.querySelector('#ttwc_agent_max_steps');
     if (maxStepsInput instanceof HTMLInputElement) {
         maxStepsInput.value = String(settings.agent_max_steps);
@@ -400,6 +430,107 @@ function renderSettings(root, settings) {
     if (modelOverrideInput instanceof HTMLInputElement) {
         modelOverrideInput.value = settings.agent_model_override;
     }
+}
+
+function normalizeApiBase(value) {
+    try {
+        const url = new URL(value.trim());
+        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password
+            || url.href.includes('?') || url.href.includes('#')) return null;
+        url.pathname = url.pathname.replace(/\/+$/, '') || '/v1';
+        if (/\/(chat\/completions|embeddings)$/.test(url.pathname)) return null;
+        return url.href;
+    } catch {
+        return null;
+    }
+}
+
+// Keep drafts separate from settings: an unrelated auto-save must never serialize a key
+// or replace a partially edited connection with the last persisted one.
+function bindConnection(root, persistPatch) {
+    const panel = root.querySelector('#ttwc_connection');
+    const source = panel.querySelector('#ttwc_api_source');
+    const url = panel.querySelector('#ttwc_base_url');
+    const key = panel.querySelector('#ttwc_api_key');
+    const model = panel.querySelector('#ttwc_model_id');
+    const embedding = panel.querySelector('#ttwc_embedding_source');
+    const embeddingModel = panel.querySelector('#ttwc_embedding_model');
+    const save = panel.querySelector('#ttwc_save_connection');
+    let saved = null;
+    let savedSource = 'remote';
+    let dirty = false;
+
+    function refresh() {
+        const custom = source.value === 'custom';
+        const remote = embedding.value === 'remote';
+        panel.querySelector('#ttwc_api_fields').hidden = !custom;
+        panel.querySelector('#ttwc_remote_fields').hidden = !remote || !custom;
+        panel.querySelector('#ttwc_remote_inactive').hidden = !remote || (custom && Boolean(embeddingModel.value.trim()));
+        root.querySelector('#ttwc_local_fields').hidden = remote;
+        root.querySelector('#ttwc_override_fields').hidden = custom;
+        panel.querySelector('#ttwc_connection_actions').hidden = !dirty && !custom;
+        key.placeholder = saved && normalizeApiBase(url.value) === saved.base_url
+            ? localize('ttwc.keep_key', 'Saved · Leave blank to keep')
+            : localize('ttwc.enter_key', 'Enter an API key for this address');
+    }
+
+    function render(api, embeddingSource, force = false) {
+        saved = api;
+        savedSource = embeddingSource;
+        if (dirty && !force) return;
+        dirty = false;
+        source.value = api ? 'custom' : 'inherit';
+        url.value = api?.base_url ?? '';
+        model.value = api?.model ?? '';
+        embedding.value = embeddingSource;
+        embeddingModel.value = api?.embedding_model ?? '';
+        key.value = '';
+        refresh();
+    }
+
+    function edit(event) {
+        dirty = true;
+        if (event.target === source && source.value === 'inherit') {
+            key.value = '';
+        }
+        refresh();
+    }
+    panel.addEventListener('input', edit);
+    panel.addEventListener('change', edit);
+
+    save.addEventListener('click', async () => {
+        const custom = source.value === 'custom';
+        const base = normalizeApiBase(url.value);
+        const remote = embedding.value === 'remote';
+        if (custom) {
+            if (!base) {
+                globalThis.toastr?.error?.(localize('ttwc.invalid_url', 'Enter an HTTP(S) base URL without credentials, query, fragment or operation path.'));
+                url.focus();
+                return;
+            }
+            if (!key.value.trim() && saved?.base_url !== base) {
+                globalThis.toastr?.error?.(localize('ttwc.enter_key', 'Enter an API key for this address'));
+                key.focus();
+                return;
+            }
+            if (!model.value.trim()) {
+                globalThis.toastr?.error?.(localize('ttwc.missing_model', 'Enter a model ID for each selected service.'));
+                model.focus();
+                return;
+            }
+        }
+        const api = custom ? {
+            base_url: base, model: model.value.trim(),
+            embedding_model: remote ? (embeddingModel.value.trim() || null)
+                : (saved?.base_url === base ? saved.embedding_model : null),
+        } : {};
+        await persistPatch({ api, embedding_source: embedding.value }, getAllInteractiveControls(root), 'ttwc.save_failed',
+            'Failed to save World Compiler setting: ${0}', () => {
+                render(saved, savedSource, true);
+                globalThis.toastr?.success?.(localize('ttwc.saved', 'Connection saved.'));
+            }, custom ? { api_key: key.value.trim(), locale: getSillyTavernLocale() } : undefined);
+    });
+    return render;
 }
 
 function getAllInteractiveControls(root) {
@@ -438,6 +569,7 @@ async function mountWorldCompilerExtension(options = {}) {
     let inFlightCount = 0;
     const disableCounts = new WeakMap();
     const resetButton = root.querySelector('#ttwc_reset_defaults');
+    const renderConnection = bindConnection(root, persistPatch);
 
     function syncControlDisabledState(control) {
         if (
@@ -453,6 +585,7 @@ async function mountWorldCompilerExtension(options = {}) {
 
     function renderCurrentSettings() {
         renderSettings(root, currentSettings);
+        renderConnection(currentSettings.api, currentSettings.embedding_source);
         for (const control of getAllInteractiveControls(root)) {
             syncControlDisabledState(control);
         }
@@ -499,7 +632,7 @@ async function mountWorldCompilerExtension(options = {}) {
         renderCurrentSettings();
     }
 
-    async function persistPatch(patch, controls, errorKey, errorFallback, onSuccess = null) {
+    async function persistPatch(patch, controls, errorKey, errorFallback, onSuccess = null, credential = undefined) {
         const previousSlice = {};
         for (const key of Object.keys(patch)) {
             previousSlice[key] = currentSettings[key];
@@ -515,7 +648,7 @@ async function mountWorldCompilerExtension(options = {}) {
         inFlightCount += 1;
 
         try {
-            const updated = await updateSettings({ world_compiler: patch });
+            const updated = await updateSettings({ world_compiler: patch }, credential);
             if (inFlightCount === 1 && updated && typeof updated === 'object' && updated.world_compiler && typeof updated.world_compiler === 'object') {
                 currentSettings = normalizeWorldCompilerSettings(updated.world_compiler);
             } else {
@@ -618,6 +751,22 @@ async function mountWorldCompilerExtension(options = {}) {
                 void persistPatch(
                     { adaptive_retrieval_agent_enabled: nextEnabled },
                     [adaptiveAgentInput],
+                    'ttwc.save_failed',
+                    'Failed to save World Compiler setting: ${0}',
+                );
+            });
+        }
+
+        const offlineLlmCompileInput = root.querySelector('#ttwc_offline_llm_compile_enabled');
+        if (offlineLlmCompileInput instanceof HTMLInputElement) {
+            offlineLlmCompileInput.addEventListener('change', () => {
+                const nextEnabled = offlineLlmCompileInput.checked;
+                if (nextEnabled === currentSettings.offline_llm_compile_enabled) {
+                    return;
+                }
+                void persistPatch(
+                    { offline_llm_compile_enabled: nextEnabled },
+                    [offlineLlmCompileInput],
                     'ttwc.save_failed',
                     'Failed to save World Compiler setting: ${0}',
                 );
@@ -743,11 +892,12 @@ async function mountWorldCompilerExtension(options = {}) {
         if (resetButton instanceof HTMLButtonElement) {
             resetButton.addEventListener('click', () => {
                 void persistPatch(
-                    { ...DEFAULT_WORLD_COMPILER_SETTINGS },
+                    { ...DEFAULT_WORLD_COMPILER_SETTINGS, ...(currentSettings.api ? { api: {} } : {}) },
                     getAllInteractiveControls(root),
                     'ttwc.reset_failed',
                     'Failed to reset World Compiler settings: ${0}',
                     () => {
+                        renderConnection(null, DEFAULT_WORLD_COMPILER_SETTINGS.embedding_source, true);
                         globalThis.toastr?.success?.(
                             localize('ttwc.reset_success', 'World Compiler settings reset to defaults.'),
                         );

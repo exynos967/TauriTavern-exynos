@@ -79,6 +79,14 @@ test('manifest, locale key parity (en/zh-cn/zh-tw), container wiring, and legacy
     expect(modeHintEl).not.toBeNull();
     expect(modeHintEl.hasAttribute('data-i18n')).toBe(false);
 
+    // Pill order positions LLM + Agent (Primary) right after Legacy, followed by Local Fallback.
+    const pillValues = Array.from(templateDoc.querySelectorAll('input[name="ttwc_mode"]'))
+        .map((input) => input.getAttribute('value'));
+    expect(pillValues).toEqual(['legacy', 'compiler_llm', 'compiler_local']);
+    expect(en['ttwc.mode_compiler_llm']).toContain('LLM + Agent');
+    expect(zhCn['ttwc.mode_compiler_llm']).toContain('LLM + Agent');
+    expect(zhTw['ttwc.mode_compiler_llm']).toContain('LLM + Agent');
+
     // index.html mounts #tauritavern_world_compiler_container inside #extensions_settings2 next to version container.
     const indexDoc = new DOMParser().parseFromString(indexHtml, 'text/html');
     const extensionsSettings2 = indexDoc.querySelector('#extensions_settings2');
@@ -101,16 +109,18 @@ test('normalizeWorldCompilerSettings handles defaults, case/whitespace, clamping
     const mod = await load(`${EXT_BASE}/index.js`);
     expect(mod.WORLD_COMPILER_LIMITS).toMatchObject({
         agentMaxSteps: { min: 1, max: 4, default: 3 },
-        agentMaxTotalTokens: { min: 2000, max: 64000, default: 12000 },
+        agentMaxTotalTokens: { min: 2000, max: 0xFFFFFFFF, default: 32000 },
         agentTimeoutMs: { min: 2000, max: 60000, default: 12000 },
     });
     expect(mod.DEFAULT_WORLD_COMPILER_SETTINGS).toEqual({
         mode: 'legacy',
+        embedding_source: 'remote',
         auto_vector_index_enabled: true,
         local_embedding_model: 'Qwen/Qwen3-Embedding-0.6B',
         adaptive_retrieval_agent_enabled: true,
+        offline_llm_compile_enabled: true,
         agent_max_steps: 3,
-        agent_max_total_tokens: 12000,
+        agent_max_total_tokens: 32000,
         agent_timeout_ms: 12000,
         vector_top_k: 32,
         vector_min_score: 0.35,
@@ -155,9 +165,11 @@ test('normalizeWorldCompilerSettings handles defaults, case/whitespace, clamping
     // Valid values with surrounding whitespace / mixed casing normalize cleanly.
     expect(mod.normalizeWorldCompilerSettings({
         mode: '  COMPILER_LLM ',
+        embedding_source: 'local',
         auto_vector_index_enabled: false,
         local_embedding_model: ' microsoft/harrier-oss-v1-270m ',
         adaptive_retrieval_agent_enabled: false,
+        offline_llm_compile_enabled: false,
         agent_max_steps: 4,
         agent_max_total_tokens: 24000,
         agent_timeout_ms: 18500,
@@ -168,9 +180,11 @@ test('normalizeWorldCompilerSettings handles defaults, case/whitespace, clamping
         mode: 'compiler_llm',
         explicitMode: 'compiler_llm',
         modeInheritedFromLegacy: false,
+        embedding_source: 'local',
         auto_vector_index_enabled: false,
         local_embedding_model: 'microsoft/harrier-oss-v1-270m',
         adaptive_retrieval_agent_enabled: false,
+        offline_llm_compile_enabled: false,
         agent_max_steps: 4,
         agent_max_total_tokens: 24000,
         agent_timeout_ms: 18500,
@@ -182,9 +196,11 @@ test('normalizeWorldCompilerSettings handles defaults, case/whitespace, clamping
     // Clamping bounds and invalid values.
     expect(mod.normalizeWorldCompilerSettings({
         mode: 'unknown_mode',
+        embedding_source: 'invalid',
         auto_vector_index_enabled: 'yes',
         local_embedding_model: 'unknown/model',
         adaptive_retrieval_agent_enabled: 0,
+        offline_llm_compile_enabled: 'false',
         agent_max_steps: 99,
         agent_max_total_tokens: 999999,
         agent_timeout_ms: 500,
@@ -195,11 +211,13 @@ test('normalizeWorldCompilerSettings handles defaults, case/whitespace, clamping
         mode: 'legacy',
         explicitMode: 'legacy',
         modeInheritedFromLegacy: false,
+        embedding_source: 'remote',
         auto_vector_index_enabled: true,
         local_embedding_model: 'Qwen/Qwen3-Embedding-0.6B',
         adaptive_retrieval_agent_enabled: true,
+        offline_llm_compile_enabled: true,
         agent_max_steps: 4,
-        agent_max_total_tokens: 64000,
+        agent_max_total_tokens: 999999,
         agent_timeout_ms: 2000,
         vector_top_k: 8,
         vector_min_score: 0.9,
@@ -211,8 +229,9 @@ test('normalizeWorldCompilerSettings handles defaults, case/whitespace, clamping
     expect(mod.normalizeAgentMaxSteps('')).toBe(3);
     expect(mod.normalizeAgentMaxSteps('abc', 4)).toBe(4);
     expect(mod.normalizeAgentMaxTotalTokens(100)).toBe(2000);
-    expect(mod.normalizeAgentMaxTotalTokens(99999)).toBe(64000);
-    expect(mod.normalizeAgentMaxTotalTokens('')).toBe(12000);
+    expect(mod.normalizeAgentMaxTotalTokens(99999)).toBe(99999);
+    expect(mod.normalizeAgentMaxTotalTokens(2 ** 32)).toBe(0xFFFFFFFF);
+    expect(mod.normalizeAgentMaxTotalTokens('')).toBe(32000);
     expect(mod.normalizeAgentMaxTotalTokens('abc', 16000)).toBe(16000);
     expect(mod.normalizeAgentTimeoutMs(100)).toBe(2000);
     expect(mod.normalizeAgentTimeoutMs(99999)).toBe(60000);
@@ -224,19 +243,93 @@ test('normalizeWorldCompilerSettings handles defaults, case/whitespace, clamping
     expect(mod.normalizeVectorMinScore(Number.NaN, 0.45)).toBe(0.45);
 });
 
-test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls back on error, and resets defaults', async () => {
+test('compiler connection stores no key in settings, switches embedding sources and preserves drafts', async () => {
     const { window, load, startHost, close } = await createFrontend();
     onTestFinished(close);
     await startHost();
     await load('script.js');
+    const mod = await load(`${EXT_BASE}/index.js`);
+    const container = window.document.createElement('div');
+    window.document.body.appendChild(container);
+    onTestFinished(() => container.remove());
+    let saved = { mode: 'compiler_llm' };
+    const calls = [];
+    const controller = await mod.initWorldCompilerExtension({
+        container, renderTemplate: () => frontendText(`${EXT_BASE}/settings.html`),
+        getSettings: async () => ({ world_compiler: saved }),
+        updateSettings: async (dto, credential) => {
+            calls.push({ dto, credential });
+            saved = { ...saved, ...dto.world_compiler };
+            return { world_compiler: saved };
+        },
+    });
+    const field = id => controller.root.querySelector('#ttwc_' + id);
+    const change = (id, value) => {
+        field(id).value = value;
+        field(id).dispatchEvent(new window.Event('change', { bubbles: true }));
+    };
+    const save = async () => {
+        field('save_connection').click();
+        await expect.poll(() => field('save_connection').disabled).toBe(false);
+    };
+    expect(field('embedding_source').value).toBe('remote');
+    expect(field('local_fields').hidden).toBe(true);
+    expect(field('remote_inactive').hidden).toBe(false);
+    change('api_source', 'custom');
+    expect(field('api_source').value).toBe('custom');
+    expect(field('local_fields').hidden).toBe(true);
+    change('base_url', 'https://side.example/v1');
+    change('api_key', 'synthetic-secret');
+    change('model_id', 'side-chat');
+    change('embedding_model', 'side-embed');
+    field('auto_vector_index_enabled').click();
+    await expect.poll(() => field('auto_vector_index_enabled').disabled).toBe(false);
+    expect(field('api_key').value).toBe('synthetic-secret');
+    expect(calls[0].credential).toBeUndefined();
+    await save();
+    expect(calls.at(-1).credential.api_key).toBe('synthetic-secret');
+    expect(saved.api).toEqual({ base_url: 'https://side.example/v1', model: 'side-chat', embedding_model: 'side-embed' });
+    expect(JSON.stringify(controller.getCurrentSettings())).not.toContain('synthetic-secret');
+    expect(field('api_key').value).toBe('');
+    change('base_url', 'https://other.example/v1');
+    await save();
+    expect(calls).toHaveLength(2);
+    change('base_url', 'https://side.example/v1/');
+    change('embedding_source', 'local');
+    await save();
+    expect(calls).toHaveLength(3);
+    expect(saved.api.base_url).toBe('https://side.example/v1');
+    expect(calls.at(-1).credential.api_key).toBe('');
+    expect(saved.embedding_source).toBe('local');
+    expect(saved.api.embedding_model).toBe('side-embed');
+    await controller.reload();
+    expect(field('embedding_source').value).toBe('local');
+    expect(field('local_fields').hidden).toBe(false);
+    change('embedding_source', 'remote');
+    expect(field('embedding_model').value).toBe('side-embed');
+    await save();
+    expect(saved.embedding_source).toBe('remote');
+    change('api_source', 'inherit');
+    await save();
+    expect(field('api_fields').hidden).toBe(true);
+    expect(field('override_fields').hidden).toBe(false);
+    expect(saved.api).toEqual({});
+    expect(field('embedding_source').value).toBe('remote');
+    expect(field('remote_inactive').hidden).toBe(false);
+    change('embedding_source', 'local');
+    await save();
+    expect(saved.embedding_source).toBe('local');
+    field('reset_defaults').click();
+    await expect.poll(() => field('reset_defaults').disabled).toBe(false);
+    expect(saved.embedding_source).toBe('remote');
+    expect(field('local_fields').hidden).toBe(true);
+});
 
-    // Verify legacy world_info_compiler_mode is no longer exported from world-info.js.
-    const wi = await load('scripts/world-info.js');
-    expect(wi.world_info_compiler_mode).toBeUndefined();
-    expect(wi.normalizeWorldInfoCompilerMode).toBeUndefined();
-    expect(Object.hasOwn(wi.getWorldInfoSettings(), 'world_info_compiler_mode')).toBe(false);
+test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls back on error, and resets defaults', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
 
-    // Backend mock state simulating Rust WorldCompilerSettingsDto (mode unset -> null, effective_mode -> 'legacy').
+    // An explicitly saved 12k budget must survive hydration until Reset Defaults.
     let persistedWorldCompiler = {
         mode: null,
         effective_mode: 'legacy',
@@ -244,6 +337,7 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
         auto_vector_index_enabled: true,
         local_embedding_model: 'Qwen/Qwen3-Embedding-0.6B',
         adaptive_retrieval_agent_enabled: true,
+        offline_llm_compile_enabled: true,
         agent_max_steps: 3,
         agent_max_total_tokens: 12000,
         agent_timeout_ms: 12000,
@@ -292,6 +386,14 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
         if (window.__TAURI_INTERNALS__) window.__TAURI_INTERNALS__.invoke = origInvoke;
     });
 
+    // Bootstrap caches native settings, so install the persisted fixture before startup.
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+    expect(wi.world_info_compiler_mode).toBeUndefined();
+    expect(wi.normalizeWorldInfoCompilerMode).toBeUndefined();
+    expect(Object.hasOwn(wi.getWorldInfoSettings(), 'world_info_compiler_mode')).toBe(false);
+
     const toastErrors = [];
     const origToastError = window.toastr.error;
     window.toastr.error = (...args) => toastErrors.push(args.map(String).join(' '));
@@ -317,6 +419,7 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     const autoVectorToggle = root.querySelector('#ttwc_auto_vector_index_enabled');
     const modelSelect = root.querySelector('#ttwc_local_embedding_model');
     const adaptiveToggle = root.querySelector('#ttwc_adaptive_retrieval_agent_enabled');
+    const offlineCompileToggle = root.querySelector('#ttwc_offline_llm_compile_enabled');
     const maxStepsInput = root.querySelector('#ttwc_agent_max_steps');
     const maxTotalTokensInput = root.querySelector('#ttwc_agent_max_total_tokens');
     const timeoutMsInput = root.querySelector('#ttwc_agent_timeout_ms');
@@ -340,6 +443,9 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     expect(modelSelect.value).toBe('Qwen/Qwen3-Embedding-0.6B');
     expect(adaptiveToggle.checked).toBe(true);
     expect(adaptiveToggle.disabled).toBe(true);
+    expect(offlineCompileToggle.checked).toBe(true);
+    expect(offlineCompileToggle.disabled).toBe(true);
+    expect(offlineCompileToggle.closest('.ttwc-agent-only')?.classList.contains('ttwc-is-dimmed')).toBe(true);
     expect(maxStepsInput.value).toBe('3');
     expect(maxStepsInput.disabled).toBe(true);
     expect(maxTotalTokensInput.value).toBe('12000');
@@ -364,6 +470,8 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     expect(modeHint.textContent).not.toBe(legacyHintText);
     expect(modeHint.classList.contains('ttwc-hint-active')).toBe(true);
     expect(adaptiveToggle.disabled).toBe(true);
+    expect(offlineCompileToggle.disabled).toBe(true);
+    expect(offlineCompileToggle.closest('.ttwc-agent-only')?.classList.contains('ttwc-is-dimmed')).toBe(true);
     expect(maxStepsInput.disabled).toBe(true);
     expect(maxTotalTokensInput.disabled).toBe(true);
     expect(timeoutMsInput.disabled).toBe(true);
@@ -376,6 +484,8 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     expect(updateCalls.at(-1)).toEqual({ world_compiler: { mode: 'compiler_llm' } });
     await expect.poll(() => modeRadio('compiler_llm').disabled).toBe(false);
     expect(adaptiveToggle.disabled).toBe(false);
+    expect(offlineCompileToggle.disabled).toBe(false);
+    expect(offlineCompileToggle.closest('.ttwc-agent-only')?.classList.contains('ttwc-is-dimmed')).toBe(false);
     expect(maxStepsInput.disabled).toBe(false);
     expect(maxTotalTokensInput.disabled).toBe(false);
     expect(maxTotalTokensInput.closest('.ttwc-agent-only')?.classList.contains('ttwc-is-dimmed')).toBe(false);
@@ -383,7 +493,7 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     expect(timeoutMsInput.closest('.ttwc-agent-only')?.classList.contains('ttwc-is-dimmed')).toBe(false);
     expect(overrideInput.disabled).toBe(false);
 
-    // 3. Toggle auto_vector_index_enabled and adaptive_retrieval_agent_enabled.
+    // 3. Toggle auto_vector_index_enabled, adaptive_retrieval_agent_enabled, and offline_llm_compile_enabled.
     autoVectorToggle.checked = false;
     fireChange(autoVectorToggle);
     await expect.poll(() => updateCalls.length).toBe(3);
@@ -396,10 +506,17 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     expect(updateCalls.at(-1)).toEqual({ world_compiler: { adaptive_retrieval_agent_enabled: false } });
     await expect.poll(() => adaptiveToggle.disabled).toBe(false);
 
+    offlineCompileToggle.checked = false;
+    fireChange(offlineCompileToggle);
+    await expect.poll(() => updateCalls.length).toBe(5);
+    expect(updateCalls.at(-1)).toEqual({ world_compiler: { offline_llm_compile_enabled: false } });
+    await expect.poll(() => offlineCompileToggle.disabled).toBe(false);
+    expect(persistedWorldCompiler.offline_llm_compile_enabled).toBe(false);
+
     // 4. Switch local embedding model.
     modelSelect.value = 'hotchpotch/bekko-embedding-v1-a8m';
     fireChange(modelSelect);
-    await expect.poll(() => updateCalls.length).toBe(5);
+    await expect.poll(() => updateCalls.length).toBe(6);
     expect(updateCalls.at(-1)).toEqual({
         world_compiler: { local_embedding_model: 'hotchpotch/bekko-embedding-v1-a8m' },
     });
@@ -408,35 +525,35 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     // 5. Numeric inputs clamp out-of-range values before persisting.
     maxStepsInput.value = '9';
     fireChange(maxStepsInput);
-    await expect.poll(() => updateCalls.length).toBe(6);
+    await expect.poll(() => updateCalls.length).toBe(7);
     expect(updateCalls.at(-1)).toEqual({ world_compiler: { agent_max_steps: 4 } });
     await expect.poll(() => maxStepsInput.disabled).toBe(false);
     expect(maxStepsInput.value).toBe('4');
 
     maxTotalTokensInput.value = '99999';
     fireChange(maxTotalTokensInput);
-    await expect.poll(() => updateCalls.length).toBe(7);
-    expect(updateCalls.at(-1)).toEqual({ world_compiler: { agent_max_total_tokens: 64000 } });
+    await expect.poll(() => updateCalls.length).toBe(8);
+    expect(updateCalls.at(-1)).toEqual({ world_compiler: { agent_max_total_tokens: 99999 } });
     await expect.poll(() => maxTotalTokensInput.disabled).toBe(false);
-    expect(maxTotalTokensInput.value).toBe('64000');
+    expect(maxTotalTokensInput.value).toBe('99999');
 
     timeoutMsInput.value = '500';
     fireChange(timeoutMsInput);
-    await expect.poll(() => updateCalls.length).toBe(8);
+    await expect.poll(() => updateCalls.length).toBe(9);
     expect(updateCalls.at(-1)).toEqual({ world_compiler: { agent_timeout_ms: 2000 } });
     await expect.poll(() => timeoutMsInput.disabled).toBe(false);
     expect(timeoutMsInput.value).toBe('2000');
 
     topKInput.value = '256';
     fireChange(topKInput);
-    await expect.poll(() => updateCalls.length).toBe(9);
+    await expect.poll(() => updateCalls.length).toBe(10);
     expect(updateCalls.at(-1)).toEqual({ world_compiler: { vector_top_k: 128 } });
     await expect.poll(() => topKInput.disabled).toBe(false);
     expect(topKInput.value).toBe('128');
 
     minScoreInput.value = '0.02';
     fireChange(minScoreInput);
-    await expect.poll(() => updateCalls.length).toBe(10);
+    await expect.poll(() => updateCalls.length).toBe(11);
     expect(updateCalls.at(-1)).toEqual({ world_compiler: { vector_min_score: 0.1 } });
     await expect.poll(() => minScoreInput.disabled).toBe(false);
     expect(minScoreInput.value).toBe('0.10');
@@ -444,7 +561,7 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     // 6. Save and clear agent_model_override.
     overrideInput.value = '  deepseek-flash  ';
     fireChange(overrideInput);
-    await expect.poll(() => updateCalls.length).toBe(11);
+    await expect.poll(() => updateCalls.length).toBe(12);
     expect(updateCalls.at(-1)).toEqual({ world_compiler: { agent_model_override: 'deepseek-flash' } });
     await expect.poll(() => overrideInput.disabled).toBe(false);
     expect(overrideInput.value).toBe('deepseek-flash');
@@ -452,7 +569,7 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
 
     overrideInput.value = '   ';
     fireChange(overrideInput);
-    await expect.poll(() => updateCalls.length).toBe(12);
+    await expect.poll(() => updateCalls.length).toBe(13);
     expect(updateCalls.at(-1)).toEqual({ world_compiler: { agent_model_override: '' } });
     await expect.poll(() => overrideInput.disabled).toBe(false);
     expect(overrideInput.value).toBe('');
@@ -461,7 +578,7 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     // Re-set override so we can verify reset clears it too.
     overrideInput.value = 'gpt-4.1-mini';
     fireChange(overrideInput);
-    await expect.poll(() => updateCalls.length).toBe(13);
+    await expect.poll(() => updateCalls.length).toBe(14);
     await expect.poll(() => overrideInput.disabled).toBe(false);
     expect(overrideInput.value).toBe('gpt-4.1-mini');
 
@@ -483,43 +600,52 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     expect(autoVectorToggle.checked).toBe(false);
     expect(toastErrors[1]).toContain('Toggle persist failed');
 
+    nextUpdateError = new Error('Offline compile persist failed');
+    offlineCompileToggle.checked = true;
+    fireChange(offlineCompileToggle);
+    await expect.poll(() => toastErrors.length).toBe(3);
+    await expect.poll(() => offlineCompileToggle.disabled).toBe(false);
+    expect(offlineCompileToggle.checked).toBe(false);
+    expect(toastErrors[2]).toContain('Offline compile persist failed');
+
     nextUpdateError = new Error('Top-K persist failed');
     topKInput.value = '64';
     fireChange(topKInput);
-    await expect.poll(() => toastErrors.length).toBe(3);
+    await expect.poll(() => toastErrors.length).toBe(4);
     await expect.poll(() => topKInput.disabled).toBe(false);
     expect(topKInput.value).toBe('128');
-    expect(toastErrors[2]).toContain('Top-K persist failed');
+    expect(toastErrors[3]).toContain('Top-K persist failed');
 
     nextUpdateError = new Error('Token budget persist failed');
     maxTotalTokensInput.value = '16000';
     fireChange(maxTotalTokensInput);
-    await expect.poll(() => toastErrors.length).toBe(4);
+    await expect.poll(() => toastErrors.length).toBe(5);
     await expect.poll(() => maxTotalTokensInput.disabled).toBe(false);
-    expect(maxTotalTokensInput.value).toBe('64000');
-    expect(toastErrors[3]).toContain('Token budget persist failed');
+    expect(maxTotalTokensInput.value).toBe('99999');
+    expect(toastErrors[4]).toContain('Token budget persist failed');
 
     nextUpdateError = new Error('Timeout persist failed');
     timeoutMsInput.value = '30000';
     fireChange(timeoutMsInput);
-    await expect.poll(() => toastErrors.length).toBe(5);
+    await expect.poll(() => toastErrors.length).toBe(6);
     await expect.poll(() => timeoutMsInput.disabled).toBe(false);
     expect(timeoutMsInput.value).toBe('2000');
-    expect(toastErrors[4]).toContain('Timeout persist failed');
+    expect(toastErrors[5]).toContain('Timeout persist failed');
 
     nextUpdateError = new Error('Reset persist failed');
     resetButton.click();
-    await expect.poll(() => toastErrors.length).toBe(6);
+    await expect.poll(() => toastErrors.length).toBe(7);
     await expect.poll(() => resetButton.disabled).toBe(false);
     expect(modeRadio('compiler_llm').checked).toBe(true);
-    expect(maxTotalTokensInput.value).toBe('64000');
+    expect(offlineCompileToggle.checked).toBe(false);
+    expect(maxTotalTokensInput.value).toBe('99999');
     expect(timeoutMsInput.value).toBe('2000');
     expect(overrideInput.value).toBe('gpt-4.1-mini');
-    expect(toastErrors[5]).toContain('Reset persist failed');
+    expect(toastErrors[6]).toContain('Reset persist failed');
 
     // 8. Reset Defaults persists defaults and restores every DOM control.
     resetButton.click();
-    await expect.poll(() => updateCalls.length).toBe(20);
+    await expect.poll(() => updateCalls.length).toBe(22);
     expect(updateCalls.at(-1)).toEqual({
         world_compiler: mod.DEFAULT_WORLD_COMPILER_SETTINGS,
     });
@@ -531,9 +657,12 @@ test('world compiler panel hydrates DOM, persists edits, clamps inputs, rolls ba
     expect(modelSelect.value).toBe('Qwen/Qwen3-Embedding-0.6B');
     expect(adaptiveToggle.checked).toBe(true);
     expect(adaptiveToggle.disabled).toBe(true);
+    expect(offlineCompileToggle.checked).toBe(true);
+    expect(offlineCompileToggle.disabled).toBe(true);
+    expect(persistedWorldCompiler.offline_llm_compile_enabled).toBe(true);
     expect(maxStepsInput.value).toBe('3');
     expect(maxStepsInput.disabled).toBe(true);
-    expect(maxTotalTokensInput.value).toBe('12000');
+    expect(maxTotalTokensInput.value).toBe('32000');
     expect(maxTotalTokensInput.disabled).toBe(true);
     expect(timeoutMsInput.value).toBe('12000');
     expect(timeoutMsInput.disabled).toBe(true);
@@ -609,6 +738,7 @@ test('world compiler panel displays legacy-inherited compiler_llm, rolls back cl
         auto_vector_index_enabled: true,
         local_embedding_model: 'Qwen/Qwen3-Embedding-0.6B',
         adaptive_retrieval_agent_enabled: true,
+        offline_llm_compile_enabled: true,
         agent_max_steps: 3,
         agent_max_total_tokens: 12000,
         agent_timeout_ms: 12000,
@@ -622,6 +752,7 @@ test('world compiler panel displays legacy-inherited compiler_llm, rolls back cl
     const modeRadio = (value) => root.querySelector(`input[name="ttwc_mode"][value="${value}"]`);
     const modeHint = root.querySelector('#ttwc_mode_hint');
     const adaptiveToggle = root.querySelector('#ttwc_adaptive_retrieval_agent_enabled');
+    const offlineCompileToggle = root.querySelector('#ttwc_offline_llm_compile_enabled');
     const maxStepsInput = root.querySelector('#ttwc_agent_max_steps');
     const maxTotalTokensInput = root.querySelector('#ttwc_agent_max_total_tokens');
     const timeoutMsInput = root.querySelector('#ttwc_agent_timeout_ms');
@@ -639,11 +770,12 @@ test('world compiler panel displays legacy-inherited compiler_llm, rolls back cl
         modeInheritedFromLegacy: true,
     });
     expect(adaptiveToggle.disabled).toBe(false);
+    expect(offlineCompileToggle.disabled).toBe(false);
     expect(maxStepsInput.disabled).toBe(false);
     expect(maxTotalTokensInput.disabled).toBe(false);
     expect(timeoutMsInput.disabled).toBe(false);
     expect(overrideInput.disabled).toBe(false);
-    expect(agentSections.length).toBe(5);
+    expect(agentSections.length).toBe(6);
     expect(agentSections.every((el) => !el.classList.contains('ttwc-is-dimmed'))).toBe(true);
     expect(modeHint.classList.contains('ttwc-hint-active')).toBe(true);
     expect(modeHint.classList.contains('ttwc-hint-inherited')).toBe(true);
@@ -666,6 +798,7 @@ test('world compiler panel displays legacy-inherited compiler_llm, rolls back cl
     expect(modeRadio('compiler_llm').checked).toBe(true);
     expect(modeRadio('legacy').checked).toBe(false);
     expect(adaptiveToggle.disabled).toBe(false);
+    expect(offlineCompileToggle.disabled).toBe(false);
     expect(maxStepsInput.disabled).toBe(false);
     expect(maxTotalTokensInput.disabled).toBe(false);
     expect(timeoutMsInput.disabled).toBe(false);
@@ -688,6 +821,7 @@ test('world compiler panel displays legacy-inherited compiler_llm, rolls back cl
     expect(modeRadio('legacy').checked).toBe(true);
     expect(modeRadio('compiler_llm').checked).toBe(false);
     expect(adaptiveToggle.disabled).toBe(true);
+    expect(offlineCompileToggle.disabled).toBe(true);
     expect(maxStepsInput.disabled).toBe(true);
     expect(maxTotalTokensInput.disabled).toBe(true);
     expect(timeoutMsInput.disabled).toBe(true);

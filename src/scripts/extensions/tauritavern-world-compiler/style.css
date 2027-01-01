@@ -8,6 +8,23 @@
     display: none !important;
 }
 
+#tauritavern_world_compiler_settings .ttwc-fields {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+}
+
+#ttwc_connection .text_pole {
+    width: 100%;
+    min-width: 0;
+    margin: 0 0 4px;
+}
+
+#ttwc_connection .ttwc-actions {
+    padding: 0;
+    justify-content: flex-end;
+}
+
 #tauritavern_world_compiler_settings .ttwc-card {
     border: 1px solid var(--SmartThemeBorderColor);
     border-radius: 10px;

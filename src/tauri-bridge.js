@@ -380,12 +380,12 @@ export async function getChatBackupStorageStats() {
     return invokeWithHostNormalization('get_chat_backup_storage_stats');
 }
 
-export async function updateTauriTavernSettings(dto) {
+export async function updateTauriTavernSettings(dto, credential = undefined) {
     if (!isPlainObject(dto)) {
         throw new Error('Invalid TauriTavern settings DTO');
     }
 
-    return invokeWithHostNormalization('update_tauritavern_settings', { dto });
+    return invokeWithHostNormalization('update_tauritavern_settings', credential ? { dto, credential } : { dto });
 }
 
 export async function exchangeOpenRouterCode(code, codeVerifier) {
