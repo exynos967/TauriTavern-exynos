@@ -80,7 +80,7 @@ use tt_domain::models::agent::{AgentChatRef, AgentModelContentPart, AgentModelRo
 use tt_domain::models::chat::{Chat, ChatMessage};
 use tt_domain::models::preset::PresetDocument;
 use tt_domain::models::settings::{
-    TauriTavernSettings, WorldCompilerEmbeddingSource, WorldCompilerSettings,
+    TauriTavernSettings, WorldCompilerApi, WorldCompilerEmbeddingSource, WorldCompilerSettings,
 };
 use tt_domain::models::world_info::compiler::ir::{
     CompiledEntryRecord, CompiledUnit, EntryAudience, EntrySemanticRole, UnitKind,
@@ -975,6 +975,131 @@ where
     Err(last_error)
 }
 
+/// Metadata for a verified read-only copy of the host vector database snapshot.
+#[derive(Debug, Clone)]
+struct CopiedVectorSnapshotInfo {
+    source_file_name: &'static str,
+    dest_path: PathBuf,
+    bytes: u64,
+    needs_legacy_worldinfo_migration: bool,
+}
+
+/// Copies an existing host vector DB (`vectors-v2.redb`, falling back to legacy
+/// `worldinfo-v1.redb` or `vectors.redb`) from `live_vectors_dir` into `snap_vectors_dir`
+/// using strictly read-only OS file reads plus a pre/post `(len, modified)` consistency check
+/// with bounded retry so the eval harness never opens, locks, mutates, or reads a torn live DB.
+///
+/// Legacy v1 files keep their original filename inside `snap_vectors_dir` and set
+/// `needs_legacy_worldinfo_migration = true` so `prepare_isolated_vector_store` migrates them
+/// into the unified `vectors-v2.redb` under the production `"worldinfo"` namespace.
+fn copy_vector_db_snapshot_readonly(
+    live_vectors_dir: &Path,
+    snap_vectors_dir: &Path,
+) -> Result<Option<CopiedVectorSnapshotInfo>, String> {
+    const MAX_ATTEMPTS: usize = 3;
+
+    let mut chosen: Option<(&'static str, PathBuf, bool)> = None;
+    for (candidate_name, is_legacy) in [
+        ("vectors-v2.redb", false),
+        ("worldinfo-v1.redb", true),
+        ("vectors.redb", true),
+    ] {
+        let src_path = live_vectors_dir.join(candidate_name);
+        if src_path.is_file() {
+            chosen = Some((candidate_name, src_path, is_legacy));
+            break;
+        }
+    }
+    let Some((source_file_name, src_path, needs_legacy_worldinfo_migration)) = chosen else {
+        return Ok(None);
+    };
+    let dest_path = snap_vectors_dir.join(source_file_name);
+
+    let mut last_error = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let pre_meta = fs::metadata(&src_path).map_err(|err| {
+            format!(
+                "Failed to stat live vector DB '{}': {err}",
+                src_path.display()
+            )
+        })?;
+        let pre_fp = (pre_meta.len(), pre_meta.modified().ok());
+
+        let _ = fs::remove_file(&dest_path);
+        fs::copy(&src_path, &dest_path).map_err(|err| {
+            format!(
+                "Failed to copy read-only vector DB snapshot '{}' -> '{}': {err}",
+                src_path.display(),
+                dest_path.display()
+            )
+        })?;
+
+        let post_meta = fs::metadata(&src_path).map_err(|err| {
+            let _ = fs::remove_file(&dest_path);
+            format!(
+                "Failed to re-stat live vector DB '{}': {err}",
+                src_path.display()
+            )
+        })?;
+        let post_fp = (post_meta.len(), post_meta.modified().ok());
+        let dest_len = fs::metadata(&dest_path)
+            .map(|m| m.len())
+            .unwrap_or_default();
+
+        if pre_fp == post_fp && dest_len == pre_fp.0 {
+            ensure_snapshot_file_writable(&dest_path)?;
+            return Ok(Some(CopiedVectorSnapshotInfo {
+                source_file_name,
+                dest_path,
+                bytes: dest_len,
+                needs_legacy_worldinfo_migration,
+            }));
+        }
+
+        let _ = fs::remove_file(&dest_path);
+        last_error = format!(
+            "Live vector DB '{}' changed concurrently during read-only snapshot attempt {attempt}/{MAX_ATTEMPTS} (pre_len={}, post_len={}, dest_len={dest_len})",
+            src_path.display(),
+            pre_fp.0,
+            post_fp.0,
+        );
+        if attempt < MAX_ATTEMPTS {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    Err(last_error)
+}
+
+/// Opens the isolated `vectors-v2.redb` store inside `snap_vectors_dir`, migrating any copied
+/// legacy `worldinfo-v1.redb` / `vectors.redb` snapshot into the production `"worldinfo"`
+/// namespace using `RedbVectorStore::migrate_legacy_redb_file` (never touching live host files).
+async fn prepare_isolated_vector_store(
+    snap_vectors_dir: &Path,
+    copied_snapshot: Option<&CopiedVectorSnapshotInfo>,
+) -> Result<(Arc<RedbVectorStore>, usize), String> {
+    let store = Arc::new(RedbVectorStore::with_cache_size(
+        snap_vectors_dir.join("vectors-v2.redb"),
+        4 * 1024 * 1024,
+    ));
+    let migrated = if let Some(info) = copied_snapshot
+        && info.needs_legacy_worldinfo_migration
+    {
+        store
+            .migrate_legacy_redb_file(&info.dest_path, "worldinfo")
+            .await
+            .map_err(|err| {
+                format!(
+                    "Failed to migrate isolated legacy vector snapshot '{}': {err}",
+                    info.source_file_name
+                )
+            })?
+    } else {
+        0
+    };
+    Ok((store, migrated))
+}
+
 /// Isolated provider & real-DB runtime backed strictly by a temporary read-only copy
 /// of `<data_root>/_tauritavern/library.db`. Dropping this struct deletes the temp copy.
 struct IsolatedProviderRuntime {
@@ -985,8 +1110,8 @@ struct IsolatedProviderRuntime {
     world_compiler_service: Arc<WorldCompilerService>,
     prompt_template_service: Arc<PromptTemplateService>,
     llm_client: Option<Arc<ChatCompletionCompilerLlmClient>>,
-    remote_embed_override: Option<Arc<dyn LocalEmbeddingRepository>>,
-    remote_embed_label: Option<String>,
+    remote_embed_route: Option<EvalRemoteEmbeddingRoute>,
+    copied_vectors_snapshot: Option<CopiedVectorSnapshotInfo>,
     resolved_source_label: String,
     proxy_enabled: bool,
     grants_loaded: usize,
@@ -1087,6 +1212,10 @@ impl IsolatedProviderRuntime {
             .map_err(|err| format!("Failed to create snapshot vectors dir: {err}"))?;
 
         copy_consistent_sqlite_snapshot(&live_db_dir, &snap_private_dir)?;
+        let copied_vectors_snapshot = copy_vector_db_snapshot_readonly(
+            &host_paths.data_root.join("default-user").join("vectors"),
+            &snap_vectors_dir,
+        )?;
         let snap_db_path = snap_private_dir.join("library.db");
 
         let provider_library = SqliteLibrary::open(temp_dir.path())
@@ -1117,56 +1246,58 @@ impl IsolatedProviderRuntime {
         let vector_secret_repo: Arc<dyn SecretRepository> =
             Arc::new(SqliteSecretRepository::new(Arc::clone(&provider_library)));
 
-        // When live remote calls are authorized, no explicit CLI `--remote-embed-url` was
-        // supplied, and TauriTavern's native `world_compiler.api` has remote embeddings
-        // configured, hydrate an isolated in-memory RemoteOpenAiLocalEmbeddingBridge directly
-        // from the snapshot's secret store (never printing or logging secrets).
-        // Offline dry-run (`!enable_live_llm`) must never auto-inherit remote embedding endpoints.
-        let mut remote_embed_override: Option<Arc<dyn LocalEmbeddingRepository>> = None;
-        let mut remote_embed_label: Option<String> = None;
-        if enable_live_llm
-            && remote_embed.is_none()
+        // Resolve a single unified remote embedding route for both explicit `--remote-embed-url`
+        // CLI overrides and auto-inherited native `world_compiler.api` remote settings (only when
+        // live remote calls are authorized). Never logs or prints secrets.
+        let remote_embed_route: Option<EvalRemoteEmbeddingRoute> = if let Some(cfg) = remote_embed {
+            Some(EvalRemoteEmbeddingRoute::from_embed_config(cfg)?)
+        } else if enable_live_llm
             && !real_local_embeddings
             && native_settings.world_compiler.embedding_source
                 == WorldCompilerEmbeddingSource::Remote
             && let Some(api) = configured_compiler_api.as_ref()
-            && let Some(embed_model) = api.embedding_model.as_deref()
+            && api.embedding_model.is_some()
             && let Ok(Some(api_key)) = vector_secret_repo
                 .read_secret(&api.secret_slot(), Some(&api.secret_id))
                 .await
             && !api_key.trim().is_empty()
         {
-            let bridge = RemoteOpenAiLocalEmbeddingBridge::new(
-                api.base_url.clone(),
-                embed_model.to_string(),
-                api_key,
-            )?;
-            remote_embed_label = Some(format!(
-                "remote_openai:{embed_model}@{}",
-                sanitize_url_for_log(&api.base_url)
-            ));
-            remote_embed_override = Some(Arc::new(bridge));
-        }
+            Some(EvalRemoteEmbeddingRoute::from_world_compiler_api(
+                api, api_key,
+            )?)
+        } else {
+            None
+        };
 
+        let (snap_vector_store, _migrated_legacy_vectors) =
+            prepare_isolated_vector_store(&snap_vectors_dir, copied_vectors_snapshot.as_ref())
+                .await?;
         let (wi_vector_repo, embedding_service, _embed_recorder) =
-            if let Some(ref custom_embed) = remote_embed_override {
-                build_eval_vector_stack_with_local_embedder(
-                    snap_vectors_dir.join("vectors.redb"),
+            if let Some(ref route) = remote_embed_route {
+                build_eval_vector_stack_with_store_and_remote_route(
+                    snap_vector_store,
                     vector_secret_repo,
-                    Arc::clone(custom_embed),
+                    route,
                 )?
             } else {
-                build_eval_vector_stack(
-                    snap_vectors_dir.join("vectors.redb"),
+                build_eval_vector_stack_with_store(
+                    snap_vector_store,
                     vector_secret_repo,
                     real_local_embeddings,
-                    remote_embed,
                 )?
             };
-        let world_compiler_service = Arc::new(
+        let base_world_compiler_service =
             WorldCompilerService::new(world_info_repo.clone(), world_compiler_repo.clone())
-                .with_vector_recall(wi_vector_repo, embedding_service),
-        );
+                .with_vector_recall(wi_vector_repo, embedding_service);
+        let world_compiler_service = Arc::new(if let Some(ref route) = remote_embed_route {
+            base_world_compiler_service.for_embedding_source(
+                WorldCompilerEmbeddingSource::Remote,
+                Some(&route.api),
+                false,
+            )
+        } else {
+            base_world_compiler_service
+        });
         let prompt_template_service =
             build_isolated_prompt_template_service(temp_dir.path(), world_info_repo.clone())?;
 
@@ -1179,8 +1310,8 @@ impl IsolatedProviderRuntime {
                 world_compiler_service,
                 prompt_template_service,
                 llm_client: None,
-                remote_embed_override,
-                remote_embed_label,
+                remote_embed_route,
+                copied_vectors_snapshot,
                 resolved_source_label: "offline-dry-run".to_string(),
                 proxy_enabled: false,
                 grants_loaded: 0,
@@ -1312,8 +1443,8 @@ impl IsolatedProviderRuntime {
             world_compiler_service,
             prompt_template_service,
             llm_client: Some(llm_client),
-            remote_embed_override,
-            remote_embed_label,
+            remote_embed_route,
+            copied_vectors_snapshot,
             resolved_source_label,
             proxy_enabled,
             grants_loaded,
@@ -4061,6 +4192,7 @@ async fn compile_books_with_metrics(
     raw_corpus_tokens: usize,
     use_llm_compile: bool,
     force_recompile: bool,
+    sync_unit_vectors: bool,
     llm_trait_opt: Option<&dyn WorldCompilerLlmClient>,
     context_label: &str,
 ) -> Result<CompiledCorpusSnapshot, String> {
@@ -4071,6 +4203,7 @@ async fn compile_books_with_metrics(
             &CompileBooksOptions {
                 use_llm: use_llm_compile,
                 force_recompile,
+                sync_unit_vectors,
                 max_concurrency: 4,
                 ..Default::default()
             },
@@ -4469,6 +4602,7 @@ async fn run_single_case(
     cli: &CliArgs,
     provider_llm: Option<&ChatCompletionCompilerLlmClient>,
     shared_real_db: Option<SharedCompilerBackend<'_>>,
+    inherited_remote_embed_route: Option<&EvalRemoteEmbeddingRoute>,
 ) -> Result<CaseEvalReport, String> {
     let total_source_entries: usize = case.books.iter().map(|(_, _, entries)| entries.len()).sum();
     let raw_corpus_tokens: usize = case
@@ -4540,6 +4674,7 @@ async fn run_single_case(
     // Path 2: Plan A (World Compiler on shared isolated real-DB snapshot or
     // fresh per-case benchmark SQLite DB for synthetic fixtures)
     // -------------------------------------------------------------------------
+    let is_real_db = shared_real_db.is_some();
     let (
         _case_temp,
         world_compiler_repo,
@@ -4587,16 +4722,38 @@ async fn run_single_case(
         let case_secret_repo: Arc<dyn SecretRepository> =
             Arc::new(SqliteSecretRepository::new(Arc::clone(&case_library)));
         let remote_embed_cfg = cli.remote_embed_config();
-        let (case_vector_repo, case_embedding_service, _embed_recorder) = build_eval_vector_stack(
-            case_vectors_dir.join("vectors.redb"),
-            case_secret_repo,
-            cli.real_local_embeddings,
-            remote_embed_cfg.as_ref(),
-        )?;
-        let world_compiler_service = Arc::new(
+        let remote_route = if let Some(cfg) = remote_embed_cfg.as_ref() {
+            Some(EvalRemoteEmbeddingRoute::from_embed_config(cfg)?)
+        } else {
+            inherited_remote_embed_route.cloned()
+        };
+        let (case_vector_repo, case_embedding_service, _embed_recorder) =
+            if let Some(ref route) = remote_route {
+                build_eval_vector_stack_with_remote_route(
+                    case_vectors_dir.join("vectors.redb"),
+                    case_secret_repo,
+                    route,
+                )?
+            } else {
+                build_eval_vector_stack(
+                    case_vectors_dir.join("vectors.redb"),
+                    case_secret_repo,
+                    cli.real_local_embeddings,
+                    None,
+                )?
+            };
+        let base_service =
             WorldCompilerService::new(world_info_repo.clone(), world_compiler_repo.clone())
-                .with_vector_recall(case_vector_repo, case_embedding_service),
-        );
+                .with_vector_recall(case_vector_repo, case_embedding_service);
+        let world_compiler_service = Arc::new(if let Some(ref route) = remote_route {
+            base_service.for_embedding_source(
+                WorldCompilerEmbeddingSource::Remote,
+                Some(&route.api),
+                false,
+            )
+        } else {
+            base_service
+        });
 
         let mut all_book_names = Vec::<String>::with_capacity(case.books.len());
         let mut scoped_books = Vec::<(WorldBookScope, String)>::with_capacity(case.books.len());
@@ -4636,6 +4793,7 @@ async fn run_single_case(
         raw_corpus_tokens,
         cli.use_llm_compile(),
         force_recompile,
+        force_recompile,
         llm_trait_opt,
         &format!("case '{}'", case.id),
     )
@@ -4657,6 +4815,9 @@ async fn run_single_case(
         available_context_tokens,
         use_llm_reconstructor: !cli.no_llm_plan,
         enable_atomic_closure: true,
+        // Match production online chat path on real-DB snapshots so unvectorized entries never
+        // trigger blocking cold remote embeddings during online turn measurement.
+        sync_unit_vectors_inline: !is_real_db,
         ..Default::default()
     };
     let plan_start = Instant::now();
@@ -5363,6 +5524,7 @@ async fn run_global_worldbook_sweep(
                             available_context_tokens,
                             use_llm_reconstructor: !cli.no_llm_plan,
                             enable_atomic_closure: true,
+                            sync_unit_vectors_inline: false,
                             ..Default::default()
                         },
                         llm_trait_opt,
@@ -5415,6 +5577,7 @@ async fn run_global_worldbook_sweep(
                         available_context_tokens,
                         use_llm_reconstructor: !cli.no_llm_plan,
                         enable_atomic_closure: true,
+                        sync_unit_vectors_inline: false,
                         ..Default::default()
                     },
                     llm_trait_opt,
@@ -5702,6 +5865,7 @@ async fn run_multi_turn_tavern_sessions(
                         available_context_tokens,
                         use_llm_reconstructor: !cli.no_llm_plan,
                         enable_atomic_closure: true,
+                        sync_unit_vectors_inline: false,
                         ..Default::default()
                     },
                     llm_trait_opt,
@@ -6942,24 +7106,6 @@ impl std::fmt::Debug for RemoteOpenAiLocalEmbeddingBridge {
 }
 
 impl RemoteOpenAiLocalEmbeddingBridge {
-    fn from_config_with_env<F>(
-        config: &RemoteOpenAiEmbedConfig,
-        env_lookup: F,
-    ) -> Result<Self, String>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        let api_key = env_lookup(REMOTE_EMBED_API_KEY_ENV)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "Remote OpenAI embedding bridge requires environment variable {REMOTE_EMBED_API_KEY_ENV} to be set"
-                )
-            })?;
-        Self::new(config.base_url.clone(), config.model.clone(), api_key)
-    }
-
     fn new(base_url: String, model: String, api_key: String) -> Result<Self, String> {
         let base_url = validate_remote_embed_base_url(&base_url)?;
         let model = model.trim().to_string();
@@ -7057,18 +7203,247 @@ fn eval_embedding_mode_label(
     }
 }
 
-fn build_eval_vector_stack_with_local_embedder(
+#[async_trait]
+impl RemoteEmbeddingRepository for RemoteOpenAiLocalEmbeddingBridge {
+    async fn embed(
+        &self,
+        request: RemoteEmbeddingRequest,
+    ) -> Result<RemoteEmbeddingBatch, DomainError> {
+        let embeddings = LocalEmbeddingRepository::embed(
+            self,
+            LocalEmbeddingRequest {
+                model: LocalEmbeddingModel::default(),
+                texts: request.texts,
+                is_query: request.is_query,
+            },
+        )
+        .await?;
+        Ok(RemoteEmbeddingBatch {
+            embeddings,
+            reported_model: Some(self.model.clone()),
+        })
+    }
+
+    async fn list_models(
+        &self,
+        _catalog: RemoteEmbeddingCatalog,
+    ) -> Result<Vec<serde_json::Value>, DomainError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Unified remote OpenAI-compatible embedding route used across all eval harnesses so
+/// `--real-arknights-tavern`, `--multihop-live`, `--airp-multiturn`, and explicit
+/// `--remote-embed-url` runs all share the EXACT production `VectorSource::OpenAi` profile
+/// (`world-compiler:openai\nmodel=...\nendpoint=...`) and `QueryEmbeddingCache`.
+#[derive(Clone)]
+pub(crate) struct EvalRemoteEmbeddingRoute {
+    remote_repo: Arc<dyn RemoteEmbeddingRepository>,
+    local_fallback_repo: Arc<dyn LocalEmbeddingRepository>,
+    pub(crate) api: WorldCompilerApi,
+    pub(crate) label: String,
+}
+
+/// Normalizes a CLI `--remote-embed-url` + `--remote-embed-model` into the EXACT production
+/// `WorldCompilerApi` shape BEFORE constructing any HTTP bridge, ensuring the actual HTTP
+/// endpoint (`{api.base_url}/embeddings`) and the vector scope profile (`endpoint={api.base_url}`)
+/// are always derived from the single normalized base URL.
+fn normalize_eval_remote_embed_api(
+    raw_base_url: &str,
+    model: &str,
+) -> Result<WorldCompilerApi, String> {
+    let validated = validate_remote_embed_base_url(raw_base_url)?;
+    let stripped = validated
+        .strip_suffix("/embeddings")
+        .unwrap_or(&validated)
+        .trim_end_matches('/')
+        .to_string();
+    let mut api = WorldCompilerApi {
+        base_url: stripped,
+        model: model.trim().to_string(),
+        secret_id: "eval-remote-embed".to_string(),
+        embedding_model: Some(model.trim().to_string()),
+    };
+    api.normalize()
+        .map_err(|err| format!("Invalid --remote-embed-url for production profile: {err}"))?;
+    Ok(api)
+}
+
+impl EvalRemoteEmbeddingRoute {
+    fn from_world_compiler_api(api: &WorldCompilerApi, api_key: String) -> Result<Self, String> {
+        let mut normalized = api.clone();
+        normalized
+            .normalize()
+            .map_err(|err| format!("Invalid remote world_compiler.api: {err}"))?;
+        let embed_model = normalized
+            .embedding_model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .ok_or_else(|| "world_compiler.api.embedding_model is missing".to_string())?;
+        let bridge = Arc::new(RemoteOpenAiLocalEmbeddingBridge::new(
+            normalized.base_url.clone(),
+            embed_model.clone(),
+            api_key,
+        )?);
+        let label = format!(
+            "remote_openai:{embed_model}@{}",
+            sanitize_url_for_log(&normalized.base_url)
+        );
+        Ok(Self {
+            remote_repo: bridge.clone(),
+            local_fallback_repo: bridge,
+            api: normalized,
+            label,
+        })
+    }
+
+    fn from_embed_config_with_env<F>(
+        cfg: &RemoteOpenAiEmbedConfig,
+        env_lookup: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        // Normalize URL into production `WorldCompilerApi` FIRST so both the HTTP bridge and
+        // the `world-compiler:openai` vector profile share the exact same canonical base_url.
+        let api = normalize_eval_remote_embed_api(&cfg.base_url, &cfg.model)?;
+        let api_key = env_lookup(REMOTE_EMBED_API_KEY_ENV)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "Remote OpenAI embedding bridge requires environment variable {REMOTE_EMBED_API_KEY_ENV} to be set"
+                )
+            })?;
+        let bridge = Arc::new(RemoteOpenAiLocalEmbeddingBridge::new(
+            api.base_url.clone(),
+            cfg.model.clone(),
+            api_key,
+        )?);
+        let label = format!(
+            "remote_openai:{}@{}",
+            cfg.model,
+            sanitize_url_for_log(&api.base_url)
+        );
+        Ok(Self {
+            remote_repo: bridge.clone(),
+            local_fallback_repo: bridge,
+            api,
+            label,
+        })
+    }
+
+    fn from_embed_config(cfg: &RemoteOpenAiEmbedConfig) -> Result<Self, String> {
+        Self::from_embed_config_with_env(cfg, |name| env::var(name).ok())
+    }
+
+    #[cfg(test)]
+    fn from_mock(
+        remote_repo: Arc<dyn RemoteEmbeddingRepository>,
+        mut api: WorldCompilerApi,
+        label: impl Into<String>,
+    ) -> Result<Self, String> {
+        api.normalize()
+            .map_err(|err| format!("Invalid mock WorldCompilerApi: {err}"))?;
+        Ok(Self {
+            remote_repo,
+            local_fallback_repo: Arc::new(SemanticFeatureLocalEmbeddingRepo),
+            api,
+            label: label.into(),
+        })
+    }
+}
+
+/// In-memory secret wrapper supplying a non-secret placeholder token ONLY for the eval route's
+/// `(secret_slot, secret_id)` so `EmbeddingService::embed_for_compiler` routes cleanly to
+/// `EvalRemoteEmbeddingRoute::remote_repo` without ever writing real API keys to temp SQLite.
+struct EvalRemoteRouteSecretRepo {
+    expected_slot: String,
+    expected_secret_id: String,
+    inner: Arc<dyn SecretRepository>,
+}
+
+#[async_trait]
+impl SecretRepository for EvalRemoteRouteSecretRepo {
+    async fn save(&self, secrets: &tt_domain::models::secret::Secrets) -> Result<(), DomainError> {
+        self.inner.save(secrets).await
+    }
+
+    async fn load(&self) -> Result<tt_domain::models::secret::Secrets, DomainError> {
+        self.inner.load().await
+    }
+
+    async fn write_secret(
+        &self,
+        key: &str,
+        value: &str,
+        label: &str,
+    ) -> Result<String, DomainError> {
+        self.inner.write_secret(key, value, label).await
+    }
+
+    async fn read_secret(
+        &self,
+        key: &str,
+        secret_id: Option<&str>,
+    ) -> Result<Option<String>, DomainError> {
+        if key == self.expected_slot && secret_id == Some(self.expected_secret_id.as_str()) {
+            return Ok(Some("eval-bridge-delegated".to_string()));
+        }
+        self.inner.read_secret(key, secret_id).await
+    }
+
+    async fn delete_secret(&self, key: &str, secret_id: Option<&str>) -> Result<(), DomainError> {
+        self.inner.delete_secret(key, secret_id).await
+    }
+
+    async fn rotate_secret(&self, key: &str, id: &str) -> Result<(), DomainError> {
+        self.inner.rotate_secret(key, id).await
+    }
+
+    async fn rename_secret(&self, key: &str, id: &str, label: &str) -> Result<(), DomainError> {
+        self.inner.rename_secret(key, id, label).await
+    }
+}
+
+fn build_eval_vector_stack_with_store_and_remote_route(
+    vector_store: Arc<RedbVectorStore>,
+    secret_repo: Arc<dyn SecretRepository>,
+    route: &EvalRemoteEmbeddingRoute,
+) -> Result<EvalVectorStack, String> {
+    let wrapped_secrets: Arc<dyn SecretRepository> = Arc::new(EvalRemoteRouteSecretRepo {
+        expected_slot: route.api.secret_slot(),
+        expected_secret_id: route.api.secret_id.clone(),
+        inner: secret_repo,
+    });
+    build_eval_vector_stack_with_store_and_embedders(
+        vector_store,
+        wrapped_secrets,
+        Arc::clone(&route.local_fallback_repo),
+        Arc::clone(&route.remote_repo),
+    )
+}
+
+fn build_eval_vector_stack_with_remote_route(
     vectors_db_path: PathBuf,
     secret_repo: Arc<dyn SecretRepository>,
-    inner_local: Arc<dyn LocalEmbeddingRepository>,
+    route: &EvalRemoteEmbeddingRoute,
 ) -> Result<EvalVectorStack, String> {
     let vector_store = Arc::new(RedbVectorStore::with_cache_size(
         vectors_db_path,
         4 * 1024 * 1024,
     ));
+    build_eval_vector_stack_with_store_and_remote_route(vector_store, secret_repo, route)
+}
+
+fn build_eval_vector_stack_with_store_and_embedders(
+    vector_store: Arc<RedbVectorStore>,
+    secret_repo: Arc<dyn SecretRepository>,
+    inner_local: Arc<dyn LocalEmbeddingRepository>,
+    remote_repo: Arc<dyn RemoteEmbeddingRepository>,
+) -> Result<EvalVectorStack, String> {
     let wi_vector_repo: Arc<dyn VectorRepository> = Arc::new(vector_store.namespaced("worldinfo"));
     let recorder = Arc::new(RecordingLocalEmbeddingRepo::new(inner_local));
-    let remote_repo: Arc<dyn RemoteEmbeddingRepository> = Arc::new(EvalNoopRemoteEmbeddingRepo);
     let embedding_service = Arc::new(EmbeddingService::new(
         remote_repo,
         recorder.clone(),
@@ -7079,18 +7454,75 @@ fn build_eval_vector_stack_with_local_embedder(
     Ok((wi_vector_repo, embedding_service, recorder))
 }
 
+fn build_eval_vector_stack_with_embedders(
+    vectors_db_path: PathBuf,
+    secret_repo: Arc<dyn SecretRepository>,
+    inner_local: Arc<dyn LocalEmbeddingRepository>,
+    remote_repo: Arc<dyn RemoteEmbeddingRepository>,
+) -> Result<EvalVectorStack, String> {
+    let vector_store = Arc::new(RedbVectorStore::with_cache_size(
+        vectors_db_path,
+        4 * 1024 * 1024,
+    ));
+    build_eval_vector_stack_with_store_and_embedders(
+        vector_store,
+        secret_repo,
+        inner_local,
+        remote_repo,
+    )
+}
+
+fn build_eval_vector_stack_with_store(
+    vector_store: Arc<RedbVectorStore>,
+    secret_repo: Arc<dyn SecretRepository>,
+    real_local_embeddings: bool,
+) -> Result<EvalVectorStack, String> {
+    let inner_local: Arc<dyn LocalEmbeddingRepository> = if real_local_embeddings {
+        let cache_dir = env::var_os("TT_EVAL_EMBEDDING_CACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env::temp_dir().join("tt-world-compiler-eval-embedding-cache"));
+        Arc::new(CandleLocalEmbeddingRepository::new(
+            cache_dir,
+            Arc::new(HttpClientPool::new(
+                "TauriTavern-WorldCompilerEval-Embed/1.0",
+            )),
+            Arc::new(EvalNoopModelDownloadPublisher),
+        ))
+    } else {
+        Arc::new(SemanticFeatureLocalEmbeddingRepo)
+    };
+    build_eval_vector_stack_with_store_and_embedders(
+        vector_store,
+        secret_repo,
+        inner_local,
+        Arc::new(EvalNoopRemoteEmbeddingRepo),
+    )
+}
+
+fn build_eval_vector_stack_with_local_embedder(
+    vectors_db_path: PathBuf,
+    secret_repo: Arc<dyn SecretRepository>,
+    inner_local: Arc<dyn LocalEmbeddingRepository>,
+) -> Result<EvalVectorStack, String> {
+    build_eval_vector_stack_with_embedders(
+        vectors_db_path,
+        secret_repo,
+        inner_local,
+        Arc::new(EvalNoopRemoteEmbeddingRepo),
+    )
+}
+
 fn build_eval_vector_stack(
     vectors_db_path: PathBuf,
     secret_repo: Arc<dyn SecretRepository>,
     real_local_embeddings: bool,
     remote_embed: Option<&RemoteOpenAiEmbedConfig>,
 ) -> Result<EvalVectorStack, String> {
-    let inner_local: Arc<dyn LocalEmbeddingRepository> = if let Some(cfg) = remote_embed {
-        Arc::new(RemoteOpenAiLocalEmbeddingBridge::from_config_with_env(
-            cfg,
-            |name| env::var(name).ok(),
-        )?)
-    } else if real_local_embeddings {
+    if let Some(cfg) = remote_embed {
+        let route = EvalRemoteEmbeddingRoute::from_embed_config(cfg)?;
+        return build_eval_vector_stack_with_remote_route(vectors_db_path, secret_repo, &route);
+    }
+    let inner_local: Arc<dyn LocalEmbeddingRepository> = if real_local_embeddings {
         let cache_dir = env::var_os("TT_EVAL_EMBEDDING_CACHE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| env::temp_dir().join("tt-world-compiler-eval-embedding-cache"));
@@ -7189,6 +7621,7 @@ struct SemanticsAuditHarness {
     world_compiler_service: Arc<WorldCompilerService>,
     prompt_template_service: Arc<PromptTemplateService>,
     context_compiler_service: Arc<ContextCompilerService>,
+    remote_embed_route: Option<EvalRemoteEmbeddingRoute>,
 }
 
 fn build_semantics_audit_harness(
@@ -7201,6 +7634,22 @@ fn build_semantics_audit_harness(
 fn build_semantics_audit_harness_with_options(
     real_local_embeddings: bool,
     remote_embed: Option<&RemoteOpenAiEmbedConfig>,
+    local_embed_override: Option<Arc<dyn LocalEmbeddingRepository>>,
+    world_compiler_llm_client: Option<Arc<dyn WorldCompilerLlmClient>>,
+) -> Result<SemanticsAuditHarness, String> {
+    build_semantics_audit_harness_with_route(
+        real_local_embeddings,
+        remote_embed,
+        None,
+        local_embed_override,
+        world_compiler_llm_client,
+    )
+}
+
+pub(crate) fn build_semantics_audit_harness_with_route(
+    real_local_embeddings: bool,
+    remote_embed: Option<&RemoteOpenAiEmbedConfig>,
+    remote_embed_route: Option<EvalRemoteEmbeddingRoute>,
     local_embed_override: Option<Arc<dyn LocalEmbeddingRepository>>,
     world_compiler_llm_client: Option<Arc<dyn WorldCompilerLlmClient>>,
 ) -> Result<SemanticsAuditHarness, String> {
@@ -7270,8 +7719,23 @@ fn build_semantics_audit_harness_with_options(
     ));
     let secret_repo: Arc<dyn SecretRepository> =
         Arc::new(SqliteSecretRepository::new(Arc::clone(&library)));
+    let effective_remote_route = if let Some(route) = remote_embed_route {
+        Some(route)
+    } else if local_embed_override.is_none()
+        && let Some(cfg) = remote_embed
+    {
+        Some(EvalRemoteEmbeddingRoute::from_embed_config(cfg)?)
+    } else {
+        None
+    };
     let (wi_vector_repo, embedding_service, embed_recorder) =
-        if let Some(custom_embed) = local_embed_override {
+        if let Some(ref route) = effective_remote_route {
+            build_eval_vector_stack_with_remote_route(
+                vectors_dir.join("vectors.redb"),
+                secret_repo,
+                route,
+            )?
+        } else if let Some(custom_embed) = local_embed_override {
             build_eval_vector_stack_with_local_embedder(
                 vectors_dir.join("vectors.redb"),
                 secret_repo,
@@ -7282,13 +7746,21 @@ fn build_semantics_audit_harness_with_options(
                 vectors_dir.join("vectors.redb"),
                 secret_repo,
                 real_local_embeddings,
-                remote_embed,
+                None,
             )?
         };
-    let world_compiler_service = Arc::new(
+    let base_world_compiler_service =
         WorldCompilerService::new(world_info_repo.clone(), world_compiler_repo.clone())
-            .with_vector_recall(wi_vector_repo.clone(), embedding_service.clone()),
-    );
+            .with_vector_recall(wi_vector_repo.clone(), embedding_service.clone());
+    let world_compiler_service = Arc::new(if let Some(ref route) = effective_remote_route {
+        base_world_compiler_service.for_embedding_source(
+            WorldCompilerEmbeddingSource::Remote,
+            Some(&route.api),
+            false,
+        )
+    } else {
+        base_world_compiler_service
+    });
     let chat_state_service = Arc::new(ChatStateService::new(
         agent_repo as Arc<dyn ChatStateRepository>,
         settings_repository.clone(),
@@ -7353,6 +7825,7 @@ fn build_semantics_audit_harness_with_options(
         world_compiler_service,
         prompt_template_service,
         context_compiler_service,
+        remote_embed_route: effective_remote_route,
     })
 }
 
@@ -12313,10 +12786,18 @@ async fn run_live_chat_path_mode(
         WorldInfoCompilerMode::CompilerLlm => "compiler_llm",
     };
 
+    let (embedding_source, api) = match stack.remote_embed_route.as_ref() {
+        Some(route) => (
+            WorldCompilerEmbeddingSource::Remote,
+            Some(route.api.clone()),
+        ),
+        None => (WorldCompilerEmbeddingSource::Local, None),
+    };
     let settings = TauriTavernSettings {
         world_compiler: WorldCompilerSettings {
             mode: Some(mode_slug.to_string()),
-            embedding_source: WorldCompilerEmbeddingSource::Local,
+            embedding_source,
+            api,
             auto_vector_index_enabled: true,
             adaptive_retrieval_agent_enabled: true,
             offline_llm_compile_enabled: cli.use_llm_compile(),
@@ -12678,11 +13159,11 @@ async fn run_multihop_live(
     cli: &CliArgs,
     source_mode: &str,
     provider_llm_arc: Option<&Arc<ChatCompletionCompilerLlmClient>>,
-    remote_embed_override: Option<Arc<dyn LocalEmbeddingRepository>>,
-    remote_embed_label: Option<&str>,
+    remote_embed_route: Option<EvalRemoteEmbeddingRoute>,
 ) -> Result<MultiHopLiveReport, String> {
     let provider_llm = provider_llm_arc.map(Arc::as_ref);
     let remote_embed_cfg = cli.remote_embed_config();
+    let remote_embed_label = remote_embed_route.as_ref().map(|r| r.label.clone());
     let llm_for_cc: Option<Arc<dyn WorldCompilerLlmClient>> = if !cli.no_llm_plan {
         provider_llm_arc.map(|client| Arc::clone(client) as Arc<dyn WorldCompilerLlmClient>)
     } else {
@@ -12721,10 +13202,11 @@ async fn run_multihop_live(
     // Shared production ContextCompilerService stack: ALL 3 modes (Legacy, CompilerLocal,
     // CompilerLlm) compile through the EXACT SAME persisted SQLite WorldBooks, Redb unit
     // vector index, TauriTavernSettings, and ContextCompilerService::compile_chat_context.
-    let stack = build_semantics_audit_harness_with_options(
+    let stack = build_semantics_audit_harness_with_route(
         cli.real_local_embeddings,
         remote_embed_cfg.as_ref(),
-        remote_embed_override,
+        remote_embed_route,
+        None,
         llm_for_cc,
     )?;
 
@@ -12805,6 +13287,9 @@ async fn run_multihop_live(
 
     let mut warm_unit_vectors_expected = 0usize;
     let mut warm_unit_vectors_synced = 0usize;
+    let active_embed_ctx = stack
+        .world_compiler_service
+        .active_embedding_context(LocalEmbeddingModel::default());
     for book_name in &all_books {
         let expected = compute_expected_book_unit_vector_hashes(
             stack.world_info_repo.as_ref(),
@@ -12812,8 +13297,7 @@ async fn run_multihop_live(
             book_name,
         )
         .await?;
-        let unit_scope = EmbeddingSourceContext::local_default(LocalEmbeddingModel::default())
-            .scope(&unit_vector_collection_id(book_name));
+        let unit_scope = active_embed_ctx.scope(&unit_vector_collection_id(book_name));
         let actual: HashSet<i64> = stack
             .wi_vector_repo
             .list_hashes(&unit_scope)
@@ -12824,7 +13308,9 @@ async fn run_multihop_live(
         warm_unit_vectors_expected += expected.len();
         warm_unit_vectors_synced += expected.intersection(&actual).count();
     }
-    if (remote_embed_cfg.is_some() || cli.real_local_embeddings)
+    if (stack.remote_embed_route.is_some()
+        || remote_embed_cfg.is_some()
+        || cli.real_local_embeddings)
         && warm_unit_vectors_expected > 0
         && warm_unit_vectors_synced == 0
     {
@@ -13917,7 +14403,7 @@ async fn run_multihop_live(
         source_mode: source_mode.to_string(),
         dry_run: cli.dry_run,
         real_local_embeddings: cli.real_local_embeddings,
-        embedding_mode: remote_embed_label.map(str::to_string).unwrap_or_else(|| {
+        embedding_mode: remote_embed_label.unwrap_or_else(|| {
             eval_embedding_mode_label(cli.real_local_embeddings, remote_embed_cfg.as_ref())
         }),
         all_modes_via_context_compiler_service: true,
@@ -14614,12 +15100,19 @@ async fn run() -> Result<(), String> {
     let mut airp_multiturn_report: Option<airp_multiturn::AirpMultiTurnReport> = None;
 
     if run_standard_cases {
+        let effective_embed_label = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.remote_embed_route.as_ref().map(|r| r.label.clone()))
+            .unwrap_or_else(|| {
+                eval_embedding_mode_label(cli.real_local_embeddings, remote_embed_cfg.as_ref())
+            });
         println!(
-            "Running {} evaluation case(s) | mode={} | user='{}' | model={} | budget={} | fair_baseline_budget={:?} | llm_compile={} | llm_plan={} | dry_run={}",
+            "Running {} evaluation case(s) | mode={} | user='{}' | model={} | embed={} | budget={} | fair_baseline_budget={:?} | llm_compile={} | llm_plan={} | dry_run={}",
             selected_cases.len(),
             mode_label,
             eval_user_name,
             cli.model,
+            effective_embed_label,
             budget_label,
             cli.fair_baseline_budget,
             cli.use_llm_compile(),
@@ -14628,6 +15121,9 @@ async fn run() -> Result<(), String> {
         );
 
         reports.reserve(selected_cases.len());
+        let inherited_remote_route = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.remote_embed_route.as_ref());
         for case in &selected_cases {
             println!("\n>>> Running case [{}]: {} ...", case.id, case.title);
             let shared_real_db = if cli.real_db || cli.real_arknights_tavern {
@@ -14639,8 +15135,15 @@ async fn run() -> Result<(), String> {
             } else {
                 None
             };
-            let report =
-                run_single_case(case, eval_user_name, &cli, llm_client_ref, shared_real_db).await?;
+            let report = run_single_case(
+                case,
+                eval_user_name,
+                &cli,
+                llm_client_ref,
+                shared_real_db,
+                inherited_remote_route,
+            )
+            .await?;
             print_case_details(&report);
             reports.push(report);
         }
@@ -14680,10 +15183,45 @@ async fn run() -> Result<(), String> {
             workspace.summary.total_raw_tokens,
             cli.use_llm_compile(),
             false,
+            false,
             llm_trait_opt,
             mode_label,
         )
         .await?;
+        let active_embed_ctx = runtime
+            .world_compiler_service
+            .active_embedding_context(LocalEmbeddingModel::default());
+        let mut snap_books_indexed = 0usize;
+        let mut snap_unit_vectors = 0usize;
+        if let Some(vec_repo) = runtime.world_compiler_service.vector_repository() {
+            for book_name in &all_book_names {
+                let scope = active_embed_ctx.scope(&unit_vector_collection_id(book_name));
+                if let Ok(hashes) = vec_repo.list_hashes(&scope).await
+                    && !hashes.is_empty()
+                {
+                    snap_books_indexed += 1;
+                    snap_unit_vectors += hashes.len();
+                }
+            }
+        }
+        println!(
+            "[Vector Snapshot] copied={} | route={} | indexed_books={}/{} | cached_unit_vectors={}",
+            runtime.copied_vectors_snapshot.as_ref().map_or_else(
+                || "none".to_string(),
+                |info| format!(
+                    "{} ({:.1} MiB)",
+                    info.source_file_name,
+                    info.bytes as f64 / (1024.0 * 1024.0)
+                )
+            ),
+            runtime
+                .remote_embed_route
+                .as_ref()
+                .map_or(active_embed_ctx.model.as_str(), |r| r.label.as_str()),
+            snap_books_indexed,
+            all_book_names.len(),
+            snap_unit_vectors,
+        );
         println!(
             "[Offline Compile] {} ms | books={} | IR ~{} tok ({:.1}% compression) | cached={} local={} llm={} non_fg_filtered={} | units={} triples={}",
             compiled.metrics.compile_ms,
@@ -14746,20 +15284,11 @@ async fn run() -> Result<(), String> {
         let llm_client_arc_ref = provider_runtime
             .as_ref()
             .and_then(|rt| rt.llm_client.as_ref());
-        let remote_embed_override = provider_runtime
+        let remote_embed_route = provider_runtime
             .as_ref()
-            .and_then(|rt| rt.remote_embed_override.clone());
-        let remote_embed_label = provider_runtime
-            .as_ref()
-            .and_then(|rt| rt.remote_embed_label.as_deref());
-        let multihop = run_multihop_live(
-            &cli,
-            source_mode,
-            llm_client_arc_ref,
-            remote_embed_override,
-            remote_embed_label,
-        )
-        .await?;
+            .and_then(|rt| rt.remote_embed_route.clone());
+        let multihop =
+            run_multihop_live(&cli, source_mode, llm_client_arc_ref, remote_embed_route).await?;
         print_multihop_live_report(&multihop);
         multihop_live_report = Some(multihop);
     }
@@ -14772,18 +15301,14 @@ async fn run() -> Result<(), String> {
         let llm_client_arc_ref = provider_runtime
             .as_ref()
             .and_then(|rt| rt.llm_client.as_ref());
-        let remote_embed_override = provider_runtime
+        let remote_embed_route = provider_runtime
             .as_ref()
-            .and_then(|rt| rt.remote_embed_override.clone());
-        let remote_embed_label = provider_runtime
-            .as_ref()
-            .and_then(|rt| rt.remote_embed_label.as_deref());
+            .and_then(|rt| rt.remote_embed_route.clone());
         let report = airp_multiturn::run_airp_multiturn_suite(
             &cli,
             source_mode,
             llm_client_arc_ref,
-            remote_embed_override,
-            remote_embed_label,
+            remote_embed_route,
         )
         .await?;
         airp_multiturn::print_airp_multiturn_report(&report);
@@ -17528,14 +18053,16 @@ mod tests {
             "Debug impl must redact API key: {debug_str}"
         );
 
-        let vectors = bridge
-            .embed(LocalEmbeddingRequest {
+        let vectors = LocalEmbeddingRepository::embed(
+            &bridge,
+            LocalEmbeddingRequest {
                 model: LocalEmbeddingModel::Qwen3Embedding06B,
                 texts: vec!["first text".to_string(), "second text".to_string()],
                 is_query: false,
-            })
-            .await
-            .expect("remote bridge embed succeeds");
+            },
+        )
+        .await
+        .expect("remote bridge embed succeeds");
 
         let raw_http_req = server.await.expect("mock server joins");
         assert!(raw_http_req.contains("POST /v1/embeddings HTTP/1.1"));
@@ -17996,7 +18523,6 @@ mod tests {
                     .block_on(Box::pin(run_multihop_live(
                         &cli,
                         "offline-dry-run",
-                        None,
                         None,
                         None,
                     )))
@@ -18478,6 +19004,7 @@ mod tests {
             &cli_real,
             None,
             Some(shared_backend()),
+            None,
         )
         .await
         .expect("real-mode run_single_case succeeds");
@@ -18501,9 +19028,10 @@ mod tests {
 
         // 2. Non-real synthetic path (`None`) preserves existing no-evaluator behavior.
         let cli_synth = CliArgs::parse_from(["--dry-run", "--no-llm-plan"]).expect("cli synth");
-        let report_synth = run_single_case(&case, DEFAULT_EVAL_USER_NAME, &cli_synth, None, None)
-            .await
-            .expect("non-real run_single_case succeeds");
+        let report_synth =
+            run_single_case(&case, DEFAULT_EVAL_USER_NAME, &cli_synth, None, None, None)
+                .await
+                .expect("non-real run_single_case succeeds");
         assert!(
             !report_synth
                 .plan_a
@@ -18660,6 +19188,7 @@ mod tests {
             &cli_real,
             None,
             Some(shared_backend()),
+            None,
         )
         .await
         .expect_err("broken dynamic EJS must propagate error fail-fast");
@@ -18834,5 +19363,298 @@ mod tests {
             .unwrap()
             .expect("persisted target unit");
         assert_eq!(persisted.compact_text, target.compact_text);
+    }
+
+    #[tokio::test]
+    async fn eval_remote_embedding_route_matches_production_profile_and_reuses_query_cache() {
+        struct CountingMockRemoteEmbed {
+            query_calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl RemoteEmbeddingRepository for CountingMockRemoteEmbed {
+            async fn embed(
+                &self,
+                request: RemoteEmbeddingRequest,
+            ) -> Result<RemoteEmbeddingBatch, DomainError> {
+                if request.is_query {
+                    self.query_calls.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(RemoteEmbeddingBatch {
+                    embeddings: request
+                        .texts
+                        .iter()
+                        .map(|_| vec![1.0_f32, 0.0, 0.0, 0.0])
+                        .collect(),
+                    reported_model: Some("Qwen3-Embedding-8B".to_string()),
+                })
+            }
+
+            async fn list_models(
+                &self,
+                _: RemoteEmbeddingCatalog,
+            ) -> Result<Vec<serde_json::Value>, DomainError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let api = WorldCompilerApi {
+            base_url: "https://embed.example.invalid/v1".to_string(),
+            model: "deepseek-flash".to_string(),
+            secret_id: "eval-mock-secret".to_string(),
+            embedding_model: Some("Qwen3-Embedding-8B".to_string()),
+        };
+        let route = EvalRemoteEmbeddingRoute::from_mock(
+            Arc::new(CountingMockRemoteEmbed {
+                query_calls: Arc::clone(&query_calls),
+            }),
+            api,
+            "remote_openai:Qwen3-Embedding-8B@https://embed.example.invalid/v1",
+        )
+        .expect("build mock remote route");
+
+        let harness =
+            build_semantics_audit_harness_with_route(false, None, Some(route), None, None)
+                .expect("build harness with remote route");
+        let active_ctx = harness
+            .world_compiler_service
+            .active_embedding_context(LocalEmbeddingModel::default());
+        assert_eq!(
+            active_ctx.source,
+            tt_application::services::embedding_service::VectorSource::OpenAi
+        );
+        assert_eq!(
+            active_ctx.profile,
+            "world-compiler:openai\nmodel=Qwen3-Embedding-8B\nendpoint=https://embed.example.invalid/v1"
+        );
+
+        let book = "RemoteRouteParityBook";
+        let entry = make_audit_entry(
+            book,
+            1,
+            "星环祭坛",
+            &["星环祭坛"],
+            "星环祭坛上刻着古老的潮汐铭文，能感应夜间微弱星光。",
+        );
+        harness
+            .world_info_repo
+            .replace_book_entries(book, vec![entry], WorldBookReplaceMode::Upsert)
+            .await
+            .unwrap();
+        harness
+            .world_compiler_service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    sync_unit_vectors: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let unit_scope = active_ctx.scope(&unit_vector_collection_id(book));
+        let hashes = harness
+            .wi_vector_repo
+            .list_hashes(&unit_scope)
+            .await
+            .unwrap();
+        assert!(
+            !hashes.is_empty(),
+            "remote route must index unit vectors under the production world-compiler:openai profile"
+        );
+
+        // Repeat the same online query twice: second turn must hit QueryEmbeddingCache (1 query embed total).
+        for _ in 0..2 {
+            let _ = harness
+                .world_compiler_service
+                .plan_world_context(
+                    &PlannedWorldContextRequest {
+                        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                        user_input: "我去观察刻着潮汐铭文的古老祭台".to_string(),
+                        token_budget: 2000,
+                        use_llm_reconstructor: false,
+                        sync_unit_vectors_inline: false,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            query_calls.load(Ordering::Acquire),
+            1,
+            "remote route harness must reuse QueryEmbeddingCache across identical queries"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_vector_db_snapshot_readonly_preserves_legacy_name_and_reads_v2_vectors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("live");
+        let snap = tmp.path().join("snap");
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        // 1. Empty live dir -> Ok(None)
+        assert!(
+            copy_vector_db_snapshot_readonly(&live, &snap)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Legacy `vectors.redb` preserves its filename and sets migration flag.
+        fs::write(live.join("vectors.redb"), b"legacy-v0").unwrap();
+        let info = copy_vector_db_snapshot_readonly(&live, &snap)
+            .unwrap()
+            .expect("legacy snapshot");
+        assert_eq!(info.source_file_name, "vectors.redb");
+        assert!(info.needs_legacy_worldinfo_migration);
+        assert_eq!(info.dest_path, snap.join("vectors.redb"));
+
+        // 3. `worldinfo-v1.redb` takes precedence over `vectors.redb` and also flags migration.
+        fs::write(live.join("worldinfo-v1.redb"), b"wi-v1-bytes").unwrap();
+        let info = copy_vector_db_snapshot_readonly(&live, &snap)
+            .unwrap()
+            .expect("v1 snapshot");
+        assert_eq!(info.source_file_name, "worldinfo-v1.redb");
+        assert!(info.needs_legacy_worldinfo_migration);
+        assert_eq!(info.dest_path, snap.join("worldinfo-v1.redb"));
+
+        // 4. Real `vectors-v2.redb` takes highest precedence, does NOT flag legacy migration,
+        //    and its vectors remain queryable in the isolated snapshot under `"worldinfo"`.
+        let scope = tt_ports::repositories::vector_repository::VectorScope {
+            collection_id: "wi_units:SnapshotBook".to_string(),
+            source: "openai".to_string(),
+            profile: "world-compiler:openai\nmodel=Qwen3-Embedding-8B\nendpoint=https://embed.example.invalid/v1".to_string(),
+        };
+        {
+            let live_store = Arc::new(RedbVectorStore::with_cache_size(
+                live.join("vectors-v2.redb"),
+                1024 * 1024,
+            ));
+            let live_repo = live_store.namespaced("worldinfo");
+            live_repo
+                .upsert(
+                    &scope,
+                    vec![tt_ports::repositories::vector_repository::VectorRecord {
+                        metadata: tt_ports::repositories::vector_repository::VectorMetadata {
+                            hash: 4242,
+                            text: "SnapshotBook#1#u00:core".to_string(),
+                            index: 0,
+                        },
+                        embedding: vec![1.0, 0.0, 0.0, 0.0],
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        let info = copy_vector_db_snapshot_readonly(&live, &snap)
+            .unwrap()
+            .expect("v2 snapshot");
+        assert_eq!(info.source_file_name, "vectors-v2.redb");
+        assert!(!info.needs_legacy_worldinfo_migration);
+        assert_eq!(info.dest_path, snap.join("vectors-v2.redb"));
+
+        let (iso_store, migrated) = prepare_isolated_vector_store(&snap, Some(&info))
+            .await
+            .expect("open isolated v2 vector store");
+        assert_eq!(migrated, 0);
+        let hashes = iso_store
+            .namespaced("worldinfo")
+            .list_hashes(&scope)
+            .await
+            .unwrap();
+        assert_eq!(hashes, vec![4242]);
+    }
+
+    #[tokio::test]
+    async fn eval_remote_embed_route_normalizes_root_and_embeddings_urls_identically_for_http_and_profile()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Bare origin (`https://example.com`), `/v1`, and `/v1/embeddings` MUST all normalize
+        //    to `https://example.com/v1` BEFORE bridge creation so profile and HTTP path agree.
+        for raw_url in [
+            "https://example.com",
+            "https://example.com/v1",
+            "https://example.com/v1/",
+            "https://example.com/v1/embeddings",
+        ] {
+            let cfg = RemoteOpenAiEmbedConfig {
+                base_url: raw_url.to_string(),
+                model: "Qwen3-Embedding-8B".to_string(),
+            };
+            let route = EvalRemoteEmbeddingRoute::from_embed_config_with_env(&cfg, |name| {
+                (name == REMOTE_EMBED_API_KEY_ENV).then(|| "sk-test-norm".to_string())
+            })
+            .unwrap_or_else(|e| panic!("expected '{raw_url}' to construct route, got: {e}"));
+            assert_eq!(
+                route.api.base_url, "https://example.com/v1",
+                "profile base_url mismatch for input '{raw_url}'"
+            );
+        }
+
+        // 2. End-to-end loopback HTTP check: passing bare `http://127.0.0.1:<port>` (and
+        //    `http://127.0.0.1:<port>/v1/embeddings`) MUST actually POST `/v1/embeddings` —
+        //    never `/embeddings` or `/v1/embeddings/embeddings`.
+        for suffix in ["", "/v1/embeddings"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = r#"{"data":[{"index":0,"embedding":[1.0,0.0]}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+                req
+            });
+
+            let raw_url = format!("http://127.0.0.1:{}{suffix}", addr.port());
+            let cfg = RemoteOpenAiEmbedConfig {
+                base_url: raw_url.clone(),
+                model: "Qwen3-Embedding-8B".to_string(),
+            };
+            let route = EvalRemoteEmbeddingRoute::from_embed_config_with_env(&cfg, |name| {
+                (name == REMOTE_EMBED_API_KEY_ENV).then(|| "sk-test-loopback".to_string())
+            })
+            .expect("construct loopback route");
+            assert_eq!(
+                route.api.base_url,
+                format!("http://127.0.0.1:{}/v1", addr.port())
+            );
+            let batch = route
+                .remote_repo
+                .embed(RemoteEmbeddingRequest {
+                    protocol: RemoteEmbeddingProtocol::OpenAi {
+                        provider: "World Compiler".to_string(),
+                        user_configured_endpoint: true,
+                        base_url: route.api.base_url.clone(),
+                        api_key: "eval-bridge-delegated".to_string(),
+                        model: "Qwen3-Embedding-8B".to_string(),
+                        omit_model: false,
+                        headers: HashMap::new(),
+                    },
+                    texts: vec!["probe".to_string()],
+                    is_query: true,
+                })
+                .await
+                .expect("loopback remote embed succeeds");
+            assert_eq!(batch.embeddings.len(), 1);
+            let raw_req = server.await.unwrap();
+            assert!(
+                raw_req.starts_with("POST /v1/embeddings HTTP/1.1"),
+                "expected POST /v1/embeddings for input '{raw_url}', got: {raw_req}"
+            );
+        }
     }
 }

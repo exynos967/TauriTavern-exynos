@@ -34,12 +34,12 @@ use tt_domain::models::world_info::distill::{estimate_tokens_fast, refresh_entry
 use tt_domain::models::world_info::{
     SelectiveLogic, WorldBookScope, WorldEntry, WorldEntryL1Source,
 };
-use tt_ports::repositories::vector_repository::LocalEmbeddingRepository;
 use tt_ports::repositories::world_info_repository::WorldBookReplaceMode;
 
 use super::{
-    CliArgs, DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS, build_semantics_audit_harness_with_options,
-    clip_inline_chars, eval_embedding_mode_label, extract_xml_tag_block,
+    CliArgs, DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS, EvalRemoteEmbeddingRoute,
+    build_semantics_audit_harness_with_route, clip_inline_chars, eval_embedding_mode_label,
+    extract_xml_tag_block,
 };
 
 const AIRP_FIXTURE_UPDATED_AT_MS: i64 = 1_767_100_000_000;
@@ -2566,7 +2566,7 @@ struct AirpRunnerContext<'a> {
     cli: &'a CliArgs,
     llm_client: Option<Arc<dyn WorldCompilerLlmClient>>,
     telemetry_observer: Option<Arc<ProtocolTelemetryLlmClient>>,
-    remote_embed_override: Option<Arc<dyn LocalEmbeddingRepository>>,
+    remote_embed_route: Option<EvalRemoteEmbeddingRoute>,
     use_llm_reconstructor: bool,
 }
 
@@ -2577,10 +2577,11 @@ impl<'a> AirpRunnerContext<'a> {
         label: &str,
     ) -> Result<(super::SemanticsAuditHarness, Vec<(WorldBookScope, String)>), String> {
         let remote_embed_cfg = self.cli.remote_embed_config();
-        let harness = build_semantics_audit_harness_with_options(
+        let harness = build_semantics_audit_harness_with_route(
             self.cli.real_local_embeddings,
             remote_embed_cfg.as_ref(),
-            self.remote_embed_override.clone(),
+            self.remote_embed_route.clone(),
+            None,
             self.llm_client.clone(),
         )?;
 
@@ -3152,7 +3153,7 @@ async fn run_s5a_scenario(ctx: &AirpRunnerContext<'_>) -> Result<AirpScenarioRep
 
     let using_simulated_embedder = !ctx.cli.real_local_embeddings
         && ctx.cli.remote_embed_url.is_none()
-        && ctx.remote_embed_override.is_none();
+        && ctx.remote_embed_route.is_none();
     if using_simulated_embedder && !metrics.passed {
         metrics.notes.push(
             "simulated_keyword_embedder limitation: zero-lexical-overlap semantic paraphrase requires real embeddings (--real-local-embeddings or --remote-embed-url)"
@@ -3640,8 +3641,7 @@ pub(crate) async fn run_airp_multiturn_suite(
     cli: &CliArgs,
     source_mode: &str,
     live_llm_client: Option<&Arc<ChatCompletionCompilerLlmClient>>,
-    remote_embed_override: Option<Arc<dyn LocalEmbeddingRepository>>,
-    remote_embed_label: Option<&str>,
+    remote_embed_route: Option<EvalRemoteEmbeddingRoute>,
 ) -> Result<AirpMultiTurnReport, String> {
     let (runner_mode, use_llm_reconstructor, base_llm_client): (
         &'static str,
@@ -3677,11 +3677,12 @@ pub(crate) async fn run_airp_multiturn_suite(
         None => (None, None),
     };
 
+    let remote_embed_label = remote_embed_route.as_ref().map(|r| r.label.clone());
     let ctx = AirpRunnerContext {
         cli,
         llm_client,
         telemetry_observer,
-        remote_embed_override,
+        remote_embed_route,
         use_llm_reconstructor,
     };
 
@@ -3760,7 +3761,7 @@ pub(crate) async fn run_airp_multiturn_suite(
     }
 
     let remote_embed_cfg = cli.remote_embed_config();
-    let embedding_mode = remote_embed_label.map(str::to_string).unwrap_or_else(|| {
+    let embedding_mode = remote_embed_label.unwrap_or_else(|| {
         eval_embedding_mode_label(cli.real_local_embeddings, remote_embed_cfg.as_ref())
     });
     let token_budget_label = cli.budget.map_or_else(
@@ -4213,7 +4214,7 @@ mod tests {
         // P2-03: `--case S2` stops cleanly after Turn 3 and does NOT execute S3.
         let cli_s2 = CliArgs::parse_from(["--airp-multiturn", "--dry-run", "--case", "S2"])
             .expect("parse --case S2");
-        let report_s2 = run_airp_multiturn_suite(&cli_s2, "offline-dry-run", None, None, None)
+        let report_s2 = run_airp_multiturn_suite(&cli_s2, "offline-dry-run", None, None)
             .await
             .expect("S2 filter runs cleanly");
         assert_eq!(report_s2.scenarios.len(), 1);
@@ -4227,7 +4228,7 @@ mod tests {
         // explicitly labels/reports warmup cost separately from S3's scored turn.
         let cli_s3 = CliArgs::parse_from(["--airp-multiturn", "--dry-run", "--case", "S3"])
             .expect("parse --case S3");
-        let report_s3 = run_airp_multiturn_suite(&cli_s3, "offline-dry-run", None, None, None)
+        let report_s3 = run_airp_multiturn_suite(&cli_s3, "offline-dry-run", None, None)
             .await
             .expect("S3 filter runs cleanly");
         assert_eq!(report_s3.scenarios.len(), 1);
@@ -4247,7 +4248,7 @@ mod tests {
     async fn offline_airp_multiturn_dry_run_executes_all_scenarios_and_catalog_protocol() {
         let cli = CliArgs::parse_from(["--airp-multiturn", "--dry-run"])
             .expect("parse airp-multiturn dry-run");
-        let report = run_airp_multiturn_suite(&cli, "offline-dry-run", None, None, None)
+        let report = run_airp_multiturn_suite(&cli, "offline-dry-run", None, None)
             .await
             .expect("offline dry-run suite completes cleanly");
         assert_eq!(report.runner_mode, "offline-mock-agent");
