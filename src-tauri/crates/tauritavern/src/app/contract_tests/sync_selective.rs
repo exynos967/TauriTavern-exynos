@@ -904,6 +904,7 @@ pub(super) fn build_real_reconciler(
             false,
         )),
         chat_history_coordinator: coordinator,
+        world_compiler_service: None,
         sync_host_events: None,
     }
 }

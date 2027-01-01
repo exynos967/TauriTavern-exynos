@@ -440,6 +440,21 @@ impl WorldCompilerService {
         previous.cancel();
     }
 
+    /// Invalidates all in-memory runtime caches and active embedding routes after an external
+    /// storage mutation (e.g. `ttsync` pull, LAN sync, or archive restore) so stale routes,
+    /// unit-vector completeness assumptions, and cross-turn snapshots are never reused.
+    pub fn invalidate_after_external_sync(&self) {
+        self.invalidate_embedding_route();
+        self.unit_vector_sync_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.turn_memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_snapshots();
+    }
+
     async fn embed_units(
         &self,
         embeddings: &EmbeddingService,

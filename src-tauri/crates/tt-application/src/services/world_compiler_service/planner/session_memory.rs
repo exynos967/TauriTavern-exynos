@@ -339,6 +339,29 @@ impl TurnMemoryStore {
         }
     }
 
+    /// Drops all in-memory cross-turn snapshots after external data mutations (such as ttsync
+    /// pull or archive restore) while keeping monotonic diagnostics counters intact.
+    pub(crate) fn clear_snapshots(&mut self) {
+        self.snapshots.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_snapshot(&mut self, session_key: &str) {
+        let access_seq = self.alloc_seq();
+        self.snapshots.insert(
+            session_key.to_string(),
+            TurnSessionSnapshot {
+                start_seq: access_seq,
+                last_access_seq: access_seq,
+                turn_len: 1,
+                turn_end_digest: "test-digest".to_string(),
+                corpus_fingerprint: "test-corpus".to_string(),
+                rendered_prefix: RenderedPrefixSnapshot::default(),
+                active_static_units: Vec::new(),
+            },
+        );
+    }
+
     pub(crate) fn commit(&mut self, pending: PendingTurnMemoryCommit) -> bool {
         if let Some(existing) = self.snapshots.get(&pending.session_key)
             && existing.start_seq >= pending.start_seq

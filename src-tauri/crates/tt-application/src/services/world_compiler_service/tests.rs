@@ -35525,3 +35525,53 @@ async fn inspect_compiler_status_detects_metadata_staleness_and_force_recompile_
         rebuilt_book.vector_eligible_units
     );
 }
+
+#[tokio::test]
+async fn invalidate_after_external_sync_clears_route_vector_cache_and_turn_memory() {
+    use tt_domain::models::settings::WorldCompilerEmbeddingSource;
+
+    let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
+    let compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(wi_repo, compiler_repo);
+
+    // 1. Capture active route token via `for_embedding_source`.
+    let scoped = service.for_embedding_source(WorldCompilerEmbeddingSource::Local, None, false);
+    assert!(!scoped.route_cancel.is_cancelled());
+
+    // 2. Seed unit_vector_sync_cache and turn_memory snapshot.
+    service.mark_unit_vector_sync_complete("SyncBook", "local-profile", 7, 12, 24, Some(1024));
+    assert!(
+        service
+            .is_unit_vector_sync_cached("SyncBook", "local-profile", 7, 12)
+            .is_some()
+    );
+
+    service
+        .turn_memory_store()
+        .lock()
+        .unwrap()
+        .seed_test_snapshot("sync-session");
+    assert_eq!(
+        service.turn_memory_diagnostics_snapshot().active_sessions,
+        1
+    );
+
+    // 3. External sync invalidation must cancel old route, clear vector sync cache, and drop turn memory.
+    service.invalidate_after_external_sync();
+
+    assert!(
+        scoped.route_cancel.is_cancelled(),
+        "old scoped embedding route must be cancelled on external sync"
+    );
+    assert!(
+        service
+            .is_unit_vector_sync_cached("SyncBook", "local-profile", 7, 12)
+            .is_none(),
+        "unit_vector_sync_cache must be cleared on external sync"
+    );
+    assert_eq!(
+        service.turn_memory_diagnostics_snapshot().active_sessions,
+        0,
+        "turn_memory snapshots must be cleared on external sync"
+    );
+}

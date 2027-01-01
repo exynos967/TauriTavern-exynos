@@ -389,6 +389,7 @@ pub(super) async fn build(
         settings_service: settings_service.clone(),
         mcp_service: mcp_service.clone(),
         chat_history_coordinator: chat_history_coordinator.clone(),
+        world_compiler_service: Some(world_compiler_service.clone()),
         sync_host_events: Some(environment.sync_host_events.clone()),
     });
     let data_archive_service = archive::build(

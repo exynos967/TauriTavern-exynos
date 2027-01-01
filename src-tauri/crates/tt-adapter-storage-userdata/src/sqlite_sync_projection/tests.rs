@@ -3213,8 +3213,80 @@ fn world_info_sync_delete_raises_revision_watermark_and_clears_pending_l1() {
         .unwrap();
     assert_eq!(pending_before, 1);
 
+    // Seed derived `world_ir_*` rows for both `Chronicle` (to be deleted) and a sibling `KeepBook`.
+    lib.with_tx(|tx| {
+        for book in ["Chronicle", "KeepBook"] {
+            tx.execute(
+                "INSERT INTO world_ir_entries (
+                    book_name, uid, content_sha256, input_fingerprint, ir_version, role_kind,
+                    audience, compiler_mode, core_card, disambiguation_hints_json,
+                    guarded_external_predicate, requires_runtime_eval, compiled_at_ms
+                 ) VALUES (?1, 0, 'sha', 'fp', 14, 'declarative_entity', 'foreground',
+                           'local_heuristic', 'card', '[]', NULL, 0, 1000)",
+                [book],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed ir entry", e))?;
+            tx.execute(
+                "INSERT INTO world_ir_units (
+                    unit_id, book_name, uid, content_sha256, unit_kind, domain_slot,
+                    title, compact_text, activation_condition, trigger_intents_text
+                 ) VALUES (?1, ?2, 0, 'sha', 'entity_facet', 'entity:core',
+                           'title', 'compact', '', '')",
+                tt_adapter_storage_core::sqlite::rusqlite::params![format!("{book}#0#u00"), book],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed ir unit", e))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
     // Sync-delete the WorldInfo book.
     apply_single_delete(&projection, book_path).expect("sync-delete world book");
+
+    let (chronicle_ir_entries, chronicle_ir_units, keep_ir_entries): (i64, i64, i64) = lib
+        .with_read(|conn| {
+            let e1: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM world_ir_entries WHERE book_name = 'Chronicle'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| {
+                    tt_adapter_storage_core::sqlite::map_sqlite_error("check deleted ir entries", e)
+                })?;
+            let u1: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM world_ir_units WHERE book_name = 'Chronicle'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| {
+                    tt_adapter_storage_core::sqlite::map_sqlite_error("check deleted ir units", e)
+                })?;
+            let e2: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM world_ir_entries WHERE book_name = 'KeepBook'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| {
+                    tt_adapter_storage_core::sqlite::map_sqlite_error("check kept ir entries", e)
+                })?;
+            Ok((e1, u1, e2))
+        })
+        .unwrap();
+    assert_eq!(
+        chronicle_ir_entries, 0,
+        "sync-deleting a WorldInfo book must purge derived world_ir_entries"
+    );
+    assert_eq!(
+        chronicle_ir_units, 0,
+        "sync-deleting a WorldInfo book must purge derived world_ir_units"
+    );
+    assert_eq!(
+        keep_ir_entries, 1,
+        "sync-deleting Chronicle must preserve unrelated KeepBook IR"
+    );
 
     let watermark: Option<i64> = lib
         .get_meta(WORLD_BOOKS_REVISION_WATERMARK_KEY)
