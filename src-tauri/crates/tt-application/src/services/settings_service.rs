@@ -23,8 +23,7 @@ use crate::services::generation_runtime::GenerationRuntime;
 use tt_contracts::byte_commit::CommitBegin;
 use tt_domain::models::settings::{
     AgentRunRetentionSettings, AgentSettings, AppUpdateSettings, ChatBackupSettings,
-    DevLoggingSettings, MAX_WORLD_COMPILER_AGENT_MAX_STEPS,
-    MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS, MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS,
+    DevLoggingSettings, MAX_WORLD_COMPILER_AGENT_MAX_STEPS, MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS,
     MAX_WORLD_COMPILER_VECTOR_MIN_SCORE, MAX_WORLD_COMPILER_VECTOR_TOP_K,
     MIN_WORLD_COMPILER_AGENT_MAX_STEPS, MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS,
     MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS, MIN_WORLD_COMPILER_VECTOR_MIN_SCORE,
@@ -487,6 +486,9 @@ impl SettingsService {
             next.auto_vector_index_enabled = auto_vector_index_enabled;
         }
 
+        if let Some(source) = dto.embedding_source {
+            next.embedding_source = source;
+        }
         if let Some(local_embedding_model) = dto.local_embedding_model {
             let trimmed = local_embedding_model.trim();
             let model = LocalEmbeddingModel::from_id(trimmed).ok_or_else(|| {
@@ -504,6 +506,10 @@ impl SettingsService {
             next.adaptive_retrieval_agent_enabled = adaptive_retrieval_agent_enabled;
         }
 
+        if let Some(offline_llm_compile_enabled) = dto.offline_llm_compile_enabled {
+            next.offline_llm_compile_enabled = offline_llm_compile_enabled;
+        }
+
         if let Some(agent_max_steps) = dto.agent_max_steps {
             if !WorldCompilerSettings::is_valid_agent_max_steps(agent_max_steps) {
                 return Err(ApplicationError::ValidationError(format!(
@@ -516,7 +522,7 @@ impl SettingsService {
         if let Some(agent_max_total_tokens) = dto.agent_max_total_tokens {
             if !WorldCompilerSettings::is_valid_agent_max_total_tokens(agent_max_total_tokens) {
                 return Err(ApplicationError::ValidationError(format!(
-                    "world_compiler.agent_max_total_tokens_invalid: agent_max_total_tokens must be between {MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS} and {MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS}"
+                    "world_compiler.agent_max_total_tokens_invalid: agent_max_total_tokens must be at least {MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS}"
                 )));
             }
             next.agent_max_total_tokens = agent_max_total_tokens;
@@ -547,6 +553,28 @@ impl SettingsService {
                 )));
             }
             next.vector_min_score = vector_min_score;
+        }
+
+        if let Some(mut api) = dto.api {
+            next.api = if api.base_url.trim().is_empty() {
+                None
+            } else {
+                api.normalize()?;
+                if api.secret_id.is_empty() {
+                    api.secret_id = next
+                        .api
+                        .as_ref()
+                        .filter(|prior| prior.base_url == api.base_url)
+                        .map(|prior| prior.secret_id.clone())
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| {
+                            ApplicationError::ValidationError(
+                                "World compiler API key required for this endpoint".into(),
+                            )
+                        })?;
+                }
+                Some(api)
+            };
         }
 
         if let Some(agent_model_override) = dto.agent_model_override {
@@ -2001,12 +2029,17 @@ mod tests {
                         LocalEmbeddingModel::HarrierOss270M.id()
                     )),
                     adaptive_retrieval_agent_enabled: Some(false),
+                    offline_llm_compile_enabled: Some(false),
                     agent_max_steps: Some(4),
-                    agent_max_total_tokens: Some(24_000),
+                    agent_max_total_tokens: Some(256_000),
                     agent_timeout_ms: Some(20_000),
                     vector_top_k: Some(64),
                     vector_min_score: Some(0.55),
                     agent_model_override: Some("  claude-3-5-haiku  ".to_string()),
+                    embedding_source: Some(
+                        tt_domain::models::settings::WorldCompilerEmbeddingSource::Local,
+                    ),
+                    api: None,
                 }),
                 ..empty_tauritavern_update()
             })
@@ -2022,8 +2055,9 @@ mod tests {
             LocalEmbeddingModel::HarrierOss270M.id()
         );
         assert!(!updated.world_compiler.adaptive_retrieval_agent_enabled);
+        assert!(!updated.world_compiler.offline_llm_compile_enabled);
         assert_eq!(updated.world_compiler.agent_max_steps, 4);
-        assert_eq!(updated.world_compiler.agent_max_total_tokens, 24_000);
+        assert_eq!(updated.world_compiler.agent_max_total_tokens, 256_000);
         assert_eq!(updated.world_compiler.agent_timeout_ms, 20_000);
         assert_eq!(updated.world_compiler.vector_top_k, 64);
         assert!((updated.world_compiler.vector_min_score - 0.55).abs() < f32::EPSILON);
@@ -2049,14 +2083,85 @@ mod tests {
         assert!(!cleared.world_compiler.mode_inherited_from_legacy);
         assert_eq!(cleared.world_compiler.agent_model_override, None);
         assert_eq!(
+            cleared.world_compiler.embedding_source,
+            tt_domain::models::settings::WorldCompilerEmbeddingSource::Local
+        );
+        assert!(!cleared.world_compiler.offline_llm_compile_enabled);
+        assert_eq!(
             cleared.world_compiler.local_embedding_model,
             LocalEmbeddingModel::HarrierOss270M.id()
         );
         assert_eq!(cleared.world_compiler.agent_max_steps, 4);
-        assert_eq!(cleared.world_compiler.agent_max_total_tokens, 24_000);
+        assert_eq!(cleared.world_compiler.agent_max_total_tokens, 256_000);
         assert_eq!(cleared.world_compiler.agent_timeout_ms, 20_000);
         assert_eq!(cleared.world_compiler.vector_top_k, 64);
         assert_eq!(repo.save_tauritavern_calls.load(Ordering::Acquire), 2);
+
+        let reenabled = service
+            .update_tauritavern_settings(UpdateTauriTavernSettingsDto {
+                world_compiler: Some(UpdateWorldCompilerSettingsDto {
+                    offline_llm_compile_enabled: Some(true),
+                    ..Default::default()
+                }),
+                ..empty_tauritavern_update()
+            })
+            .await
+            .expect("re-enable offline_llm_compile_enabled");
+        assert!(reenabled.world_compiler.offline_llm_compile_enabled);
+        assert_eq!(repo.save_tauritavern_calls.load(Ordering::Acquire), 3);
+    }
+
+    #[tokio::test]
+    async fn world_compiler_api_reuses_credential_only_on_the_same_normalized_base() {
+        let repo = Arc::new(TestSettingsRepository::default());
+        let service = SettingsService::new(
+            Arc::new(TestAvatars),
+            repo.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+        );
+        let update_api = |url: &str, id: &str| UpdateTauriTavernSettingsDto {
+            world_compiler: Some(UpdateWorldCompilerSettingsDto {
+                api: Some(tt_domain::models::settings::WorldCompilerApi {
+                    base_url: url.into(),
+                    model: " side-model ".into(),
+                    secret_id: id.into(),
+                    embedding_model: Some(" embed-model ".into()),
+                }),
+                ..Default::default()
+            }),
+            ..empty_tauritavern_update()
+        };
+        service
+            .update_tauritavern_settings(update_api("https://side.example/", "key-id"))
+            .await
+            .unwrap();
+        let kept = service
+            .update_tauritavern_settings(update_api("https://side.example/v1/", ""))
+            .await
+            .unwrap();
+        let api = kept.world_compiler.api.unwrap();
+        assert_eq!(api.secret_id, "key-id");
+        assert_eq!(api.embedding_model.as_deref(), Some("embed-model"));
+        for bad in [
+            "https://other.example/v1",
+            "https://side.example/v1?key=oops",
+            "https://user:pass@side.example/v1",
+        ] {
+            assert!(
+                service
+                    .update_tauritavern_settings(update_api(bad, ""))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(repo.save_tauritavern_calls.load(Ordering::Acquire), 2);
+        let cleared = service
+            .update_tauritavern_settings(update_api("", ""))
+            .await
+            .unwrap();
+        assert_eq!(cleared.world_compiler.api, None);
     }
 
     #[tokio::test]
@@ -2085,8 +2190,9 @@ mod tests {
         assert_eq!(inherited.world_compiler.mode, None);
         assert_eq!(inherited.world_compiler.effective_mode, "compiler_llm");
         assert!(inherited.world_compiler.mode_inherited_from_legacy);
+        assert!(inherited.world_compiler.offline_llm_compile_enabled);
         assert_eq!(inherited.world_compiler.agent_max_steps, 3);
-        assert_eq!(inherited.world_compiler.agent_max_total_tokens, 12_000);
+        assert_eq!(inherited.world_compiler.agent_max_total_tokens, 32_000);
         assert_eq!(inherited.world_compiler.agent_timeout_ms, 12_000);
 
         // 2. Saving explicit `legacy` persists `Some("legacy")` and clears legacy inheritance.
@@ -2197,10 +2303,6 @@ mod tests {
             },
             UpdateWorldCompilerSettingsDto {
                 agent_max_total_tokens: Some(1_999),
-                ..Default::default()
-            },
-            UpdateWorldCompilerSettingsDto {
-                agent_max_total_tokens: Some(64_001),
                 ..Default::default()
             },
             UpdateWorldCompilerSettingsDto {

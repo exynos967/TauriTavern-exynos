@@ -5,7 +5,8 @@ use serde_json::value::RawValue;
 use tt_domain::models::settings::{
     AgentRunRetentionSettings, AgentSettings, AppUpdateSettings, ChatBackupSettings,
     ClaudeModelSettings, DevLoggingSettings, DynamicThemeSettings, ModelSettings, PromptCacheTtl,
-    RequestProxySettings, SettingsSnapshot, TauriTavernSettings, WorldCompilerSettings,
+    RequestProxySettings, SettingsSnapshot, TauriTavernSettings, WorldCompilerApi,
+    WorldCompilerEmbeddingSource, WorldCompilerSettings,
 };
 use tt_domain::models::update::UpdateChannel;
 
@@ -20,6 +21,10 @@ pub type SettingsSnapshotDto = SettingsSnapshot;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldCompilerSettingsDto {
+    #[serde(default)]
+    pub embedding_source: WorldCompilerEmbeddingSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<WorldCompilerApi>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Effective runtime mode after applying legacy `settings.json` fallback:
@@ -31,6 +36,7 @@ pub struct WorldCompilerSettingsDto {
     pub auto_vector_index_enabled: bool,
     pub local_embedding_model: String,
     pub adaptive_retrieval_agent_enabled: bool,
+    pub offline_llm_compile_enabled: bool,
     pub agent_max_steps: u8,
     pub agent_max_total_tokens: u32,
     pub agent_timeout_ms: u32,
@@ -58,12 +64,15 @@ impl WorldCompilerSettingsDto {
             explicit.is_none() && legacy.is_some_and(|mode| mode != "legacy");
 
         Self {
+            api: settings.api,
+            embedding_source: settings.embedding_source,
             mode: explicit.map(str::to_string),
             effective_mode,
             mode_inherited_from_legacy,
             auto_vector_index_enabled: settings.auto_vector_index_enabled,
             local_embedding_model: settings.local_embedding_model,
             adaptive_retrieval_agent_enabled: settings.adaptive_retrieval_agent_enabled,
+            offline_llm_compile_enabled: settings.offline_llm_compile_enabled,
             agent_max_steps: settings.agent_max_steps,
             agent_max_total_tokens: settings.agent_max_total_tokens,
             agent_timeout_ms: settings.agent_timeout_ms,
@@ -136,10 +145,14 @@ pub struct UpdateTauriTavernSettingsDto {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateWorldCompilerSettingsDto {
+    pub embedding_source: Option<WorldCompilerEmbeddingSource>,
+    pub api: Option<WorldCompilerApi>,
     pub mode: Option<String>,
     pub auto_vector_index_enabled: Option<bool>,
     pub local_embedding_model: Option<String>,
     pub adaptive_retrieval_agent_enabled: Option<bool>,
+    #[serde(default)]
+    pub offline_llm_compile_enabled: Option<bool>,
     pub agent_max_steps: Option<u8>,
     #[serde(default)]
     pub agent_max_total_tokens: Option<u32>,

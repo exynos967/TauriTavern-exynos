@@ -131,6 +131,7 @@ pub struct LocalEmbeddingRequest {
 pub enum RemoteEmbeddingProtocol {
     OpenAi {
         provider: String,
+        user_configured_endpoint: bool,
         base_url: String,
         api_key: String,
         model: String,

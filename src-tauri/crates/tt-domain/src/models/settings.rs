@@ -40,12 +40,12 @@ pub const DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX: i64 = 20;
 pub const DEFAULT_CHAT_BACKUP_MAX_TOTAL_FILES: i64 = 500;
 pub const DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES: i64 = 1024 * 1024 * 1024;
 pub const DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL: &str = "Qwen/Qwen3-Embedding-0.6B";
+pub const DEFAULT_WORLD_COMPILER_OFFLINE_LLM_COMPILE_ENABLED: bool = true;
 pub const DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS: u8 = 3;
 pub const MIN_WORLD_COMPILER_AGENT_MAX_STEPS: u8 = 1;
 pub const MAX_WORLD_COMPILER_AGENT_MAX_STEPS: u8 = 4;
-pub const DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS: u32 = 12_000;
+pub const DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS: u32 = 32_000;
 pub const MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS: u32 = 2_000;
-pub const MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS: u32 = 64_000;
 pub const DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS: u32 = 12_000;
 pub const MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS: u32 = 2_000;
 pub const MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS: u32 = 60_000;
@@ -387,6 +387,10 @@ fn default_world_compiler_adaptive_agent_enabled() -> bool {
     true
 }
 
+fn default_world_compiler_offline_llm_compile_enabled() -> bool {
+    DEFAULT_WORLD_COMPILER_OFFLINE_LLM_COMPILE_ENABLED
+}
+
 fn default_world_compiler_agent_max_steps() -> u8 {
     DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS
 }
@@ -407,8 +411,66 @@ fn default_world_compiler_vector_min_score() -> f32 {
     DEFAULT_WORLD_COMPILER_VECTOR_MIN_SCORE
 }
 
+/// Non-secret routing information. The credential lives in an endpoint-specific vault slot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorldCompilerApi {
+    pub base_url: String,
+    pub model: String,
+    pub secret_id: String,
+    pub embedding_model: Option<String>,
+}
+
+impl WorldCompilerApi {
+    pub fn normalize(&mut self) -> Result<Url, DomainError> {
+        let mut url = crate::models::endpoint_url::parse_user_http_endpoint(&self.base_url)?;
+        if url.path() == "/" {
+            url.set_path("/v1");
+        }
+        if url.path().ends_with("/chat/completions") || url.path().ends_with("/embeddings") {
+            return Err(DomainError::InvalidData(
+                "Expected an API base URL, not an operation URL".into(),
+            ));
+        }
+        self.base_url = url.to_string();
+        self.model = self.model.trim().to_owned();
+        self.secret_id = self.secret_id.trim().to_owned();
+        if let Some(model) = &mut self.embedding_model {
+            *model = model.trim().to_owned();
+        }
+        if std::iter::once(&self.model)
+            .chain(self.embedding_model.iter())
+            .any(|model| model.is_empty() || model.contains(char::is_control))
+        {
+            return Err(DomainError::InvalidData(
+                "World compiler model ID is missing or invalid".into(),
+            ));
+        }
+        Ok(url)
+    }
+
+    pub fn secret_slot(&self) -> String {
+        format!(
+            "api_key_world_compiler_{}",
+            crate::models::world_info::distill::sha256_hex(&self.base_url)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldCompilerEmbeddingSource {
+    #[default]
+    Remote,
+    Local,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldCompilerSettings {
+    #[serde(default)]
+    pub embedding_source: WorldCompilerEmbeddingSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<WorldCompilerApi>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(default = "default_world_compiler_auto_vector_index_enabled")]
@@ -417,6 +479,8 @@ pub struct WorldCompilerSettings {
     pub local_embedding_model: String,
     #[serde(default = "default_world_compiler_adaptive_agent_enabled")]
     pub adaptive_retrieval_agent_enabled: bool,
+    #[serde(default = "default_world_compiler_offline_llm_compile_enabled")]
+    pub offline_llm_compile_enabled: bool,
     #[serde(default = "default_world_compiler_agent_max_steps")]
     pub agent_max_steps: u8,
     #[serde(default = "default_world_compiler_agent_max_total_tokens")]
@@ -434,10 +498,13 @@ pub struct WorldCompilerSettings {
 impl Default for WorldCompilerSettings {
     fn default() -> Self {
         Self {
+            embedding_source: WorldCompilerEmbeddingSource::Remote,
+            api: None,
             mode: None,
             auto_vector_index_enabled: default_world_compiler_auto_vector_index_enabled(),
             local_embedding_model: default_world_compiler_local_embedding_model(),
             adaptive_retrieval_agent_enabled: default_world_compiler_adaptive_agent_enabled(),
+            offline_llm_compile_enabled: default_world_compiler_offline_llm_compile_enabled(),
             agent_max_steps: default_world_compiler_agent_max_steps(),
             agent_max_total_tokens: default_world_compiler_agent_max_total_tokens(),
             agent_timeout_ms: default_world_compiler_agent_timeout_ms(),
@@ -467,8 +534,7 @@ impl WorldCompilerSettings {
     }
 
     pub fn is_valid_agent_max_total_tokens(v: u32) -> bool {
-        (MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS..=MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS)
-            .contains(&v)
+        v >= MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
     }
 
     pub fn is_valid_agent_timeout_ms(v: u32) -> bool {
@@ -632,13 +698,14 @@ mod tests {
         DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX, DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES,
         DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS, DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS,
         DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS, DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL,
+        DEFAULT_WORLD_COMPILER_OFFLINE_LLM_COMPILE_ENABLED,
         DEFAULT_WORLD_COMPILER_VECTOR_MIN_SCORE, DEFAULT_WORLD_COMPILER_VECTOR_TOP_K,
         MAX_AGENT_RETENTION_KEEP_RUNS, MAX_WORLD_COMPILER_AGENT_MAX_STEPS,
-        MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS, MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS,
-        MAX_WORLD_COMPILER_VECTOR_MIN_SCORE, MAX_WORLD_COMPILER_VECTOR_TOP_K,
-        MIN_WORLD_COMPILER_AGENT_MAX_STEPS, MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS,
-        MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS, MIN_WORLD_COMPILER_VECTOR_MIN_SCORE,
-        MIN_WORLD_COMPILER_VECTOR_TOP_K, TauriTavernSettings, WorldCompilerSettings,
+        MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS, MAX_WORLD_COMPILER_VECTOR_MIN_SCORE,
+        MAX_WORLD_COMPILER_VECTOR_TOP_K, MIN_WORLD_COMPILER_AGENT_MAX_STEPS,
+        MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS, MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS,
+        MIN_WORLD_COMPILER_VECTOR_MIN_SCORE, MIN_WORLD_COMPILER_VECTOR_TOP_K, TauriTavernSettings,
+        WorldCompilerSettings,
     };
 
     #[test]
@@ -733,6 +800,10 @@ mod tests {
         .expect("parse legacy settings without world_compiler");
 
         assert_eq!(legacy.world_compiler, WorldCompilerSettings::default());
+        assert_eq!(
+            legacy.world_compiler.embedding_source,
+            super::WorldCompilerEmbeddingSource::Remote
+        );
         assert_eq!(legacy.world_compiler.mode, None);
         assert!(legacy.world_compiler.auto_vector_index_enabled);
         assert_eq!(
@@ -740,12 +811,17 @@ mod tests {
             DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL
         );
         assert!(legacy.world_compiler.adaptive_retrieval_agent_enabled);
+        assert_eq!(
+            legacy.world_compiler.offline_llm_compile_enabled,
+            DEFAULT_WORLD_COMPILER_OFFLINE_LLM_COMPILE_ENABLED
+        );
+        assert!(legacy.world_compiler.offline_llm_compile_enabled);
         assert_eq!(legacy.world_compiler.agent_max_steps, 3);
         assert_eq!(
             legacy.world_compiler.agent_max_steps,
             DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS
         );
-        assert_eq!(legacy.world_compiler.agent_max_total_tokens, 12_000);
+        assert_eq!(legacy.world_compiler.agent_max_total_tokens, 32_000);
         assert_eq!(
             legacy.world_compiler.agent_max_total_tokens,
             DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
@@ -788,6 +864,7 @@ mod tests {
             DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL
         );
         assert!(partial.world_compiler.adaptive_retrieval_agent_enabled);
+        assert!(partial.world_compiler.offline_llm_compile_enabled);
         assert_eq!(
             partial.world_compiler.agent_max_steps,
             DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS
@@ -805,6 +882,46 @@ mod tests {
             DEFAULT_WORLD_COMPILER_VECTOR_MIN_SCORE
         );
         assert_eq!(partial.world_compiler.agent_model_override, None);
+
+        let legacy_pre_offline_toggle =
+            TauriTavernSettings::from_json_value_with_compat(serde_json::json!({
+                "world_compiler": {
+                    "mode": "compiler_llm",
+                    "auto_vector_index_enabled": true,
+                    "local_embedding_model": DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL,
+                    "adaptive_retrieval_agent_enabled": true,
+                    "agent_max_steps": 3,
+                    "agent_max_total_tokens": 12_000,
+                    "agent_timeout_ms": 12_000,
+                    "vector_top_k": 32,
+                    "vector_min_score": 0.35
+                }
+            }))
+            .expect("parse legacy world_compiler JSON missing offline_llm_compile_enabled");
+        assert_eq!(
+            legacy_pre_offline_toggle.world_compiler.embedding_source,
+            super::WorldCompilerEmbeddingSource::Remote
+        );
+        assert_eq!(
+            legacy_pre_offline_toggle
+                .world_compiler
+                .agent_max_total_tokens,
+            12_000
+        );
+        assert!(
+            legacy_pre_offline_toggle
+                .world_compiler
+                .offline_llm_compile_enabled
+        );
+
+        let explicit_disabled =
+            TauriTavernSettings::from_json_value_with_compat(serde_json::json!({
+                "world_compiler": {
+                    "offline_llm_compile_enabled": false
+                }
+            }))
+            .expect("parse world_compiler with offline_llm_compile_enabled=false");
+        assert!(!explicit_disabled.world_compiler.offline_llm_compile_enabled);
     }
 
     #[test]
@@ -847,10 +964,7 @@ mod tests {
             DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
         ));
         assert!(WorldCompilerSettings::is_valid_agent_max_total_tokens(
-            MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
-        ));
-        assert!(!WorldCompilerSettings::is_valid_agent_max_total_tokens(
-            MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS + 1
+            256_000
         ));
 
         assert!(!WorldCompilerSettings::is_valid_agent_timeout_ms(
