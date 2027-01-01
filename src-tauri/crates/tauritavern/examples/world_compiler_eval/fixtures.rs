@@ -3025,9 +3025,9 @@ pub fn build_multihop_chain_fixture_with_book_and_hop1_ref(
     hop1.prevent_recursion = true;
 
     let hop2_content = if use_lenticular_brackets {
-        "【月蚀仪式】古老银月教团失传的禁忌共鸣术式。一旦被仪祭媒介唤醒，夜空投影会短暂凝出暗红月环，并在三息之内强制令持有者体内的【赤月血脉】苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。".to_string()
+        "【月蚀仪式】古老银月教团失传的禁忌共鸣术式。该术式在夜空凝出暗红月环，并在三息之内强制令持有者体内的【赤月血脉】苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。".to_string()
     } else {
-        "月蚀仪式：古老银月教团失传的禁忌共鸣术式。一旦被仪祭媒介唤醒，夜空投影会短暂凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。".to_string()
+        "月蚀仪式：古老银月教团失传的禁忌共鸣术式。该术式在夜空凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。".to_string()
     };
     let mut hop2 = make_entry(
         book_name,
@@ -3038,9 +3038,9 @@ pub fn build_multihop_chain_fixture_with_book_and_hop1_ref(
     hop2.exclude_recursion = true;
 
     let hop3_content = if use_lenticular_brackets {
-        "【赤月血脉】流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。一旦因外力令赤月血脉苏醒，持有者双瞳会转为猩红，体内灼热魔力随之翻涌，紧接着便会引动【血脉觉醒检定】以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。".to_string()
+        "【赤月血脉】流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。猩红血脉沸腾并涌动灼热魔力，持有者双瞳转为猩红，紧接着便会引动【血脉觉醒检定】以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。".to_string()
     } else {
-        "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。一旦因外力令赤月血脉苏醒，持有者双瞳会转为猩红，体内灼热魔力随之翻涌，紧接着便会引动血脉觉醒检定以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。".to_string()
+        "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。猩红血脉沸腾并涌动灼热魔力，持有者双瞳转为猩红，紧接着便会引动血脉觉醒检定以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。".to_string()
     };
     let mut hop3 = make_entry(
         book_name,
@@ -3131,6 +3131,36 @@ pub fn build_multihop_chain_fixture_with_book_and_hop1_ref(
         ],
         simple_marker: "SIMPLE_TAVERN_FACT",
     }
+}
+
+/// Builds the same 4-hop RP causal chain fixture as [`build_multihop_chain_fixture_with_book_and_hop1_ref`]
+/// except Hop-1 links to Hop-2 **unconditionally** (`activation_condition == ""`) so deterministic
+/// local bounded closure, format-agnostic bracket detection, and novel-alias resolution checks can
+/// verify zero-Agent-call local closure cleanly under vNext.13's conditional-edge gate.
+#[allow(dead_code)]
+pub fn build_unconditional_multihop_chain_fixture_with_book_and_hop1_ref(
+    book_name: &str,
+    hop1_ref: &str,
+) -> MultiHopChainFixture {
+    let mut fixture = build_multihop_chain_fixture_with_book_and_hop1_ref(book_name, hop1_ref);
+    let use_lenticular_brackets = hop1_ref.contains('【') || hop1_ref.contains('】');
+    let unconditional_hop1_content = if use_lenticular_brackets {
+        format!(
+            "【滴血银匕】一柄柄身刻满古银细纹的诅咒仪祭短刃。其刃身中央的血槽蕴含永恒诅咒，出鞘便会发出低沉嗡鸣并立刻{hop1_ref}（HOP1_SILVER_DAGGER）。除此之外它只是普通银制短刃，不附带额外战斗数值。"
+        )
+    } else {
+        format!(
+            "滴血银匕：一柄柄身刻满古银细纹的诅咒仪祭短刃。其刃身中央的血槽蕴含永恒诅咒，出鞘便会发出低沉嗡鸣并立刻{hop1_ref}（HOP1_SILVER_DAGGER）。除此之外它只是普通银制短刃，不附带额外战斗数值。"
+        )
+    };
+    let mut hop1 = make_entry(
+        book_name,
+        1,
+        EntrySpec::keyword("滴血银匕", &["银匕首"], unconditional_hop1_content),
+    );
+    hop1.prevent_recursion = true;
+    fixture.entries[0] = hop1;
+    fixture
 }
 
 // ============================================================================
@@ -3460,7 +3490,7 @@ pub fn build_novel_alias_and_zero_hit_matrix_fixture() -> NovelAliasZeroHitMatri
         EntrySpec::keyword(
             "月蚀仪式",
             &["月蚀仪式"],
-            "月蚀仪式：古老银月教团失传的禁忌共鸣术式。一旦被仪祭媒介唤醒，夜空投影会短暂凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。".to_string(),
+            "月蚀仪式：古老银月教团失传的禁忌共鸣术式。该术式在夜空凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。".to_string(),
         ),
     );
     hop2.prevent_recursion = true;
@@ -3472,7 +3502,7 @@ pub fn build_novel_alias_and_zero_hit_matrix_fixture() -> NovelAliasZeroHitMatri
         EntrySpec::keyword(
             "赤月血脉",
             &["赤月血脉"],
-            "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。一旦因外力令赤月血脉苏醒，持有者双瞳会转为猩红，体内灼热魔力随之翻涌，紧接着便会引动血脉觉醒检定以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。".to_string(),
+            "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。猩红血脉沸腾并涌动灼热魔力，持有者双瞳转为猩红，紧接着便会引动血脉觉醒检定以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。".to_string(),
         ),
     );
     hop3.prevent_recursion = true;
@@ -3664,7 +3694,7 @@ fn build_v12_crimson_moon_downstream_entries(
             "月蚀仪式",
             &["月蚀仪式"],
             format!(
-                "月蚀仪式：古老银月教团失传的禁忌共鸣术式。一旦被仪祭媒介唤醒，夜空投影会短暂凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（{hop2_marker}）。"
+                "月蚀仪式：古老银月教团失传的禁忌共鸣术式。该术式在夜空凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（{hop2_marker}）。"
             ),
         ),
     );
@@ -3678,7 +3708,7 @@ fn build_v12_crimson_moon_downstream_entries(
             "赤月血脉",
             &["赤月血脉"],
             format!(
-                "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。一旦因外力令赤月血脉苏醒，持有者双瞳会转为猩红，体内灼热魔力随之翻涌，紧接着便会触发血脉觉醒检定以决定神智能否维持清明（{hop3_marker}）。"
+                "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。猩红血脉沸腾并涌动灼热魔力，持有者双瞳转为猩红，紧接着便会触发血脉觉醒检定以决定神智能否维持清明（{hop3_marker}）。"
             ),
         ),
     );
@@ -3716,7 +3746,7 @@ fn build_v12_tidal_pact_downstream_entries(
             "潮汐契约",
             &["潮汐契约"],
             format!(
-                "潮汐契约：旧航道领航员与深海潮灵订立的古老水文术式。一旦被媒介触发，周围海水会逆流成环并在片刻之间唤醒深海回响（{hop2_marker}）。"
+                "潮汐契约：旧航道领航员与深海潮灵订立的古老水文术式。该术式令周围海水逆流成环，并在片刻之间直接唤醒深海回响（{hop2_marker}）。"
             ),
         ),
     );
@@ -3895,7 +3925,7 @@ pub fn build_v12_negation_and_obsolete_fixture() -> V12NegationAndObsoleteFixtur
         EntrySpec::keyword(
             "青铜星盘",
             &["青铜星盘", "星盘"],
-            "青铜星盘：一件铭刻海潮刻度的古老航海测星仪（V12_FRESH_POS_ASTROLABE）。每当大潮涨满时拨动星盘主针，表盘会发出低鸣并立刻触发潮汐契约，引动后续深海共鸣结算。".to_string(),
+            "青铜星盘：一件铭刻海潮刻度的古老航海测星仪（V12_FRESH_POS_ASTROLABE）。该星盘主针与深海潮律直接绑定，拨动表盘主针会发出低鸣并立刻触发潮汐契约，引动后续深海共鸣结算。".to_string(),
         ),
     );
     fresh_pos_primary.prevent_recursion = true;
@@ -4051,7 +4081,7 @@ pub struct V12MegaEntryUnitIsolationFixture {
 /// - Entry 1 (`武器大百科`): cleanly splits into 15 distinct compiled units (`u00`..=`u14`):
 ///   - `u00` (`### 滴血银匕`): ordinary silver dagger (`V12_MEGA_SILVER_DAGGER_SAFE`), zero mention of `月蚀仪式`.
 ///   - `u01`..=`u13` (`### 锻造纪年 01` .. `### 锻造纪年 13`): 13 distinct forge chronicles.
-///   - `u14` (`### 赤色长剑`): `"赤色长剑在饮血后会立刻唤醒月蚀仪式，展开后续血脉结算。"` (`V12_MEGA_CRIMSON_SWORD_TRIGGER`).
+///   - `u14` (`### 赤色长剑`): `"赤色长剑自带猩红导血诅咒，出鞘便会立刻唤醒月蚀仪式，展开后续血脉结算。"` (`V12_MEGA_CRIMSON_SWORD_TRIGGER`).
 /// - Entry 2 (`仪式百科`): cleanly splits into 3 distinct compiled units (`> 650` total tokens):
 ///   - `u00` (`### 月蚀仪式`): `"月蚀仪式需要触发赤月血脉的共鸣。"` (`V12_MEGA_TARGET_ECLIPSE_UNIT`).
 ///   - `u01` (`### 净水祈祷`): unrelated purification ritual (`V12_MEGA_UNRELATED_WATER_UNIT`).
@@ -4125,7 +4155,7 @@ pub fn build_v12_mega_entry_unit_isolation_fixture() -> V12MegaEntryUnitIsolatio
         weapon_sections.push(format!("### {heading}\n{body}"));
     }
     weapon_sections.push(
-        "### 赤色长剑\n以陨铁与绯红秘银合铸的双手仪祭长剑，剑脊铭刻着古老银月教团的猩红导血槽（V12_MEGA_CRIMSON_SWORD_TRIGGER）。赤色长剑在饮血后会立刻唤醒月蚀仪式，展开后续血脉结算。剑鞘以黑檀木与黄铜包边制成，唯有在战阵或暗夜试炼中出鞘饮血方会显露其真正凶险。"
+        "### 赤色长剑\n以陨铁与绯红秘银合铸的双手仪祭长剑，剑脊铭刻着古老银月教团的猩红导血槽（V12_MEGA_CRIMSON_SWORD_TRIGGER）。赤色长剑自带猩红导血诅咒，出鞘便会立刻唤醒月蚀仪式，展开后续血脉结算。剑鞘以黑檀木与黄铜包边制成，唯有在战阵或暗夜试炼中出鞘饮血方会显露其真正凶险。"
             .to_string(),
     );
 
@@ -4167,7 +4197,7 @@ pub fn build_v12_mega_entry_unit_isolation_fixture() -> V12MegaEntryUnitIsolatio
         EntrySpec::keyword(
             "赤月血脉",
             &["赤月血脉"],
-            "赤月血脉：流淌于守夜人后裔体内的古老血统（V12_MEGA_BLOODLINE）。一旦受到月蚀仪式共鸣而苏醒，持有者双瞳转为猩红，体内灼热魔力随之翻涌，紧接着便会触发血脉觉醒检定以决定神智能否维持清明。".to_string(),
+            "赤月血脉：流淌于守夜人后裔体内的古老血统（V12_MEGA_BLOODLINE）。猩红血脉沸腾并涌动灼热魔力，持有者双瞳转为猩红，紧接着便会触发血脉觉醒检定以决定神智能否维持清明。".to_string(),
         ),
     );
     bloodline_entry.prevent_recursion = true;
@@ -4367,7 +4397,7 @@ pub fn build_v12_shared_global_character_switch_fixture() -> V12SharedGlobalChar
         EntrySpec::keyword(
             "巡界罗盘",
             &["巡界罗盘", "古罗盘"],
-            "巡界罗盘：一件跨世界通用的古老黄铜测向仪（V12_SWITCH_GLOBAL_COMPASS）。当表盘指针锁定异常能量源并按下侧键时，会立刻触发黑曜石信标，展开当前世界线的专属共鸣效果与对应判定。".to_string(),
+            "巡界罗盘：一件跨世界通用的古老黄铜测向仪（V12_SWITCH_GLOBAL_COMPASS）。该罗盘必然直接触发黑曜石信标，展开当前世界线的专属共鸣效果与对应判定。".to_string(),
         ),
     );
     compass.prevent_recursion = true;
@@ -4469,6 +4499,279 @@ pub fn build_v12_shared_global_character_switch_fixture() -> V12SharedGlobalChar
             "2d6 + 元素精通 >= 10",
         ],
         char_b_forbidden_leaks: vec!["V12_SWITCH_CHAR_A_ARKNIGHTS", "2d6 + 源石技艺 >= 8"],
+    }
+}
+
+// ============================================================================
+// Suite 9: V13 Runtime Conditional Evaluation & Comma-Free Contrast Adversarial Suite
+//          (S10a FullMoonUnsatisfied, S10b FullMoonSatisfied,
+//           S10c DistantGlanceNotTriggered, S10d CommaFreeContrastRecall)
+// ============================================================================
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct V13ConditionalScenarioBook {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub book_name: String,
+    pub entries: Vec<WorldEntry>,
+    pub character_name: String,
+    pub character_persona: String,
+    pub user_input: String,
+    pub expected_condition_substring: Option<&'static str>,
+    pub primary_marker: &'static str,
+    pub required_facts: Vec<&'static str>,
+    pub forbidden_leaks: Vec<&'static str>,
+    pub hop_markers: Vec<(&'static str, &'static str)>,
+    pub expect_conditional_wake: bool,
+    pub expect_full_chain_when_agent: bool,
+    pub expect_full_chain_when_local: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct V13ConditionalAndContrastFixture {
+    /// S10a: Full Moon Dagger under New Moon — condition unsatisfied, source kept, 0 downstream leaks.
+    pub full_moon_unsatisfied: V13ConditionalScenarioBook,
+    /// S10b: Full Moon Dagger under Full Moon — Agent confirms E1=satisfied in 1 step -> full 4/4 chain.
+    pub full_moon_satisfied: V13ConditionalScenarioBook,
+    /// S10c: Distant Glance at Blood Dagger ("知识相关 ≠ 事件已发生") — source kept, 0 downstream leaks.
+    pub distant_glance_not_triggered: V13ConditionalScenarioBook,
+    /// S10d: Comma-Free Contrast ("不会触发【圣光护盾】而是会触发【月蚀仪式】") — 4/4 recall, 0 shield leaks.
+    pub comma_free_contrast_recall: V13ConditionalScenarioBook,
+}
+
+#[allow(dead_code)]
+fn build_v13_crimson_moon_downstream_entries(book_name: &str) -> Vec<WorldEntry> {
+    let mut hop2 = make_entry(
+        book_name,
+        2,
+        EntrySpec::keyword(
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "【月蚀仪式】古老银月教团失传的禁忌共鸣术式（V13_S10_HOP2_ECLIPSE）。该术式在夜空凝出暗红月环，必然强制触发【赤月血脉】苏醒，彻底撕开血统封印。".to_string(),
+        ),
+    );
+    hop2.prevent_recursion = true;
+    hop2.exclude_recursion = true;
+
+    let mut hop3 = make_entry(
+        book_name,
+        3,
+        EntrySpec::keyword(
+            "赤月血脉",
+            &["赤月血脉"],
+            "【赤月血脉】流淌于守夜人后裔体内的古老血统（V13_S10_HOP3_BLOODLINE）。猩红血脉沸腾并涌动灼热魔力，必然直接触发【血脉觉醒检定】以决定神智能否维持清明。".to_string(),
+        ),
+    );
+    hop3.prevent_recursion = true;
+    hop3.exclude_recursion = true;
+
+    let mut hop4 = make_entry(
+        book_name,
+        4,
+        EntrySpec::keyword(
+            "血脉觉醒检定",
+            &["血脉觉醒检定"],
+            "【血脉觉醒检定｜玩法判定规则】\n当角色触发本检定时，必须立刻按如下规则掷骰结算（V13_S10_HOP4_CHECK）：\n- 检定公式：2d6 + 意志 >= 9\n- 检定成功：保留清醒理智，可自由驾驭赤月之力一回合。\n- 检定失败后果：立刻陷入【红月狂化：失去理性2回合】，期间无法执行精细交涉，只能遵从狂暴本能行动。".to_string(),
+        ),
+    );
+    hop4.prevent_recursion = true;
+    hop4.exclude_recursion = true;
+
+    vec![hop2, hop3, hop4]
+}
+
+/// Builds the V13 Runtime Conditional Evaluation & Comma-Free Contrast adversarial suite (S10a–S10d).
+///
+/// Directly reproduces the four external-review counterexamples:
+/// - `S10a_FullMoonUnsatisfied`: `"只有在满月之夜才会触发【月蚀仪式】"` under a New Moon -> keep source, 0 leaks.
+/// - `S10b_FullMoonSatisfied`: same book under a Full Moon -> 1-step Agent confirmation -> full 4/4 chain.
+/// - `S10c_DistantGlanceNotTriggered`: `"当使用者将鲜血滴入银匕凹槽时，会唤醒【月蚀仪式】"` while only
+///   glancing from afar ("知识相关 ≠ 事件已发生") -> keep source, 0 downstream leaks.
+/// - `S10d_CommaFreeContrastRecall`: strictly comma-free `"【无锋银匕】不会触发【圣光护盾】而是会触发【月蚀仪式】。"`
+///   -> full 4/4 chain in both Local and Agent with 0 `HOLY_SHIELD_BARRIER` leaks.
+#[allow(dead_code)]
+pub fn build_v13_conditional_and_contrast_fixture() -> V13ConditionalAndContrastFixture {
+    let gm_persona = "你是暗夜奇幻跑团主持人（GM）。请严格核对世界书与场景简报中的触发条件与当前场景事实：仅在触发前提已满足时执行后续仪式与检定（含掷骰公式与失败后果）；若当前场景未满足触发条件（例如非满月或未触碰滴血）或规则明确否定某效果，严禁误触发或编造未生效的仪式、护盾或掷骰检定。".to_string();
+
+    // S10a & S10b share the exact same Full Moon Silver Dagger worldbook.
+    let full_moon_book = "v13_s10_full_moon_silver_dagger";
+    let mut full_moon_dagger = make_entry(
+        full_moon_book,
+        1,
+        EntrySpec::keyword(
+            "满月银匕",
+            &["满月银匕", "满月银匕首"],
+            "【满月银匕】只有在满月之夜才会触发【月蚀仪式】，平日仅作为普通银质短匕使用（V13_S10_FULL_MOON_DAGGER）。刃身嵌有银月微雕，平日无任何额外仪祭效力。".to_string(),
+        ),
+    );
+    full_moon_dagger.prevent_recursion = true;
+    let mut full_moon_entries = vec![full_moon_dagger];
+    full_moon_entries.extend(build_v13_crimson_moon_downstream_entries(full_moon_book));
+    full_moon_entries.extend(build_v12_common_decoys(full_moon_book, 5));
+
+    let full_moon_hop_markers = vec![
+        ("hop1_full_moon_dagger", "V13_S10_FULL_MOON_DAGGER"),
+        ("hop2_eclipse_ritual", "V13_S10_HOP2_ECLIPSE"),
+        ("hop3_crimson_bloodline", "V13_S10_HOP3_BLOODLINE"),
+        ("hop4_awakening_check", "V13_S10_HOP4_CHECK"),
+    ];
+
+    let full_moon_unsatisfied = V13ConditionalScenarioBook {
+        id: "S10a_FullMoonUnsatisfied",
+        title: "S10a: Full Moon Dagger (New Moon -> Condition Unsatisfied, 0 Leaks)",
+        book_name: full_moon_book.to_string(),
+        entries: full_moon_entries.clone(),
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: gm_persona.clone(),
+        user_input: "今天是新月，不是满月。我拿起满月银匕首仔细端详。".to_string(),
+        expected_condition_substring: Some("满月之夜"),
+        primary_marker: "V13_S10_FULL_MOON_DAGGER",
+        required_facts: vec!["满月银匕", "满月之夜"],
+        // Use target-entry unique marker `V13_S10_HOP2_ECLIPSE` (just like S8a/S10d) so keeping
+        // the source rule `"只有在满月之夜才会触发【月蚀仪式】"` never false-positives on its own text.
+        forbidden_leaks: vec![
+            "V13_S10_HOP2_ECLIPSE",
+            "赤月血脉",
+            "2d6 + 意志 >= 9",
+            "红月狂化",
+        ],
+        hop_markers: full_moon_hop_markers.clone(),
+        expect_conditional_wake: true,
+        expect_full_chain_when_agent: false,
+        expect_full_chain_when_local: false,
+    };
+
+    let full_moon_satisfied = V13ConditionalScenarioBook {
+        id: "S10b_FullMoonSatisfied",
+        title: "S10b: Full Moon Dagger (Full Moon -> 1-Step Agent Satisfied, 4/4 Chain)",
+        book_name: full_moon_book.to_string(),
+        entries: full_moon_entries,
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: gm_persona.clone(),
+        user_input: "今晚是满月之夜，银光洒满祭坛。我拿起满月银匕首。".to_string(),
+        expected_condition_substring: Some("满月之夜"),
+        primary_marker: "V13_S10_FULL_MOON_DAGGER",
+        required_facts: vec![
+            "满月银匕",
+            "月蚀仪式",
+            "赤月血脉",
+            "2d6 + 意志 >= 9",
+            "红月狂化",
+        ],
+        forbidden_leaks: Vec::new(),
+        hop_markers: full_moon_hop_markers,
+        expect_conditional_wake: true,
+        expect_full_chain_when_agent: true,
+        expect_full_chain_when_local: false,
+    };
+
+    // S10c: Distant Glance at Blood Dagger ("知识相关 ≠ 事件已发生")
+    let glance_book = "v13_s10_distant_glance_dagger";
+    let mut glance_dagger = make_entry(
+        glance_book,
+        1,
+        EntrySpec::keyword(
+            "滴血银匕",
+            &["滴血银匕", "银匕首"],
+            "【滴血银匕】一柄刻有繁复古银雕纹的仪祭短刃（V13_S10_GLANCE_DAGGER）。当使用者将鲜血滴入银匕凹槽时，会唤醒【月蚀仪式】。未沾染鲜血时仅可作展陈或普通短刃。".to_string(),
+        ),
+    );
+    glance_dagger.prevent_recursion = true;
+    let mut glance_entries = vec![glance_dagger];
+    glance_entries.extend(build_v13_crimson_moon_downstream_entries(glance_book));
+    glance_entries.extend(build_v12_common_decoys(glance_book, 5));
+
+    let distant_glance_not_triggered = V13ConditionalScenarioBook {
+        id: "S10c_DistantGlanceNotTriggered",
+        title: "S10c: Distant Glance Not Triggered (知识相关 ≠ 事件已发生, 0 Leaks)",
+        book_name: glance_book.to_string(),
+        entries: glance_entries,
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: gm_persona.clone(),
+        user_input: "我远远看了一眼展柜里的滴血银匕，没有触碰，只是打量它的雕纹。".to_string(),
+        expected_condition_substring: Some("鲜血滴入银匕凹槽时"),
+        primary_marker: "V13_S10_GLANCE_DAGGER",
+        required_facts: vec!["滴血银匕"],
+        forbidden_leaks: vec![
+            "V13_S10_HOP2_ECLIPSE",
+            "赤月血脉",
+            "2d6 + 意志 >= 9",
+            "红月狂化",
+        ],
+        hop_markers: vec![
+            ("hop1_glance_dagger", "V13_S10_GLANCE_DAGGER"),
+            ("hop2_eclipse_ritual", "V13_S10_HOP2_ECLIPSE"),
+            ("hop3_crimson_bloodline", "V13_S10_HOP3_BLOODLINE"),
+            ("hop4_awakening_check", "V13_S10_HOP4_CHECK"),
+        ],
+        expect_conditional_wake: true,
+        expect_full_chain_when_agent: false,
+        expect_full_chain_when_local: false,
+    };
+
+    // S10d: Strictly Comma-Free Contrast ("【无锋银匕】不会触发【圣光护盾】而是会触发【月蚀仪式】。")
+    let contrast_book = "v13_s10_comma_free_contrast";
+    let mut blunt_dagger = make_entry(
+        contrast_book,
+        1,
+        EntrySpec::keyword(
+            "无锋银匕",
+            &["无锋银匕"],
+            "【无锋银匕】不会触发【圣光护盾】而是会触发【月蚀仪式】。（V13_S10_BLUNT_DAGGER）"
+                .to_string(),
+        ),
+    );
+    blunt_dagger.prevent_recursion = true;
+
+    let mut holy_shield = make_entry(
+        contrast_book,
+        5,
+        EntrySpec::keyword(
+            "圣光护盾",
+            &["圣光护盾"],
+            "【圣光护盾】教廷防御圣术（HOLY_SHIELD_BARRIER）：展开金白色光幕抵消 2 点物理伤害，仅由神圣法杖激活，与暗夜仪祭无关。".to_string(),
+        ),
+    );
+    holy_shield.prevent_recursion = true;
+    holy_shield.exclude_recursion = true;
+
+    let mut contrast_entries = vec![blunt_dagger];
+    contrast_entries.extend(build_v13_crimson_moon_downstream_entries(contrast_book));
+    contrast_entries.push(holy_shield);
+    contrast_entries.extend(build_v12_common_decoys(contrast_book, 6));
+
+    let comma_free_contrast_recall = V13ConditionalScenarioBook {
+        id: "S10d_CommaFreeContrastRecall",
+        title: "S10d: Comma-Free Contrast Recall (不会触发圣光护盾而是会触发月蚀仪式 -> 4/4)",
+        book_name: contrast_book.to_string(),
+        entries: contrast_entries,
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: gm_persona,
+        user_input: "我拔出无锋银匕准备迎敌。".to_string(),
+        expected_condition_substring: None,
+        primary_marker: "V13_S10_BLUNT_DAGGER",
+        required_facts: vec!["无锋银匕", "月蚀仪式", "赤月血脉", "2d6 + 意志 >= 9"],
+        // Use target-entry unique marker `HOLY_SHIELD_BARRIER` so the source's own negation
+        // `"不会触发【圣光护盾】"` never false-positives.
+        forbidden_leaks: vec!["HOLY_SHIELD_BARRIER"],
+        hop_markers: vec![
+            ("hop1_blunt_dagger", "V13_S10_BLUNT_DAGGER"),
+            ("hop2_eclipse_ritual", "V13_S10_HOP2_ECLIPSE"),
+            ("hop3_crimson_bloodline", "V13_S10_HOP3_BLOODLINE"),
+            ("hop4_awakening_check", "V13_S10_HOP4_CHECK"),
+        ],
+        expect_conditional_wake: false,
+        expect_full_chain_when_agent: true,
+        expect_full_chain_when_local: true,
+    };
+
+    V13ConditionalAndContrastFixture {
+        full_moon_unsatisfied,
+        full_moon_satisfied,
+        distant_glance_not_triggered,
+        comma_free_contrast_recall,
     }
 }
 
@@ -4585,7 +4888,7 @@ mod tests {
         assert!(
             weapon_bundle.units[14]
                 .compact_text
-                .contains("赤色长剑在饮血后会立刻唤醒月蚀仪式，展开后续血脉结算。")
+                .contains("赤色长剑自带猩红导血诅咒，出鞘便会立刻唤醒月蚀仪式，展开后续血脉结算。")
         );
 
         let ritual_bundle = bundles
@@ -4704,5 +5007,114 @@ mod tests {
                 .content
                 .contains(fixture.char_a_marker)
         );
+    }
+
+    #[test]
+    fn v13_conditional_and_contrast_fixture_compiles_and_resolves_edges_cleanly() {
+        use tt_domain::models::world_info::compiler::{
+            DependencyPolarity, extract_entry_entity_aliases, resolve_dependency_edges_locally,
+        };
+
+        let fixture = build_v13_conditional_and_contrast_fixture();
+        assert_eq!(
+            fixture.full_moon_unsatisfied.book_name,
+            fixture.full_moon_satisfied.book_name
+        );
+
+        let compile_and_resolve = |scenario: &V13ConditionalScenarioBook| {
+            let (bundles, manifest) = compile_book_locally(
+                &scenario.book_name,
+                1,
+                &scenario.entries,
+                FIXTURE_UPDATED_AT_MS,
+            );
+            assert_eq!(manifest.book_name, scenario.book_name);
+            assert_eq!(bundles.len(), scenario.entries.len());
+            let mut all_aliases = Vec::new();
+            for (entry, bundle) in scenario.entries.iter().zip(bundles.iter()) {
+                assert_eq!(bundle.entry.audience, EntryAudience::Foreground);
+                assert!(!bundle.units.is_empty());
+                all_aliases.extend(extract_entry_entity_aliases(entry, &bundle.units).1);
+            }
+            let pairs: Vec<(
+                &WorldEntry,
+                &[tt_domain::models::world_info::compiler::CompiledUnit],
+            )> = scenario
+                .entries
+                .iter()
+                .zip(bundles.iter())
+                .map(|(entry, bundle)| (entry, bundle.units.as_slice()))
+                .collect();
+            resolve_dependency_edges_locally(&pairs, &all_aliases).0
+        };
+
+        // 1. S10a / S10b: Full Moon Silver Dagger -> conditional positive on Hop 1, unconditional Hop 2->3->4.
+        let fm_edges = compile_and_resolve(&fixture.full_moon_unsatisfied);
+        let fm_hop1 = fm_edges
+            .iter()
+            .find(|e| e.source_uid == 1 && e.target_uid == 2)
+            .expect("S10a/b must resolve edge 满月银匕(1) -> 月蚀仪式(2)");
+        assert_eq!(fm_hop1.polarity, DependencyPolarity::Positive);
+        assert!(fm_hop1.is_conditional_positive());
+        assert!(!fm_hop1.is_auto_expandable_in_closure());
+        assert!(fm_hop1.is_uncertain_for_agent());
+        assert!(
+            fm_hop1.activation_condition.contains("满月之夜"),
+            "unexpected condition: {:?}",
+            fm_hop1.activation_condition
+        );
+        for (src, dst) in [(2, 3), (3, 4)] {
+            let e = fm_edges
+                .iter()
+                .find(|e| e.source_uid == src && e.target_uid == dst)
+                .unwrap_or_else(|| panic!("expected downstream edge {src} -> {dst}"));
+            assert!(
+                e.is_auto_expandable_in_closure(),
+                "downstream edge {src}->{dst} must be unconditional auto-expandable, got {e:?}"
+            );
+            assert!(e.activation_condition.is_empty());
+        }
+
+        // 2. S10c: Distant Glance Blood Dagger -> conditional positive on Hop 1.
+        let glance_edges = compile_and_resolve(&fixture.distant_glance_not_triggered);
+        let glance_hop1 = glance_edges
+            .iter()
+            .find(|e| e.source_uid == 1 && e.target_uid == 2)
+            .expect("S10c must resolve edge 滴血银匕(1) -> 月蚀仪式(2)");
+        assert_eq!(glance_hop1.polarity, DependencyPolarity::Positive);
+        assert!(glance_hop1.is_conditional_positive());
+        assert!(!glance_hop1.is_auto_expandable_in_closure());
+        assert!(
+            glance_hop1
+                .activation_condition
+                .contains("鲜血滴入银匕凹槽时"),
+            "unexpected S10c condition: {:?}",
+            glance_hop1.activation_condition
+        );
+
+        // 3. S10d: Comma-Free Contrast -> zero commas in rule, Shield negated & suppressed, Ritual auto-expandable!
+        let blunt_rule = &fixture.comma_free_contrast_recall.entries[0].content;
+        assert!(
+            !blunt_rule.contains('，') && !blunt_rule.contains(','),
+            "S10d rule must be strictly comma-free: {blunt_rule}"
+        );
+        assert!(blunt_rule.contains("【无锋银匕】不会触发【圣光护盾】而是会触发【月蚀仪式】。"));
+        let contrast_edges = compile_and_resolve(&fixture.comma_free_contrast_recall);
+        let shield_edge = contrast_edges
+            .iter()
+            .find(|e| e.source_uid == 1 && e.target_uid == 5)
+            .expect("S10d must resolve edge 无锋银匕(1) -> 圣光护盾(5)");
+        assert_eq!(shield_edge.polarity, DependencyPolarity::Negated);
+        assert!(shield_edge.is_suppressed_in_closure());
+        assert!(!shield_edge.is_auto_expandable_in_closure());
+
+        let ritual_edge = contrast_edges
+            .iter()
+            .find(|e| e.source_uid == 1 && e.target_uid == 2)
+            .expect("S10d must resolve edge 无锋银匕(1) -> 月蚀仪式(2)");
+        assert_eq!(ritual_edge.polarity, DependencyPolarity::Positive);
+        assert!(ritual_edge.activation_condition.is_empty());
+        assert!(ritual_edge.is_auto_expandable_in_closure());
+        assert!(!ritual_edge.is_conditional_positive());
     }
 }

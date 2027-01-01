@@ -6,6 +6,7 @@
 //! `-wal`/`-journal` sidecars) via read-only filesystem reads into an isolated temporary
 //! directory before opening SQLite, and never logs or prints API keys, tokens, or secrets.
 
+mod airp_multiturn;
 mod fixtures;
 
 use std::collections::{HashMap, HashSet};
@@ -54,7 +55,8 @@ use tt_application::services::embedding_service::{EmbeddingService, EmbeddingSou
 use tt_application::services::generation_runtime::GenerationRuntime;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::prompt_template_service::{
-    HostVariableScopeCoordinator, PromptTemplateService, TemplateSession, TemplateSessionInit,
+    HostVariableScopeCoordinator, PromptTemplateService, TemplateSession,
+    TemplateSessionCheckpoint, TemplateSessionInit,
 };
 use tt_application::services::regex_service::RegexService;
 use tt_application::services::tokenization_service::TokenizationService;
@@ -73,11 +75,13 @@ use tt_contracts::vector::LocalModelDownloadEvent;
 use tt_domain::errors::DomainError;
 use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
 use tt_domain::json_document::JsonDocument;
-use tt_domain::macro_engine::MacroEngine;
+use tt_domain::macro_engine::{MacroCompileInputs, MacroEngine};
 use tt_domain::models::agent::{AgentChatRef, AgentModelContentPart, AgentModelRole};
 use tt_domain::models::chat::{Chat, ChatMessage};
 use tt_domain::models::preset::PresetDocument;
-use tt_domain::models::settings::{TauriTavernSettings, WorldCompilerSettings};
+use tt_domain::models::settings::{
+    TauriTavernSettings, WorldCompilerEmbeddingSource, WorldCompilerSettings,
+};
 use tt_domain::models::world_info::compiler::ir::{
     CompiledEntryRecord, CompiledUnit, EntryAudience, EntrySemanticRole, UnitKind,
     WORLD_IR_VERSION, compute_scope_hash,
@@ -110,12 +114,14 @@ use fixtures::{
     EvalCase, FunctionalBlueLightPlaybookFixture, MultiHopChainFixture, MultiTurnFrostKeyFixture,
     NovelAliasZeroHitMatrixFixture, V12AdversarialScenarioBook, V12MegaEntryUnitIsolationFixture,
     V12NegationAndObsoleteFixture, V12SharedGlobalCharacterSwitchFixture,
-    ZeroKeywordBlindRescueFixture, build_all_eval_cases,
-    build_functional_blue_light_playbook_fixture,
+    V13ConditionalAndContrastFixture, V13ConditionalScenarioBook, ZeroKeywordBlindRescueFixture,
+    build_all_eval_cases, build_functional_blue_light_playbook_fixture,
     build_multihop_chain_fixture_with_book_and_hop1_ref, build_multihop_rp_chain_fixture,
     build_multiturn_frost_key_fixture, build_novel_alias_and_zero_hit_matrix_fixture,
+    build_unconditional_multihop_chain_fixture_with_book_and_hop1_ref,
     build_v12_mega_entry_unit_isolation_fixture, build_v12_negation_and_obsolete_fixture,
-    build_v12_shared_global_character_switch_fixture, build_zero_keyword_blind_rescue_fixture,
+    build_v12_shared_global_character_switch_fixture, build_v13_conditional_and_contrast_fixture,
+    build_zero_keyword_blind_rescue_fixture,
 };
 
 const REMOTE_EMBED_API_KEY_ENV: &str = "TT_EVAL_REMOTE_EMBED_API_KEY";
@@ -225,6 +231,7 @@ fn sanitize_url_for_log(raw: &str) -> String {
 struct CliArgs {
     data_root: Option<PathBuf>,
     model: String,
+    model_explicit: bool,
     source: Option<String>,
     case_filter: Option<String>,
     budget: Option<usize>,
@@ -235,6 +242,7 @@ struct CliArgs {
     multi_turn: bool,
     semantics_audit: bool,
     multihop_live: bool,
+    airp_multiturn: bool,
     real_local_embeddings: bool,
     remote_embed_url: Option<String>,
     remote_embed_model: Option<String>,
@@ -243,6 +251,7 @@ struct CliArgs {
     no_llm_compile: bool,
     no_llm_plan: bool,
     dry_run: bool,
+    strict: bool,
     json_report: Option<PathBuf>,
     overwrite_report: bool,
 }
@@ -270,6 +279,7 @@ impl CliArgs {
         let mut parsed = Self {
             data_root: None,
             model: DEFAULT_MODEL_ID.to_string(),
+            model_explicit: false,
             source: None,
             case_filter: None,
             budget: None,
@@ -280,6 +290,7 @@ impl CliArgs {
             multi_turn: false,
             semantics_audit: false,
             multihop_live: false,
+            airp_multiturn: false,
             real_local_embeddings: false,
             remote_embed_url: None,
             remote_embed_model: None,
@@ -288,6 +299,7 @@ impl CliArgs {
             no_llm_compile: false,
             no_llm_plan: false,
             dry_run: false,
+            strict: false,
             json_report: None,
             overwrite_report: false,
         };
@@ -312,6 +324,7 @@ impl CliArgs {
                         return Err("--model cannot be empty".to_string());
                     }
                     parsed.model = val;
+                    parsed.model_explicit = true;
                 }
                 "--source" => {
                     let val = args
@@ -365,6 +378,7 @@ impl CliArgs {
                 "--multi-turn" => parsed.multi_turn = true,
                 "--semantics-audit" => parsed.semantics_audit = true,
                 "--multihop-live" => parsed.multihop_live = true,
+                "--airp-multiturn" => parsed.airp_multiturn = true,
                 "--real-local-embeddings" => parsed.real_local_embeddings = true,
                 "--remote-embed-url" => {
                     let val = args
@@ -394,6 +408,7 @@ impl CliArgs {
                 "--no-llm-compile" => parsed.no_llm_compile = true,
                 "--no-llm-plan" => parsed.no_llm_plan = true,
                 "--dry-run" => parsed.dry_run = true,
+                "--strict" => parsed.strict = true,
                 "--json-report" => {
                     let val = args
                         .next()
@@ -443,6 +458,13 @@ impl CliArgs {
             );
         }
 
+        if parsed.airp_multiturn && parsed.force_llm_compile {
+            return Err(
+                "--airp-multiturn does not support --force-llm-compile (AI RP multi-turn fixtures always use deterministic local offline IR compilation)"
+                    .to_string(),
+            );
+        }
+
         Ok(parsed)
     }
 
@@ -459,6 +481,7 @@ impl CliArgs {
     fn is_semantics_audit_only(&self) -> bool {
         self.semantics_audit
             && !self.multihop_live
+            && !self.airp_multiturn
             && !self.global_sweep
             && !self.multi_turn
             && self.case_filter.is_none()
@@ -466,6 +489,7 @@ impl CliArgs {
 
     fn is_multihop_live_only(&self) -> bool {
         self.multihop_live
+            && !self.airp_multiturn
             && !self.real_db
             && !self.real_arknights_tavern
             && !self.global_sweep
@@ -473,8 +497,22 @@ impl CliArgs {
             && self.case_filter.is_none()
     }
 
+    fn is_airp_multiturn_only(&self) -> bool {
+        self.airp_multiturn
+            && !self.real_db
+            && !self.real_arknights_tavern
+            && !self.global_sweep
+            && !self.multi_turn
+            && !self.semantics_audit
+            && !self.multihop_live
+    }
+
     fn use_llm_compile(&self) -> bool {
-        if self.no_llm_compile || self.is_semantics_audit_only() || self.is_multihop_live_only() {
+        if self.no_llm_compile
+            || self.is_semantics_audit_only()
+            || self.is_multihop_live_only()
+            || self.is_airp_multiturn_only()
+        {
             false
         } else if self.real_db || self.real_arknights_tavern {
             self.force_llm_compile
@@ -486,6 +524,9 @@ impl CliArgs {
     fn needs_live_llm(&self) -> bool {
         if self.is_semantics_audit_only() {
             return false;
+        }
+        if self.is_airp_multiturn_only() {
+            return (!self.dry_run && !self.no_llm_plan) || self.use_llm_compile();
         }
         if self.is_multihop_live_only() {
             return !self.dry_run || !self.no_llm_plan;
@@ -518,16 +559,18 @@ fn print_usage() {
          \t--real-arknights-tavern       Full real Arknights tavern RP eval (明日方舟.png + real persona_state + active preset + linked worldbook + ALL active globalSelect books; mutually exclusive with --real-db; defaults to local-only IR compile)\n\
          \t--global-sweep                (with --real-arknights-tavern) Deterministic random-entry recall sweep across EVERY enabled global worldbook\n\
          \t--multi-turn                  (with --real-arknights-tavern) Run 3 stateful multi-turn real-tavern RP sessions (11 total turns)\n\
-         \t--semantics-audit             Run self-contained 22/22 native-semantic + unit-vector + adaptive-agent + v12 polarity/negation/obsolete/conditional gate + 15-unit mega-entry isolation + multi-scope character-switch cache + non-blocking bg vector sync + budget + cache audit via real SqliteLibrary + isolated RedbVectorStore + WorldCompilerService + ContextCompilerService + live QuickJS TemplateSession\n\
-         \t--multihop-live               Run Fair 13-Scenario Blind Real-World Live Benchmark (S1..S7 + S8a Negated Trigger, S8b Obsolete Rule, S9a 15-Unit Mega-Entry Silver Dagger Isolation, S9b 15-Unit Mega-Entry Crimson Sword Precision) with ALL 3 modes (Legacy, CompilerLocal, CompilerLlm) executing through ContextCompilerService::compile_chat_context + Structured LLM-as-Judge\n\
+         \t--semantics-audit             Run self-contained 23/23 native-semantic + unit-vector + adaptive-agent + v12 polarity/negation/obsolete/conditional gate + 15-unit mega-entry isolation + multi-scope character-switch cache + v13 runtime condition evaluator (S10a-c) & comma-free contrast (S10d) + non-blocking bg vector sync + budget + cache audit via real SqliteLibrary + isolated RedbVectorStore + WorldCompilerService + ContextCompilerService + live QuickJS TemplateSession\n\
+         \t--multihop-live               Run Fair 17-Scenario Blind Real-World Live Benchmark (S1..S7 + S8a Negated Trigger, S8b Obsolete Rule, S9a 15-Unit Mega-Entry Silver Dagger Isolation, S9b 15-Unit Mega-Entry Crimson Sword Precision, S10a Full Moon Unsatisfied, S10b Full Moon Satisfied, S10c Distant Glance Not Triggered, S10d Comma-Free Contrast Recall) with ALL 3 modes (Legacy, CompilerLocal, CompilerLlm) executing through ContextCompilerService::compile_chat_context + Structured LLM-as-Judge\n\
+         \t--airp-multiturn              Run independent Multi-Turn AI RP Acceptance Suite (S1–S8 incl. S5A/S5B: AI prop intro, anti-flickering pronouns, topic pivot, rule rejection, explicit NPC + semantic/alias prop recall, >600 tok blue-light lore catalog read, prose/style verbatim examples & banned words, long-chat regen/edit isolation + English <reading_guide>); supports --dry-run (mock agent), --no-llm-plan (local-only), or live OpenAI-compatible API mode\n\
          \t--real-local-embeddings       Use real CandleLocalEmbeddingRepository weights instead of deterministic SemanticFeatureLocalEmbeddingRepo\n\
          \t--remote-embed-url <url>      OpenAI-compatible embedding base URL (e.g. https://api.example.com/v1); requires --remote-embed-model and env TT_EVAL_REMOTE_EMBED_API_KEY\n\
          \t--remote-embed-model <model>  Remote OpenAI-compatible embedding model ID (e.g. Qwen3-Embedding-8B); takes precedence over --real-local-embeddings\n\
          \t--sample-seed <u64>           Deterministic PRNG seed for --global-sweep (default: {DEFAULT_SAMPLE_SEED})\n\
-         \t--force-llm-compile           Enable LLM offline IR compilation in --real-db / --real-arknights-tavern mode (conflicts with --no-llm-compile)\n\
+         \t--force-llm-compile           Enable LLM offline IR compilation in --real-db / --real-arknights-tavern mode (conflicts with --no-llm-compile and --airp-multiturn)\n\
          \t--no-llm-compile              Use local-only offline IR compilation\n\
          \t--no-llm-plan                 Use local-only deterministic planner\n\
          \t--dry-run                     Run compile + plan without calling Writer LLM API\n\
+         \t--strict                      Exit non-zero if --airp-multiturn has any failing scenario (default: exploration mode exits 0)\n\
          \t--json-report <path>          Write full machine-readable JSON report (refuses existing files by default)\n\
          \t--overwrite-report            Allow --json-report to overwrite an existing .json file outside live data roots\n\
          \t-h, --help                    Show this help message"
@@ -940,16 +983,81 @@ struct IsolatedProviderRuntime {
     world_info_repo: Arc<dyn WorldInfoRepository>,
     world_compiler_repo: Arc<dyn WorldCompilerRepository>,
     world_compiler_service: Arc<WorldCompilerService>,
+    prompt_template_service: Arc<PromptTemplateService>,
     llm_client: Option<Arc<ChatCompletionCompilerLlmClient>>,
+    remote_embed_override: Option<Arc<dyn LocalEmbeddingRepository>>,
+    remote_embed_label: Option<String>,
     resolved_source_label: String,
     proxy_enabled: bool,
     grants_loaded: usize,
+}
+
+fn build_isolated_prompt_template_service(
+    scratch_root: &Path,
+    world_info_repo: Arc<dyn WorldInfoRepository>,
+) -> Result<Arc<PromptTemplateService>, String> {
+    let ejs_scratch_dir = scratch_root.join("ejs-scratch");
+    let ejs_default_user = ejs_scratch_dir.join("default-user");
+    let ejs_characters_dir = ejs_default_user.join("characters");
+    fs::create_dir_all(&ejs_characters_dir)
+        .map_err(|err| format!("Failed to create isolated EJS scratch dir: {err}"))?;
+    let ejs_default_avatar = ejs_default_user.join("default.png");
+    fs::write(&ejs_default_avatar, b"png")
+        .map_err(|err| format!("Failed to write isolated EJS placeholder avatar: {err}"))?;
+
+    // Separate empty scratch SQLite DB so PromptTemplateService NEVER reads or writes
+    // real chats, real character saves, real presets, or real user settings — only
+    // `world_info_repo` points to the isolated library.db snapshot for worldbooks.
+    let scratch_library = SqliteLibrary::open(&ejs_scratch_dir)
+        .map_err(|err| format!("Failed to open isolated EJS scratch sqlite: {err}"))?;
+    let agent_repo = Arc::new(SqliteAgentRepository::new(
+        Arc::clone(&scratch_library),
+        ejs_scratch_dir.join("_tauritavern/agent-workspaces"),
+    ));
+    let chat_repo = Arc::new(SqliteChatRepository::new(
+        Arc::clone(&scratch_library),
+        Default::default(),
+        Arc::default(),
+        COMMIT_FRAME_BYTES,
+    ));
+    let settings_repo: Arc<dyn SettingsRepository> = Arc::new(SqliteSettingsRepository::new(
+        Arc::clone(&scratch_library),
+        ejs_default_user.clone(),
+        JsonDocument::default(),
+        TauriTavernSettings::default(),
+        Arc::default(),
+        COMMIT_FRAME_BYTES,
+    ));
+    let character_repo = Arc::new(SqliteCharacterRepository::new(
+        Arc::clone(&scratch_library),
+        ejs_characters_dir,
+        ejs_default_user.join("user/images"),
+        ejs_default_avatar,
+        Arc::new(MediaAvatarImageProcessor),
+    ));
+    let chat_state_service = Arc::new(ChatStateService::new(
+        agent_repo as Arc<dyn ChatStateRepository>,
+        settings_repo,
+    ));
+
+    Ok(Arc::new(
+        PromptTemplateService::new(
+            Arc::new(QuickJsPromptTemplateEvaluator::new()),
+            chat_state_service,
+            world_info_repo,
+            character_repo,
+            chat_repo.clone(),
+            chat_repo,
+        )
+        .with_host_scope_coordinator(Arc::new(HostVariableScopeCoordinator::new())),
+    ))
 }
 
 impl IsolatedProviderRuntime {
     async fn initialize(
         host_paths: &ResolvedHostDataPaths,
         model_id: &str,
+        model_explicit: bool,
         source_override: Option<String>,
         enable_live_llm: bool,
         real_local_embeddings: bool,
@@ -984,6 +1092,19 @@ impl IsolatedProviderRuntime {
         let provider_library = SqliteLibrary::open(temp_dir.path())
             .map_err(|err| format!("Failed to open isolated snapshot library.db: {err}"))?;
 
+        let native_settings =
+            load_native_settings_from_sqlite(&provider_library, &TauriTavernSettings::default())
+                .unwrap_or_default();
+        let configured_compiler_api =
+            native_settings
+                .world_compiler
+                .api
+                .clone()
+                .and_then(|mut api| {
+                    api.normalize().ok()?;
+                    (!api.secret_id.trim().is_empty()).then_some(api)
+                });
+
         let world_info_repo: Arc<dyn WorldInfoRepository> =
             Arc::new(SqliteWorldInfoRepository::new(
                 Arc::clone(&provider_library),
@@ -995,16 +1116,59 @@ impl IsolatedProviderRuntime {
         );
         let vector_secret_repo: Arc<dyn SecretRepository> =
             Arc::new(SqliteSecretRepository::new(Arc::clone(&provider_library)));
-        let (wi_vector_repo, embedding_service, _embed_recorder) = build_eval_vector_stack(
-            snap_vectors_dir.join("vectors.redb"),
-            vector_secret_repo,
-            real_local_embeddings,
-            remote_embed,
-        )?;
+
+        // When live remote calls are authorized, no explicit CLI `--remote-embed-url` was
+        // supplied, and TauriTavern's native `world_compiler.api` has remote embeddings
+        // configured, hydrate an isolated in-memory RemoteOpenAiLocalEmbeddingBridge directly
+        // from the snapshot's secret store (never printing or logging secrets).
+        // Offline dry-run (`!enable_live_llm`) must never auto-inherit remote embedding endpoints.
+        let mut remote_embed_override: Option<Arc<dyn LocalEmbeddingRepository>> = None;
+        let mut remote_embed_label: Option<String> = None;
+        if enable_live_llm
+            && remote_embed.is_none()
+            && !real_local_embeddings
+            && native_settings.world_compiler.embedding_source
+                == WorldCompilerEmbeddingSource::Remote
+            && let Some(api) = configured_compiler_api.as_ref()
+            && let Some(embed_model) = api.embedding_model.as_deref()
+            && let Ok(Some(api_key)) = vector_secret_repo
+                .read_secret(&api.secret_slot(), Some(&api.secret_id))
+                .await
+            && !api_key.trim().is_empty()
+        {
+            let bridge = RemoteOpenAiLocalEmbeddingBridge::new(
+                api.base_url.clone(),
+                embed_model.to_string(),
+                api_key,
+            )?;
+            remote_embed_label = Some(format!(
+                "remote_openai:{embed_model}@{}",
+                sanitize_url_for_log(&api.base_url)
+            ));
+            remote_embed_override = Some(Arc::new(bridge));
+        }
+
+        let (wi_vector_repo, embedding_service, _embed_recorder) =
+            if let Some(ref custom_embed) = remote_embed_override {
+                build_eval_vector_stack_with_local_embedder(
+                    snap_vectors_dir.join("vectors.redb"),
+                    vector_secret_repo,
+                    Arc::clone(custom_embed),
+                )?
+            } else {
+                build_eval_vector_stack(
+                    snap_vectors_dir.join("vectors.redb"),
+                    vector_secret_repo,
+                    real_local_embeddings,
+                    remote_embed,
+                )?
+            };
         let world_compiler_service = Arc::new(
             WorldCompilerService::new(world_info_repo.clone(), world_compiler_repo.clone())
                 .with_vector_recall(wi_vector_repo, embedding_service),
         );
+        let prompt_template_service =
+            build_isolated_prompt_template_service(temp_dir.path(), world_info_repo.clone())?;
 
         if !enable_live_llm {
             return Ok(Self {
@@ -1013,16 +1177,15 @@ impl IsolatedProviderRuntime {
                 world_info_repo,
                 world_compiler_repo,
                 world_compiler_service,
+                prompt_template_service,
                 llm_client: None,
+                remote_embed_override,
+                remote_embed_label,
                 resolved_source_label: "offline-dry-run".to_string(),
                 proxy_enabled: false,
                 grants_loaded: 0,
             });
         }
-
-        let native_settings =
-            load_native_settings_from_sqlite(&provider_library, &TauriTavernSettings::default())
-                .unwrap_or_default();
 
         let http_client_pool = Arc::new(HttpClientPool::new("TauriTavern-WorldCompilerEval/1.0"));
         let proxy_enabled = native_settings.request_proxy.enabled;
@@ -1090,6 +1253,15 @@ impl IsolatedProviderRuntime {
             .or(configured_source)
             .unwrap_or_else(|| "auto".to_string());
 
+        let use_configured_compiler_api =
+            source_override.is_none() && configured_compiler_api.is_some();
+        if let Some(api) = configured_compiler_api.as_ref()
+            && use_configured_compiler_api
+            && let Ok(endpoint) = url::Url::parse(&api.base_url)
+        {
+            http_client_pool.allow_user_endpoints(&[endpoint.origin().ascii_serialization()]);
+        }
+
         let chat_completion_repository: Arc<dyn ChatCompletionRepository> =
             Arc::new(HttpChatCompletionRepository::new(http_client_pool));
         let generation_runtime = Arc::new(GenerationRuntime::new(None, false));
@@ -1106,12 +1278,31 @@ impl IsolatedProviderRuntime {
             ios_policy,
         ));
 
-        let llm_client = Arc::new(ChatCompletionCompilerLlmClient::new(
-            chat_completion_service,
-            settings_repository,
-            model_id.to_string(),
-            source_override,
-        ));
+        let (llm_client, resolved_source_label) =
+            if use_configured_compiler_api && let Some(mut api) = configured_compiler_api {
+                if model_explicit && !model_id.trim().is_empty() {
+                    api.model = model_id.trim().to_string();
+                }
+                let label = format!(
+                    "world_compiler_api({}@{})",
+                    api.model,
+                    sanitize_url_for_log(&api.base_url)
+                );
+                let client = Arc::new(ChatCompletionCompilerLlmClient::from_compiler_api(
+                    chat_completion_service,
+                    settings_repository,
+                    &api,
+                ));
+                (client, label)
+            } else {
+                let client = Arc::new(ChatCompletionCompilerLlmClient::new(
+                    chat_completion_service,
+                    settings_repository,
+                    model_id.to_string(),
+                    source_override,
+                ));
+                (client, resolved_source_label)
+            };
 
         Ok(Self {
             _temp_dir: temp_dir,
@@ -1119,7 +1310,10 @@ impl IsolatedProviderRuntime {
             world_info_repo,
             world_compiler_repo,
             world_compiler_service,
+            prompt_template_service,
             llm_client: Some(llm_client),
+            remote_embed_override,
+            remote_embed_label,
             resolved_source_label,
             proxy_enabled,
             grants_loaded,
@@ -2781,6 +2975,10 @@ struct MultiHopModeComparison {
     agent_skipped_sufficient: bool,
     agent_zero_hit_rescue: bool,
     agent_budget_capped: bool,
+    conditional_edges_evaluated: usize,
+    conditional_edges_satisfied: usize,
+    conditional_edges_unsatisfied: usize,
+    conditional_edges_unknown: usize,
     brief_tokens: usize,
     reconstructor_prompt_tokens: usize,
     reconstructor_completion_tokens: usize,
@@ -2852,6 +3050,10 @@ struct LiveScenarioModeMetrics {
     agent_skip_reason: Option<String>,
     agent_zero_hit_rescue: bool,
     agent_budget_capped: bool,
+    conditional_edges_evaluated: usize,
+    conditional_edges_satisfied: usize,
+    conditional_edges_unsatisfied: usize,
+    conditional_edges_unknown: usize,
     brief_tokens: usize,
     agent_prompt_tokens: usize,
     agent_completion_tokens: usize,
@@ -2930,6 +3132,24 @@ struct V12AdversarialLiveSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct V13ConditionalLiveSummary {
+    s10a_full_moon_unsatisfied_zero_leaks_local: bool,
+    s10a_full_moon_unsatisfied_zero_leaks_agent: bool,
+    s10b_full_moon_satisfied_full_chain_local: bool,
+    s10b_full_moon_satisfied_full_chain_agent: bool,
+    s10c_distant_glance_zero_leaks_local: bool,
+    s10c_distant_glance_zero_leaks_agent: bool,
+    s10d_comma_free_contrast_full_chain_local: bool,
+    s10d_comma_free_contrast_full_chain_agent: bool,
+    s10a_agent_cond_evaluated: usize,
+    s10a_agent_cond_unsatisfied: usize,
+    s10b_agent_cond_evaluated: usize,
+    s10b_agent_cond_satisfied: usize,
+    s10c_agent_cond_evaluated: usize,
+    s10c_agent_cond_unsatisfied: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct MultiHopLiveReport {
     model: String,
     source_mode: String,
@@ -2950,6 +3170,7 @@ struct MultiHopLiveReport {
     s6_bracketless_chat_path: MultiHopBracketlessChatPathReport,
     s7_novel_alias_and_zero_hit_matrix: NovelAliasZeroHitMatrixReport,
     v12_adversarial_scenarios: V12AdversarialLiveSummary,
+    v13_conditional_scenarios: V13ConditionalLiveSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2964,6 +3185,7 @@ struct EvalRunReport {
     multi_turn_enabled: bool,
     semantics_audit_enabled: bool,
     multihop_live_enabled: bool,
+    airp_multiturn_enabled: bool,
     real_local_embeddings: bool,
     sample_seed: u64,
     use_llm_compile: bool,
@@ -2983,6 +3205,8 @@ struct EvalRunReport {
     semantics_audit: Option<SemanticsAuditReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     multihop_live: Option<MultiHopLiveReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    airp_multiturn: Option<airp_multiturn::AirpMultiTurnReport>,
 }
 
 struct SplitMix64 {
@@ -4160,6 +4384,83 @@ fn evaluate_legacy_baseline_context(
 struct SharedCompilerBackend<'a> {
     world_compiler_repo: &'a Arc<dyn WorldCompilerRepository>,
     world_compiler_service: &'a Arc<WorldCompilerService>,
+    prompt_template_service: &'a Arc<PromptTemplateService>,
+}
+
+async fn begin_eval_readonly_template_session(
+    prompt_template_service: &PromptTemplateService,
+    active_world_books: &[String],
+    case: &EvalCase,
+    user_name: &str,
+) -> Result<TemplateSession, String> {
+    let mut chat_messages: Vec<Value> = case
+        .chat_history
+        .iter()
+        .map(|(role, content)| {
+            let is_user = role == "user";
+            json!({
+                "name": if is_user {
+                    user_name
+                } else {
+                    case.character_name.as_str()
+                },
+                "is_user": is_user,
+                "is_system": role == "system",
+                "mes": content,
+            })
+        })
+        .collect();
+    chat_messages.push(json!({
+        "name": user_name,
+        "is_user": true,
+        "is_system": false,
+        "mes": case.user_input,
+    }));
+
+    let last_char_message = case
+        .chat_history
+        .iter()
+        .rev()
+        .find(|(role, _)| role != "user" && role != "system")
+        .map(|(_, content)| content.clone());
+    let macro_engine = MacroEngine::from_compile_inputs(MacroCompileInputs {
+        user_name: user_name.to_string(),
+        char_name: case.character_name.clone(),
+        last_message: Some(case.user_input.clone()),
+        last_user_message: Some(case.user_input.clone()),
+        last_char_message,
+        last_message_id: chat_messages.len().checked_sub(1).map(|i| i as i64),
+        ..Default::default()
+    });
+
+    prompt_template_service
+        .begin_session_with_headers(
+            TemplateSessionInit {
+                evaluate_ejs: true,
+                mode: TemplateEvalMode::ReadOnlyPreview,
+                character: None,
+                chat_messages,
+                active_world_books: active_world_books.to_vec(),
+                global_variables: Map::new(),
+                preset_variables: Map::new(),
+                character_variables: Map::new(),
+                local_variables: Map::new(),
+                message_variables: Map::new(),
+                materialize_initial_into_local: true,
+                macro_engine,
+                preset_json: Value::Null,
+                quick_replies_json: Value::Null,
+            },
+            None,
+        )
+        .await
+        .map_err(|err| {
+            format!(
+                "Failed to begin isolated read-only TemplateSession for case '{}': {}",
+                case.id,
+                sanitize_eval_error(&err.to_string())
+            )
+        })
 }
 
 async fn run_single_case(
@@ -4243,6 +4544,7 @@ async fn run_single_case(
         _case_temp,
         world_compiler_repo,
         world_compiler_service,
+        shared_prompt_template_service,
         all_book_names,
         scoped_books,
         force_recompile,
@@ -4257,6 +4559,7 @@ async fn run_single_case(
             None,
             Arc::clone(shared.world_compiler_repo),
             Arc::clone(shared.world_compiler_service),
+            Some(Arc::clone(shared.prompt_template_service)),
             all_book_names,
             scoped_books,
             false,
@@ -4315,6 +4618,7 @@ async fn run_single_case(
             Some(case_temp),
             world_compiler_repo,
             world_compiler_service,
+            None,
             all_book_names,
             scoped_books,
             true,
@@ -4343,31 +4647,43 @@ async fn run_single_case(
         Some(explicit) => (explicit, None),
         None => (0, Some(DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS)),
     };
+    let plan_req = PlannedWorldContextRequest {
+        scoped_books,
+        chat_history: case.chat_history.clone(),
+        user_input: case.user_input.clone(),
+        active_anchors: vec![],
+        token_budget,
+        explicit_token_budget: cli.budget,
+        available_context_tokens,
+        use_llm_reconstructor: !cli.no_llm_plan,
+        enable_atomic_closure: true,
+        ..Default::default()
+    };
     let plan_start = Instant::now();
-    let planned = world_compiler_service
-        .plan_world_context(
-            &PlannedWorldContextRequest {
-                scoped_books,
-                chat_history: case.chat_history.clone(),
-                user_input: case.user_input.clone(),
-                active_anchors: vec![],
-                token_budget,
-                explicit_token_budget: cli.budget,
-                available_context_tokens,
-                use_llm_reconstructor: !cli.no_llm_plan,
-                enable_atomic_closure: true,
-                ..Default::default()
-            },
-            llm_trait_opt,
+    let planned = if let Some(prompt_template_service) = shared_prompt_template_service {
+        let template_session = begin_eval_readonly_template_session(
+            prompt_template_service.as_ref(),
+            &all_book_names,
+            case,
+            user_name,
         )
-        .await
-        .map_err(|err| {
-            format!(
-                "plan_world_context failed for case '{}': {}",
-                case.id,
-                sanitize_eval_error(&err.to_string())
-            )
-        })?;
+        .await?;
+        let runtime_evaluator = TemplateSessionRuntimeEvaluator::new(&template_session);
+        world_compiler_service
+            .plan_world_context_with_evaluator(&plan_req, llm_trait_opt, Some(&runtime_evaluator))
+            .await
+    } else {
+        world_compiler_service
+            .plan_world_context(&plan_req, llm_trait_opt)
+            .await
+    }
+    .map_err(|err| {
+        format!(
+            "plan_world_context failed for case '{}': {}",
+            case.id,
+            sanitize_eval_error(&err.to_string())
+        )
+    })?;
     let plan_total_ms = plan_start.elapsed().as_millis() as u64;
 
     let expanded_scene_brief =
@@ -6653,6 +6969,9 @@ impl RemoteOpenAiLocalEmbeddingBridge {
         let http_clients = Arc::new(HttpClientPool::new(
             "TauriTavern-WorldCompilerEval-RemoteEmbed/1.0",
         ));
+        // The CLI's explicit --remote-embed-url scopes only this ephemeral evaluation pool.
+        let endpoint = url::Url::parse(&base_url).map_err(|e| e.to_string())?;
+        http_clients.allow_user_endpoints(&[endpoint.origin().ascii_serialization()]);
         Ok(Self {
             repo: HttpEmbeddingRepository::new(http_clients),
             base_url,
@@ -6683,6 +7002,7 @@ impl LocalEmbeddingRepository for RemoteOpenAiLocalEmbeddingBridge {
                 .embed(RemoteEmbeddingRequest {
                     protocol: RemoteEmbeddingProtocol::OpenAi {
                         provider: "custom".to_string(),
+                        user_configured_endpoint: true,
                         base_url: self.base_url.clone(),
                         api_key: self.api_key.clone(),
                         model: self.model.clone(),
@@ -6789,15 +7109,70 @@ fn build_eval_vector_stack(
 
 struct TemplateSessionRuntimeEvaluator<'a> {
     session: &'a TemplateSession,
+    checkpoints: StdMutex<Vec<TemplateSessionCheckpoint>>,
+}
+
+impl<'a> TemplateSessionRuntimeEvaluator<'a> {
+    fn new(session: &'a TemplateSession) -> Self {
+        Self {
+            session,
+            checkpoints: StdMutex::new(Vec::new()),
+        }
+    }
 }
 
 #[async_trait]
 impl WorldEntryRuntimeEvaluator for TemplateSessionRuntimeEvaluator<'_> {
+    fn supports_dynamic_ejs(&self) -> bool {
+        self.session.evaluate_ejs_enabled()
+    }
+
+    fn begin_transaction(&self) -> usize {
+        let mut guard = self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = guard.len();
+        guard.push(self.session.checkpoint());
+        id
+    }
+
+    fn rollback_transaction(&self, checkpoint_id: usize) {
+        let checkpoint = {
+            let mut guard = self
+                .checkpoints
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(cp) = guard.get(checkpoint_id).cloned() else {
+                return;
+            };
+            // Keep `checkpoint_id` reusable across multiple convergence replay iterations while
+            // discarding any deeper nested checkpoints captured after it.
+            guard.truncate(checkpoint_id + 1);
+            cp
+        };
+        self.session.rollback(checkpoint);
+    }
+
     async fn evaluate_entry(&self, entry: &WorldEntry) -> Result<String, ApplicationError> {
+        let checkpoint = self.session.checkpoint();
         let label = format!("worldinfo:{}#{}", entry.book_name, entry.uid);
-        self.session
+        let evaluated = match self
+            .session
             .evaluate_segment_in_book(&entry.content, &label, Some(&entry.book_name), None)
             .await
+        {
+            Ok(text) => text,
+            Err(err) => {
+                self.session.rollback(checkpoint);
+                return Err(err);
+            }
+        };
+        if evaluated.trim().is_empty() {
+            self.session.rollback(checkpoint);
+            return Ok(String::new());
+        }
+        Ok(evaluated)
     }
 }
 
@@ -7008,6 +7383,7 @@ struct ParsedWorldCompilerDiagTelemetry {
     compiler_line_found: bool,
     llm_active: bool,
     brief_tokens: usize,
+    unit_vector_hits_count: usize,
     agent_steps_used: usize,
     agent_tool_calls: usize,
     agent_units_discovered: usize,
@@ -7019,10 +7395,15 @@ struct ParsedWorldCompilerDiagTelemetry {
     agent_completion_tokens: usize,
     llm_stage_ms: u64,
     bg_vec_sync_books: Vec<String>,
+    bg_llm_compile_books: Vec<String>,
     closure_hops: usize,
     closure_added_entries: usize,
     closure_suppressed_edges: usize,
     closure_uncertain_edges: usize,
+    conditional_edges_evaluated: usize,
+    conditional_edges_satisfied: usize,
+    conditional_edges_unsatisfied: usize,
+    conditional_edges_unknown: usize,
 }
 
 fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCompilerDiagTelemetry {
@@ -7038,22 +7419,47 @@ fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCom
         let Some((key, val)) = token.split_once('=') else {
             continue;
         };
+        let clean_val = val.trim_end_matches([',', ';', ')']);
         match key {
-            "llm" => out.llm_active = val == "true",
-            "brief_tokens" => out.brief_tokens = val.parse().unwrap_or(0),
-            "agent_steps" => out.agent_steps_used = val.parse().unwrap_or(0),
-            "agent_tools" => out.agent_tool_calls = val.parse().unwrap_or(0),
-            "agent_discovered" => out.agent_units_discovered = val.parse().unwrap_or(0),
-            "agent_skipped_sufficient" => out.agent_skipped_sufficient = val == "true",
-            "agent_zero_hit_rescue" => out.agent_zero_hit_rescue = val == "true",
-            "agent_budget_capped" => out.agent_budget_capped = val == "true",
-            "agent_prompt_tok" => out.agent_prompt_tokens = val.parse().unwrap_or(0),
-            "agent_completion_tok" => out.agent_completion_tokens = val.parse().unwrap_or(0),
-            "llm_ms" => out.llm_stage_ms = val.parse().unwrap_or(0),
+            "llm" => out.llm_active = clean_val == "true",
+            "brief_tokens" => out.brief_tokens = clean_val.parse().unwrap_or(0),
+            "vec_hits" => out.unit_vector_hits_count = clean_val.parse().unwrap_or(0),
+            "agent_steps" => out.agent_steps_used = clean_val.parse().unwrap_or(0),
+            "agent_tools" => out.agent_tool_calls = clean_val.parse().unwrap_or(0),
+            "agent_discovered" => out.agent_units_discovered = clean_val.parse().unwrap_or(0),
+            "agent_skipped_sufficient" => out.agent_skipped_sufficient = clean_val == "true",
+            "agent_zero_hit_rescue" => out.agent_zero_hit_rescue = clean_val == "true",
+            "agent_budget_capped" => out.agent_budget_capped = clean_val == "true",
+            "agent_prompt_tok" => out.agent_prompt_tokens = clean_val.parse().unwrap_or(0),
+            "agent_completion_tok" => out.agent_completion_tokens = clean_val.parse().unwrap_or(0),
+            "llm_ms" => out.llm_stage_ms = clean_val.parse().unwrap_or(0),
+            "cond_eval" | "conditional_edges_evaluated" => {
+                out.conditional_edges_evaluated = clean_val.parse().unwrap_or(0);
+            }
+            "cond_sat" | "conditional_edges_satisfied" => {
+                out.conditional_edges_satisfied = clean_val.parse().unwrap_or(0);
+            }
+            "cond_unsat" | "conditional_edges_unsatisfied" => {
+                out.conditional_edges_unsatisfied = clean_val.parse().unwrap_or(0);
+            }
+            "cond_unk" | "conditional_edges_unknown" => {
+                out.conditional_edges_unknown = clean_val.parse().unwrap_or(0);
+            }
             "bg_vec_sync" => {
-                let inner = val.trim_start_matches('[').trim_end_matches(']');
+                let inner = clean_val.trim_start_matches('[').trim_end_matches(']');
                 if !inner.is_empty() {
                     out.bg_vec_sync_books = inner
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect();
+                }
+            }
+            "bg_llm_compile" | "background_llm_compile_queued" => {
+                let inner = clean_val.trim_start_matches('[').trim_end_matches(']');
+                if !inner.is_empty() {
+                    out.bg_llm_compile_books = inner
                         .split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -7079,6 +7485,52 @@ fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCom
                     out.closure_uncertain_edges = val.trim().parse().unwrap_or(0);
                 }
                 _ => {}
+            }
+        }
+    }
+    for diag in diagnostics {
+        if let Some(rest) = diag
+            .strip_prefix("conditional_edges:")
+            .or_else(|| diag.strip_prefix("conditional_eval:"))
+            .or_else(|| diag.strip_prefix("agent_conditional_edges:"))
+        {
+            for part in rest.split([',', ' ']) {
+                let Some((key, val)) = part.trim().split_once('=') else {
+                    continue;
+                };
+                let parsed = val
+                    .trim()
+                    .trim_end_matches([',', ';', ')'])
+                    .parse()
+                    .unwrap_or(0);
+                match key.trim() {
+                    "evaluated" | "cond_eval" | "conditional_edges_evaluated" => {
+                        out.conditional_edges_evaluated = parsed;
+                    }
+                    "satisfied" | "cond_sat" | "conditional_edges_satisfied" => {
+                        out.conditional_edges_satisfied = parsed;
+                    }
+                    "unsatisfied" | "cond_unsat" | "conditional_edges_unsatisfied" => {
+                        out.conditional_edges_unsatisfied = parsed;
+                    }
+                    "unknown" | "cond_unk" | "conditional_edges_unknown" => {
+                        out.conditional_edges_unknown = parsed;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(rest) = diag.strip_prefix("background_llm_compile_queued=[")
+            && out.bg_llm_compile_books.is_empty()
+        {
+            let inner = rest.trim_end_matches(']');
+            if !inner.is_empty() {
+                out.bg_llm_compile_books = inner
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
             }
         }
     }
@@ -7474,9 +7926,7 @@ async fn run_semantics_audit(
             })
             .await
             .map_err(|err| format!("begin live QuickJS session (door_open=true) failed: {err}"))?;
-        let open_evaluator = TemplateSessionRuntimeEvaluator {
-            session: &open_session,
-        };
+        let open_evaluator = TemplateSessionRuntimeEvaluator::new(&open_session);
         let wc_open = harness
             .world_compiler_service
             .plan_world_context_with_evaluator(&req, None, Some(&open_evaluator))
@@ -7501,9 +7951,7 @@ async fn run_semantics_audit(
             })
             .await
             .map_err(|err| format!("begin live QuickJS session (door_open=false) failed: {err}"))?;
-        let closed_evaluator = TemplateSessionRuntimeEvaluator {
-            session: &closed_session,
-        };
+        let closed_evaluator = TemplateSessionRuntimeEvaluator::new(&closed_session);
         let wc_closed = harness
             .world_compiler_service
             .plan_world_context_with_evaluator(&req, None, Some(&closed_evaluator))
@@ -8388,6 +8836,11 @@ async fn run_semantics_audit(
         Box::pin(audit_check_22_v12_shared_global_character_switch_multi_scope_cache()).await?,
     );
 
+    // Check 23: V13 Runtime Condition Evaluator (S10a-c) & Comma-Free Contrast (S10d)
+    checks.push(
+        Box::pin(audit_check_23_v13_runtime_condition_evaluator_and_comma_free_contrast()).await?,
+    );
+
     let total_count = checks.len();
     let passed_count = checks.iter().filter(|c| c.passed).count();
     let all_passed = passed_count == total_count;
@@ -8597,6 +9050,7 @@ async fn audit_check_11_unified_harrier_model(
     let harrier_settings = TauriTavernSettings {
         world_compiler: WorldCompilerSettings {
             mode: Some("compiler_local".to_string()),
+            embedding_source: WorldCompilerEmbeddingSource::Local,
             local_embedding_model: LocalEmbeddingModel::HarrierOss270M.id().to_string(),
             auto_vector_index_enabled: true,
             ..Default::default()
@@ -8609,21 +9063,32 @@ async fn audit_check_11_unified_harrier_model(
         .await
         .map_err(|err| format!("check 11 save_tauritavern_settings failed: {err}"))?;
 
+    let character_id = "AuditHarrierGM";
+    let chat_file_name = "chat_c11_harrier.jsonl";
+    let mut harrier_chat = Chat::new("User", character_id);
+    harrier_chat.file_name = Some(chat_file_name.to_string());
+    harrier_chat.add_message(ChatMessage::user("User", "极光灯塔的禁航信号规则是什么？"));
+    harness
+        .chat_repository
+        .save(&harrier_chat)
+        .await
+        .map_err(|err| format!("check 11 save chat failed: {err}"))?;
+
     let make_harrier_input = || CompileChatContextInput {
+        chat_ref: Some(AgentChatRef::Character {
+            character_id: character_id.to_string(),
+            file_name: chat_file_name.to_string(),
+        }),
+        stable_chat_id: "audit-c11-harrier".to_string(),
         inline_preset: Some(json!({
             "prompts": [{ "identifier": "main", "content": "AuditSystem" }],
             "openai_max_context": 8192,
             "openai_max_tokens": 512
         })),
-        inline_messages: Some(vec![json!({
-            "name": "User",
-            "is_user": true,
-            "is_system": false,
-            "mes": "极光灯塔的禁航信号规则是什么？"
-        })]),
         extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
         include_world_info: true,
         evaluate_ejs: true,
+        read_only_preview: false,
         // Leave `world_info_compiler_mode: None` so native plugin mode from
         // `TauriTavernSettings.world_compiler.mode` is exercised end-to-end.
         world_info_compiler_mode: None,
@@ -8758,17 +9223,37 @@ async fn audit_check_12_adaptive_agent_multihop(
         call_count: AtomicUsize::new(0),
     };
 
-    // (a) With compiled semantic dependency graph: Local Bounded Dependency Closure resolves
-    //     ALL 4 hops deterministically with 0 Agent calls in both CompilerLocal and CompilerLlm.
+    // (a) With compiled semantic dependency graph (unconditional 4-hop chain): Local Bounded
+    //     Dependency Closure resolves ALL 4 hops deterministically with 0 Agent calls.
+    let uncond_fixture = build_unconditional_multihop_chain_fixture_with_book_and_hop1_ref(
+        "audit_multihop_unconditional_closure",
+        "唤醒【月蚀仪式】",
+    );
+    harness
+        .world_info_repo
+        .replace_book_entries(
+            &uncond_fixture.book_name,
+            uncond_fixture.entries.clone(),
+            WorldBookReplaceMode::Upsert,
+        )
+        .await
+        .map_err(|err| format!("semantics-audit seed check 12a unconditional failed: {err}"))?;
+    harness
+        .world_compiler_service
+        .compile_books(
+            std::slice::from_ref(&uncond_fixture.book_name),
+            &CompileBooksOptions::default(),
+            None,
+        )
+        .await
+        .map_err(|err| format!("check 12a unconditional compile_books failed: {err}"))?;
+
     let closure_local_res = harness
         .world_compiler_service
         .plan_world_context(
             &PlannedWorldContextRequest {
-                scoped_books: vec![(
-                    WorldBookScope::Character,
-                    multihop_fixture.book_name.clone(),
-                )],
-                user_input: multihop_fixture.multihop_user_input.clone(),
+                scoped_books: vec![(WorldBookScope::Character, uncond_fixture.book_name.clone())],
+                user_input: uncond_fixture.multihop_user_input.clone(),
                 use_llm_reconstructor: false,
                 adaptive_retrieval_agent_enabled: false,
                 auto_vector_index_enabled: true,
@@ -9370,7 +9855,7 @@ async fn audit_check_15_kv_prefix_cache_and_budget_cap(
         && reqs[2].followup_messages[3].0 == "user"
         && kv_res.brief.text.contains("2d6 + 意志 >= 9");
 
-    // Part B1: Hard cumulative token budget cap (`agent_max_total_tokens = 2_000`).
+    // Part B1: Hard cumulative token budget cap (`agent_max_total_tokens = 2_600`).
     struct TokenHungryStepMockAgent {
         u_dagger: String,
     }
@@ -9387,7 +9872,7 @@ async fn audit_check_15_kv_prefix_cache_and_budget_cap(
                     "search_units": ["月蚀仪式"]
                 })
                 .to_string(),
-                prompt_tokens: 1_800,
+                prompt_tokens: 2_300,
                 completion_tokens: 400,
             })
         }
@@ -9404,7 +9889,7 @@ async fn audit_check_15_kv_prefix_cache_and_budget_cap(
                 use_llm_reconstructor: true,
                 adaptive_retrieval_agent_enabled: true,
                 agent_max_steps: 3,
-                agent_max_total_tokens: 2_000,
+                agent_max_total_tokens: 2_600,
                 agent_timeout_ms: 12_000,
                 auto_vector_index_enabled: true,
                 ..Default::default()
@@ -9498,7 +9983,8 @@ async fn audit_check_16_format_agnostic_dependency_and_short_reaction_gate(
         if tag == "bracketless_plain" {
             bracketless_book_name = book_name.clone();
         }
-        let fixture = build_multihop_chain_fixture_with_book_and_hop1_ref(&book_name, hop1_ref);
+        let fixture =
+            build_unconditional_multihop_chain_fixture_with_book_and_hop1_ref(&book_name, hop1_ref);
         harness
             .world_info_repo
             .replace_book_entries(
@@ -9635,7 +10121,7 @@ async fn audit_check_16_format_agnostic_dependency_and_short_reaction_gate(
 
 async fn audit_check_17_chat_path_context_compiler_multihop_parity()
 -> Result<SemanticsAuditCheckResult, String> {
-    let fixture = build_multihop_chain_fixture_with_book_and_hop1_ref(
+    let fixture = build_unconditional_multihop_chain_fixture_with_book_and_hop1_ref(
         "audit_c17_bracketless_chat_path",
         "唤醒月蚀仪式",
     );
@@ -9726,8 +10212,10 @@ async fn audit_check_17_chat_path_context_compiler_multihop_parity()
     let settings = TauriTavernSettings {
         world_compiler: WorldCompilerSettings {
             mode: Some("compiler_llm".to_string()),
+            embedding_source: WorldCompilerEmbeddingSource::Local,
             auto_vector_index_enabled: true,
             adaptive_retrieval_agent_enabled: true,
+            offline_llm_compile_enabled: false,
             agent_max_steps: 3,
             ..Default::default()
         },
@@ -9887,7 +10375,8 @@ async fn audit_check_18_compile_time_alias_and_semantic_closure_parity()
 
     for &(tag, hop1_ref) in NOVEL_VARIANTS {
         let book_name = format!("audit_c18_{tag}");
-        let fixture = build_multihop_chain_fixture_with_book_and_hop1_ref(&book_name, hop1_ref);
+        let fixture =
+            build_unconditional_multihop_chain_fixture_with_book_and_hop1_ref(&book_name, hop1_ref);
         let guard_llm = Arc::new(CountingGuardLlm(AtomicUsize::new(0)));
         let stack = build_semantics_audit_harness_with_options(
             false,
@@ -9895,6 +10384,20 @@ async fn audit_check_18_compile_time_alias_and_semantic_closure_parity()
             None,
             Some(guard_llm.clone() as Arc<dyn WorldCompilerLlmClient>),
         )?;
+
+        let settings = TauriTavernSettings {
+            world_compiler: WorldCompilerSettings {
+                embedding_source: WorldCompilerEmbeddingSource::Local,
+                offline_llm_compile_enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stack
+            .settings_repository
+            .save_tauritavern_settings(&settings)
+            .await
+            .map_err(|err| format!("check 18 save_tauritavern_settings '{tag}' failed: {err}"))?;
 
         stack
             .world_info_repo
@@ -10125,8 +10628,10 @@ async fn audit_check_20_v12_polarity_negation_obsolete_and_conditional_gate()
     let settings = TauriTavernSettings {
         world_compiler: WorldCompilerSettings {
             mode: Some("compiler_llm".to_string()),
+            embedding_source: WorldCompilerEmbeddingSource::Local,
             auto_vector_index_enabled: true,
             adaptive_retrieval_agent_enabled: true,
+            offline_llm_compile_enabled: false,
             agent_max_steps: 3,
             ..Default::default()
         },
@@ -10421,8 +10926,10 @@ async fn audit_check_21_v12_mega_entry_unit_isolation_and_unit_to_unit_precision
     let settings = TauriTavernSettings {
         world_compiler: WorldCompilerSettings {
             mode: Some("compiler_llm".to_string()),
+            embedding_source: WorldCompilerEmbeddingSource::Local,
             auto_vector_index_enabled: true,
             adaptive_retrieval_agent_enabled: true,
+            offline_llm_compile_enabled: false,
             agent_max_steps: 3,
             ..Default::default()
         },
@@ -10621,8 +11128,10 @@ async fn audit_check_22_v12_shared_global_character_switch_multi_scope_cache()
     let settings = TauriTavernSettings {
         world_compiler: WorldCompilerSettings {
             mode: Some("compiler_llm".to_string()),
+            embedding_source: WorldCompilerEmbeddingSource::Local,
             auto_vector_index_enabled: true,
             adaptive_retrieval_agent_enabled: true,
+            offline_llm_compile_enabled: false,
             agent_max_steps: 3,
             ..Default::default()
         },
@@ -10853,6 +11362,535 @@ async fn audit_check_22_v12_shared_global_character_switch_multi_scope_cache()
         name: "V12 Shared-Global Multi-Scope Cache & Zero-Rebuild Character Switch".to_string(),
         passed,
         detail,
+    })
+}
+
+fn extract_first_conditional_edge_id(hints_block: &str) -> Option<String> {
+    for line in hints_block.lines() {
+        if let Some(pos) = line.find("id=") {
+            let after = &line[pos + "id=".len()..];
+            let token: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+async fn audit_check_23_v13_runtime_condition_evaluator_and_comma_free_contrast()
+-> Result<SemanticsAuditCheckResult, String> {
+    struct V13ConditionalDecisionMockAgent {
+        full_moon_unit_id: String,
+        glance_unit_id: String,
+        blunt_unit_id: String,
+        recorded: StdMutex<Vec<CompilerLlmRequest>>,
+    }
+
+    #[async_trait]
+    impl WorldCompilerLlmClient for V13ConditionalDecisionMockAgent {
+        async fn complete(
+            &self,
+            request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            let hints_block =
+                extract_xml_tag_block(&request.user_prompt, "uncertain_dependency_hints");
+            let edge_id = hints_block.and_then(extract_first_conditional_edge_id);
+            let prompt = request.user_prompt.clone();
+            self.recorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(request);
+
+            let (selected_source, decisions) = if prompt.contains("今天是新月，不是满月")
+            {
+                let decs = edge_id
+                    .into_iter()
+                    .map(|id| {
+                        json!({
+                            "edge_id": id,
+                            "status": "unsatisfied",
+                            "reason": "当前为新月而非满月，不满足满月之夜触发前提"
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                (vec![self.full_moon_unit_id.clone()], decs)
+            } else if prompt.contains("今晚是满月之夜") {
+                let decs = edge_id
+                    .into_iter()
+                    .map(|id| {
+                        json!({
+                            "edge_id": id,
+                            "status": "satisfied",
+                            "reason": "今晚确为满月之夜，满足满月银匕触发条件"
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                (vec![self.full_moon_unit_id.clone()], decs)
+            } else if prompt.contains("远远看了一眼展柜里的滴血银匕") {
+                let decs = edge_id
+                    .into_iter()
+                    .map(|id| {
+                        json!({
+                            "edge_id": id,
+                            "status": "unsatisfied",
+                            "reason": "玩家仅远观展柜未触碰或滴血，未触发唤醒条件"
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                (vec![self.glance_unit_id.clone()], decs)
+            } else {
+                (vec![self.blunt_unit_id.clone()], Vec::new())
+            };
+
+            let text = json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": selected_source,
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "conditional_edge_decisions": decisions,
+            })
+            .to_string();
+
+            Ok(CompilerLlmResponse {
+                text,
+                prompt_tokens: 180,
+                completion_tokens: 45,
+            })
+        }
+    }
+
+    let fixture: V13ConditionalAndContrastFixture = build_v13_conditional_and_contrast_fixture();
+    let late_llm = Arc::new(LateBoundWorldCompilerLlmClient::new());
+    let stack = build_semantics_audit_harness_with_options(
+        false,
+        None,
+        None,
+        Some(late_llm.clone() as Arc<dyn WorldCompilerLlmClient>),
+    )?;
+
+    let settings = TauriTavernSettings {
+        world_compiler: WorldCompilerSettings {
+            mode: Some("compiler_llm".to_string()),
+            embedding_source: WorldCompilerEmbeddingSource::Local,
+            auto_vector_index_enabled: true,
+            adaptive_retrieval_agent_enabled: true,
+            offline_llm_compile_enabled: false,
+            agent_max_steps: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    stack
+        .settings_repository
+        .save_tauritavern_settings(&settings)
+        .await
+        .map_err(|err| format!("check 23 save_tauritavern_settings failed: {err}"))?;
+
+    let unique_books: [(&str, &Vec<WorldEntry>); 3] = [
+        (
+            &fixture.full_moon_unsatisfied.book_name,
+            &fixture.full_moon_unsatisfied.entries,
+        ),
+        (
+            &fixture.distant_glance_not_triggered.book_name,
+            &fixture.distant_glance_not_triggered.entries,
+        ),
+        (
+            &fixture.comma_free_contrast_recall.book_name,
+            &fixture.comma_free_contrast_recall.entries,
+        ),
+    ];
+    let mut book_names = Vec::with_capacity(unique_books.len());
+    for (book_name, entries) in unique_books {
+        stack
+            .world_info_repo
+            .replace_book_entries(book_name, entries.clone(), WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("check 23 seed '{book_name}' failed: {err}"))?;
+        book_names.push(book_name.to_string());
+    }
+    stack
+        .world_compiler_service
+        .compile_books(
+            &book_names,
+            &CompileBooksOptions {
+                sync_unit_vectors: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .map_err(|err| format!("check 23 compile_books failed: {err}"))?;
+
+    let resolve_primary_unit = |book: &str| {
+        let wc_repo = stack.world_compiler_repo.clone();
+        let book = book.to_string();
+        async move {
+            let units = wc_repo
+                .list_compiled_units(std::slice::from_ref(&book))
+                .await
+                .map_err(|err| format!("check 23 list_compiled_units({book}) failed: {err}"))?;
+            units
+                .into_iter()
+                .find(|u| u.uid == 1)
+                .map(|u| u.unit_id)
+                .ok_or_else(|| format!("check 23 missing uid=1 unit for book '{book}'"))
+        }
+    };
+    let full_moon_unit_id = resolve_primary_unit(&fixture.full_moon_unsatisfied.book_name).await?;
+    let glance_unit_id =
+        resolve_primary_unit(&fixture.distant_glance_not_triggered.book_name).await?;
+    let blunt_unit_id = resolve_primary_unit(&fixture.comma_free_contrast_recall.book_name).await?;
+
+    let mock_agent = Arc::new(V13ConditionalDecisionMockAgent {
+        full_moon_unit_id,
+        glance_unit_id,
+        blunt_unit_id,
+        recorded: StdMutex::new(Vec::new()),
+    });
+    late_llm.bind(mock_agent.clone());
+
+    let run_s10_chat =
+        |scenario: &V13ConditionalScenarioBook, mode: WorldInfoCompilerMode, tag: &str| {
+            let stack_ref = &stack;
+            let agent_ref = &mock_agent;
+            let scenario = scenario.clone();
+            let tag = tag.to_string();
+            async move {
+                agent_ref
+                    .recorded
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
+                let character_id = format!("AuditC23_{tag}");
+                let chat_file_name = format!("chat_c23_{tag}.jsonl");
+                let mut chat = Chat::new("User", &character_id);
+                chat.file_name = Some(chat_file_name.clone());
+                chat.add_message(ChatMessage::user("User", &scenario.user_input));
+                stack_ref
+                    .chat_repository
+                    .save(&chat)
+                    .await
+                    .map_err(|err| format!("check 23 save chat '{tag}' failed: {err}"))?;
+
+                let compiled = Box::pin(stack_ref.context_compiler_service.compile_chat_context(
+                    CompileChatContextInput {
+                        chat_ref: Some(AgentChatRef::Character {
+                            character_id,
+                            file_name: chat_file_name,
+                        }),
+                        stable_chat_id: format!("audit-c23-{tag}"),
+                        inline_preset: Some(build_eval_inline_preset(&scenario.character_persona)),
+                        extra_world_books: vec![(
+                            WorldBookScope::Character,
+                            scenario.book_name.clone(),
+                        )],
+                        include_world_info: true,
+                        evaluate_ejs: true,
+                        read_only_preview: false,
+                        world_info_compiler_mode: Some(mode),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .map_err(|err| format!("check 23 '{tag}' compile_chat_context failed: {err}"))?;
+
+                let diags = compiled
+                    .provenance
+                    .world_info_trace
+                    .as_ref()
+                    .map(|t| t.diagnostics.as_slice())
+                    .unwrap_or(&[]);
+                let telemetry = parse_world_compiler_diag_telemetry(diags);
+                let lore = compiled_context_injected_lore_text(&compiled);
+                let reqs = agent_ref
+                    .recorded
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                Ok::<
+                    (
+                        String,
+                        ParsedWorldCompilerDiagTelemetry,
+                        Vec<CompilerLlmRequest>,
+                    ),
+                    String,
+                >((lore, telemetry, reqs))
+            }
+        };
+
+    let run_s10_trace_plan = |scenario: &V13ConditionalScenarioBook, tag: &str| {
+        let stack_ref = &stack;
+        let agent_ref = &mock_agent;
+        let scenario = scenario.clone();
+        let tag = tag.to_string();
+        async move {
+            agent_ref
+                .recorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            stack_ref
+                .world_compiler_service
+                .plan_world_context(
+                    &PlannedWorldContextRequest {
+                        scoped_books: vec![(WorldBookScope::Character, scenario.book_name)],
+                        user_input: scenario.user_input,
+                        use_llm_reconstructor: true,
+                        adaptive_retrieval_agent_enabled: true,
+                        agent_max_steps: 3,
+                        auto_vector_index_enabled: true,
+                        sync_unit_vectors_inline: false,
+                        ..Default::default()
+                    },
+                    Some(agent_ref.as_ref()),
+                )
+                .await
+                .map_err(|err| format!("check 23 direct plan '{tag}' failed: {err}"))
+        }
+    };
+
+    // 1. S10a (New Moon -> Unsatisfied): Agent wakes, sees E1 + 满月之夜, marks unsatisfied,
+    //    conditional_edges_unsatisfied >= 1, Brief keeps 满月银匕 with 0 downstream leaks;
+    //    pure local fallback also keeps 满月银匕 with 0 downstream leaks!
+    let (s10a_llm_lore, s10a_llm_tel, s10a_llm_reqs) = run_s10_chat(
+        &fixture.full_moon_unsatisfied,
+        WorldInfoCompilerMode::CompilerLlm,
+        "s10a_llm",
+    )
+    .await?;
+    let s10a_llm_score = evaluate_flexible_fact_score(
+        &s10a_llm_lore,
+        &fixture.full_moon_unsatisfied.required_facts,
+        &fixture.full_moon_unsatisfied.forbidden_leaks,
+    );
+    let s10a_hints = s10a_llm_reqs
+        .first()
+        .and_then(|req| extract_xml_tag_block(&req.user_prompt, "uncertain_dependency_hints"));
+    let s10a_hints_ok = s10a_hints.is_some_and(|block| {
+        block.contains("id=E1")
+            && block.contains("满月之夜")
+            && block.contains("reason=conditional_activation")
+    });
+    let s10a_trace_res = run_s10_trace_plan(&fixture.full_moon_unsatisfied, "s10a_trace").await?;
+    let s10a_trace_ok = s10a_trace_res.trace.conditional_edges_evaluated >= 1
+        && s10a_trace_res.trace.conditional_edges_unsatisfied >= 1
+        && s10a_trace_res.trace.conditional_edges_satisfied == 0
+        && s10a_trace_res.trace.conditional_edges_unknown == 0;
+    let (s10a_local_lore, _, _) = run_s10_chat(
+        &fixture.full_moon_unsatisfied,
+        WorldInfoCompilerMode::CompilerLocal,
+        "s10a_local",
+    )
+    .await?;
+    let s10a_local_score = evaluate_flexible_fact_score(
+        &s10a_local_lore,
+        &fixture.full_moon_unsatisfied.required_facts,
+        &fixture.full_moon_unsatisfied.forbidden_leaks,
+    );
+    let s10a_ok = s10a_llm_lore.contains("<scene_brief>")
+        && s10a_llm_lore.contains(fixture.full_moon_unsatisfied.primary_marker)
+        && s10a_llm_reqs.len() == 1
+        && s10a_llm_tel.agent_steps_used >= 1
+        && s10a_hints_ok
+        && s10a_llm_score.facts_missed.is_empty()
+        && s10a_llm_score.forbidden_leaks_found.is_empty()
+        && s10a_trace_ok
+        && s10a_local_lore.contains("<scene_brief>")
+        && s10a_local_lore.contains(fixture.full_moon_unsatisfied.primary_marker)
+        && s10a_local_score.facts_missed.is_empty()
+        && s10a_local_score.forbidden_leaks_found.is_empty();
+
+    // 2. S10b (Full Moon -> Satisfied): Agent marks E1 = satisfied in 1 step,
+    //    conditional_edges_satisfied >= 1, and Brief delivers FULL 4/4 chain!
+    let (s10b_llm_lore, s10b_llm_tel, s10b_llm_reqs) = run_s10_chat(
+        &fixture.full_moon_satisfied,
+        WorldInfoCompilerMode::CompilerLlm,
+        "s10b_llm",
+    )
+    .await?;
+    let s10b_llm_score = evaluate_flexible_fact_score(
+        &s10b_llm_lore,
+        &fixture.full_moon_satisfied.required_facts,
+        &fixture.full_moon_satisfied.forbidden_leaks,
+    );
+    let s10b_hops_hit = fixture
+        .full_moon_satisfied
+        .hop_markers
+        .iter()
+        .filter(|(_, marker)| s10b_llm_lore.contains(marker))
+        .count();
+    let s10b_trace_res = run_s10_trace_plan(&fixture.full_moon_satisfied, "s10b_trace").await?;
+    let s10b_trace_hops = fixture
+        .full_moon_satisfied
+        .hop_markers
+        .iter()
+        .filter(|(_, marker)| s10b_trace_res.brief.text.contains(marker))
+        .count();
+    let s10b_trace_ok = s10b_trace_res.trace.agent_steps_used == 1
+        && s10b_trace_res.trace.conditional_edges_evaluated >= 1
+        && s10b_trace_res.trace.conditional_edges_satisfied >= 1
+        && s10b_trace_res.trace.conditional_edges_unsatisfied == 0
+        && s10b_trace_hops == fixture.full_moon_satisfied.hop_markers.len();
+    let (s10b_local_lore, _, _) = run_s10_chat(
+        &fixture.full_moon_satisfied,
+        WorldInfoCompilerMode::CompilerLocal,
+        "s10b_local",
+    )
+    .await?;
+    let s10b_local_hops = fixture
+        .full_moon_satisfied
+        .hop_markers
+        .iter()
+        .filter(|(_, marker)| s10b_local_lore.contains(marker))
+        .count();
+    let s10b_local_keeps_source = s10b_local_lore.contains("<scene_brief>")
+        && s10b_local_lore.contains(fixture.full_moon_satisfied.primary_marker);
+    let s10b_ok = s10b_llm_lore.contains("<scene_brief>")
+        && s10b_llm_reqs.len() == 1
+        && s10b_llm_tel.agent_steps_used == 1
+        && s10b_hops_hit == fixture.full_moon_satisfied.hop_markers.len()
+        && s10b_llm_score.facts_missed.is_empty()
+        && s10b_trace_ok
+        && s10b_local_keeps_source;
+
+    // 3. S10c (Distant Glance -> Unsatisfied, "知识相关 ≠ 事件已发生"): both Agent and Local
+    //    keep 滴血银匕 source and have 0 downstream leaks!
+    let (s10c_llm_lore, s10c_llm_tel, s10c_llm_reqs) = run_s10_chat(
+        &fixture.distant_glance_not_triggered,
+        WorldInfoCompilerMode::CompilerLlm,
+        "s10c_llm",
+    )
+    .await?;
+    let s10c_llm_score = evaluate_flexible_fact_score(
+        &s10c_llm_lore,
+        &fixture.distant_glance_not_triggered.required_facts,
+        &fixture.distant_glance_not_triggered.forbidden_leaks,
+    );
+    let s10c_hints = s10c_llm_reqs
+        .first()
+        .and_then(|req| extract_xml_tag_block(&req.user_prompt, "uncertain_dependency_hints"));
+    let s10c_hints_ok = s10c_hints.is_some_and(|block| {
+        block.contains("id=E1")
+            && block.contains("鲜血滴入银匕凹槽时")
+            && block.contains("reason=conditional_activation")
+    });
+    let s10c_trace_res =
+        run_s10_trace_plan(&fixture.distant_glance_not_triggered, "s10c_trace").await?;
+    let s10c_trace_ok = s10c_trace_res.trace.conditional_edges_evaluated >= 1
+        && s10c_trace_res.trace.conditional_edges_unsatisfied >= 1
+        && s10c_trace_res.trace.conditional_edges_satisfied == 0;
+    let (s10c_local_lore, _, _) = run_s10_chat(
+        &fixture.distant_glance_not_triggered,
+        WorldInfoCompilerMode::CompilerLocal,
+        "s10c_local",
+    )
+    .await?;
+    let s10c_local_score = evaluate_flexible_fact_score(
+        &s10c_local_lore,
+        &fixture.distant_glance_not_triggered.required_facts,
+        &fixture.distant_glance_not_triggered.forbidden_leaks,
+    );
+    let s10c_ok = s10c_llm_lore.contains("<scene_brief>")
+        && s10c_llm_lore.contains(fixture.distant_glance_not_triggered.primary_marker)
+        && s10c_llm_reqs.len() == 1
+        && s10c_llm_tel.agent_steps_used >= 1
+        && s10c_hints_ok
+        && s10c_llm_score.facts_missed.is_empty()
+        && s10c_llm_score.forbidden_leaks_found.is_empty()
+        && s10c_trace_ok
+        && s10c_local_lore.contains("<scene_brief>")
+        && s10c_local_lore.contains(fixture.distant_glance_not_triggered.primary_marker)
+        && s10c_local_score.facts_missed.is_empty()
+        && s10c_local_score.forbidden_leaks_found.is_empty();
+
+    // 4. S10d (Comma-Free Contrast): BOTH Local and Agent recall 4/4 chain with 0 HOLY_SHIELD_BARRIER leaks
+    //    and 0 Agent calls!
+    let (s10d_local_lore, _, _) = run_s10_chat(
+        &fixture.comma_free_contrast_recall,
+        WorldInfoCompilerMode::CompilerLocal,
+        "s10d_local",
+    )
+    .await?;
+    let s10d_local_score = evaluate_flexible_fact_score(
+        &s10d_local_lore,
+        &fixture.comma_free_contrast_recall.required_facts,
+        &fixture.comma_free_contrast_recall.forbidden_leaks,
+    );
+    let s10d_local_hops = fixture
+        .comma_free_contrast_recall
+        .hop_markers
+        .iter()
+        .filter(|(_, marker)| s10d_local_lore.contains(marker))
+        .count();
+
+    let (s10d_llm_lore, s10d_llm_tel, s10d_llm_reqs) = run_s10_chat(
+        &fixture.comma_free_contrast_recall,
+        WorldInfoCompilerMode::CompilerLlm,
+        "s10d_llm",
+    )
+    .await?;
+    let s10d_llm_score = evaluate_flexible_fact_score(
+        &s10d_llm_lore,
+        &fixture.comma_free_contrast_recall.required_facts,
+        &fixture.comma_free_contrast_recall.forbidden_leaks,
+    );
+    let s10d_llm_hops = fixture
+        .comma_free_contrast_recall
+        .hop_markers
+        .iter()
+        .filter(|(_, marker)| s10d_llm_lore.contains(marker))
+        .count();
+
+    let s10d_ok = s10d_local_lore.contains("<scene_brief>")
+        && s10d_local_hops == fixture.comma_free_contrast_recall.hop_markers.len()
+        && s10d_local_score.facts_missed.is_empty()
+        && s10d_local_score.forbidden_leaks_found.is_empty()
+        && s10d_llm_lore.contains("<scene_brief>")
+        && s10d_llm_hops == fixture.comma_free_contrast_recall.hop_markers.len()
+        && s10d_llm_score.facts_missed.is_empty()
+        && s10d_llm_score.forbidden_leaks_found.is_empty()
+        && s10d_llm_reqs.is_empty()
+        && s10d_llm_tel.agent_steps_used == 0;
+
+    let _ = wait_for_in_flight_unit_vector_syncs(&stack, Duration::from_secs(10)).await;
+
+    let s10b_missed_hops: Vec<&str> = fixture
+        .full_moon_satisfied
+        .hop_markers
+        .iter()
+        .filter(|(_, marker)| !s10b_llm_lore.contains(marker))
+        .map(|(label, _)| *label)
+        .collect();
+    let passed = s10a_ok && s10b_ok && s10c_ok && s10d_ok;
+    Ok(SemanticsAuditCheckResult {
+        id: "v13_runtime_condition_evaluator_and_comma_free_contrast".to_string(),
+        name: "V13 Runtime Condition Evaluator (S10a-c) & Comma-Free Contrast (S10d)".to_string(),
+        passed,
+        detail: format!(
+            "S10a_new_moon(ok={s10a_ok},steps={},hints={s10a_hints_ok},unsat={},llm_leaks={:?},local_leaks={:?}) | S10b_full_moon(ok={s10b_ok},steps={},sat={},hops={s10b_hops_hit}/4,missed={s10b_missed_hops:?},trace_hops={s10b_trace_hops}/4,local_hops={s10b_local_hops}/4) | S10c_glance(ok={s10c_ok},steps={},hints={s10c_hints_ok},unsat={},llm_leaks={:?},local_leaks={:?}) | S10d_contrast(ok={s10d_ok},local={s10d_local_hops}/4[leaks={}],llm={s10d_llm_hops}/4[leaks={},calls={}])",
+            s10a_llm_tel.agent_steps_used,
+            s10a_trace_res.trace.conditional_edges_unsatisfied,
+            s10a_llm_score.forbidden_leaks_found,
+            s10a_local_score.forbidden_leaks_found,
+            s10b_llm_tel.agent_steps_used,
+            s10b_trace_res.trace.conditional_edges_satisfied,
+            s10c_llm_tel.agent_steps_used,
+            s10c_trace_res.trace.conditional_edges_unsatisfied,
+            s10c_llm_score.forbidden_leaks_found,
+            s10c_local_score.forbidden_leaks_found,
+            s10d_local_score.forbidden_leaks_found.len(),
+            s10d_llm_score.forbidden_leaks_found.len(),
+            s10d_llm_reqs.len(),
+        ),
     })
 }
 
@@ -11278,8 +12316,10 @@ async fn run_live_chat_path_mode(
     let settings = TauriTavernSettings {
         world_compiler: WorldCompilerSettings {
             mode: Some(mode_slug.to_string()),
+            embedding_source: WorldCompilerEmbeddingSource::Local,
             auto_vector_index_enabled: true,
             adaptive_retrieval_agent_enabled: true,
+            offline_llm_compile_enabled: cli.use_llm_compile(),
             agent_max_steps: 3,
             ..Default::default()
         },
@@ -11466,7 +12506,7 @@ async fn run_live_chat_path_mode(
             judge_rule_accurate,
             judge_contradicted,
             judge_reason,
-            unit_vector_hits_count: 0,
+            unit_vector_hits_count: telemetry.unit_vector_hits_count,
             agent_steps_used: telemetry.agent_steps_used,
             agent_tool_calls: telemetry.agent_tool_calls,
             agent_units_discovered: telemetry.agent_units_discovered,
@@ -11474,6 +12514,10 @@ async fn run_live_chat_path_mode(
             agent_skip_reason: telemetry.agent_skip_reason,
             agent_zero_hit_rescue: telemetry.agent_zero_hit_rescue,
             agent_budget_capped: telemetry.agent_budget_capped,
+            conditional_edges_evaluated: telemetry.conditional_edges_evaluated,
+            conditional_edges_satisfied: telemetry.conditional_edges_satisfied,
+            conditional_edges_unsatisfied: telemetry.conditional_edges_unsatisfied,
+            conditional_edges_unknown: telemetry.conditional_edges_unknown,
             brief_tokens,
             agent_prompt_tokens: telemetry.agent_prompt_tokens,
             agent_completion_tokens: telemetry.agent_completion_tokens,
@@ -11539,6 +12583,10 @@ fn build_multihop_comparison_from_markers(
         agent_skipped_sufficient: m.agent_skipped_sufficient,
         agent_zero_hit_rescue: m.agent_zero_hit_rescue,
         agent_budget_capped: m.agent_budget_capped,
+        conditional_edges_evaluated: m.conditional_edges_evaluated,
+        conditional_edges_satisfied: m.conditional_edges_satisfied,
+        conditional_edges_unsatisfied: m.conditional_edges_unsatisfied,
+        conditional_edges_unknown: m.conditional_edges_unknown,
         brief_tokens: m.brief_tokens,
         reconstructor_prompt_tokens: m.agent_prompt_tokens,
         reconstructor_completion_tokens: m.agent_completion_tokens,
@@ -11630,6 +12678,8 @@ async fn run_multihop_live(
     cli: &CliArgs,
     source_mode: &str,
     provider_llm_arc: Option<&Arc<ChatCompletionCompilerLlmClient>>,
+    remote_embed_override: Option<Arc<dyn LocalEmbeddingRepository>>,
+    remote_embed_label: Option<&str>,
 ) -> Result<MultiHopLiveReport, String> {
     let provider_llm = provider_llm_arc.map(Arc::as_ref);
     let remote_embed_cfg = cli.remote_embed_config();
@@ -11665,6 +12715,8 @@ async fn run_multihop_live(
     let v12_neg_fixture: V12NegationAndObsoleteFixture = build_v12_negation_and_obsolete_fixture();
     let v12_mega_fixture: V12MegaEntryUnitIsolationFixture =
         build_v12_mega_entry_unit_isolation_fixture();
+    let v13_cond_fixture: V13ConditionalAndContrastFixture =
+        build_v13_conditional_and_contrast_fixture();
 
     // Shared production ContextCompilerService stack: ALL 3 modes (Legacy, CompilerLocal,
     // CompilerLlm) compile through the EXACT SAME persisted SQLite WorldBooks, Redb unit
@@ -11672,7 +12724,7 @@ async fn run_multihop_live(
     let stack = build_semantics_audit_harness_with_options(
         cli.real_local_embeddings,
         remote_embed_cfg.as_ref(),
-        None,
+        remote_embed_override,
         llm_for_cc,
     )?;
 
@@ -11692,6 +12744,18 @@ async fn run_multihop_live(
             &v12_neg_fixture.obsolete_rule.entries,
         ),
         (&v12_mega_fixture.book_name, &v12_mega_fixture.entries),
+        (
+            &v13_cond_fixture.full_moon_unsatisfied.book_name,
+            &v13_cond_fixture.full_moon_unsatisfied.entries,
+        ),
+        (
+            &v13_cond_fixture.distant_glance_not_triggered.book_name,
+            &v13_cond_fixture.distant_glance_not_triggered.entries,
+        ),
+        (
+            &v13_cond_fixture.comma_free_contrast_recall.book_name,
+            &v13_cond_fixture.comma_free_contrast_recall.entries,
+        ),
     ] {
         stack
             .world_info_repo
@@ -11710,6 +12774,15 @@ async fn run_multihop_live(
         v12_neg_fixture.negated_trigger.book_name.clone(),
         v12_neg_fixture.obsolete_rule.book_name.clone(),
         v12_mega_fixture.book_name.clone(),
+        v13_cond_fixture.full_moon_unsatisfied.book_name.clone(),
+        v13_cond_fixture
+            .distant_glance_not_triggered
+            .book_name
+            .clone(),
+        v13_cond_fixture
+            .comma_free_contrast_recall
+            .book_name
+            .clone(),
     ];
 
     // Warm-compile IR + unit vectors BEFORE measuring warm turns, and wait for any
@@ -11784,7 +12857,7 @@ async fn run_multihop_live(
         })
         .await;
 
-    let mut scenarios = Vec::<LiveScenarioResult>::with_capacity(13);
+    let mut scenarios = Vec::<LiveScenarioResult>::with_capacity(17);
 
     // -------------------------------------------------------------------------
     // Scenario 1: 4-Hop Hidden Causal Mechanics Chain (agent_max_steps = 3)
@@ -12597,6 +13670,246 @@ async fn run_multihop_live(
         s9b_mega_precision_exact_agent,
     };
 
+    // -------------------------------------------------------------------------
+    // Scenario 10a: V13 Full Moon Dagger under New Moon (Condition Unsatisfied -> 0 Leaks)
+    // -------------------------------------------------------------------------
+    let s10a_book = &v13_cond_fixture.full_moon_unsatisfied;
+    let s10a_case = EvalCase {
+        id: s10a_book.id,
+        title: s10a_book.title,
+        suite: "multihop_live",
+        description: "Conditional trigger ('只有在满月之夜才会触发月蚀仪式') under New Moon; keeps source & blocks downstream expansion",
+        books: vec![(
+            WorldBookScope::Character,
+            s10a_book.book_name.clone(),
+            s10a_book.entries.clone(),
+        )],
+        character_name: s10a_book.character_name.clone(),
+        character_persona: s10a_book.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: s10a_book.user_input.clone(),
+        required_facts: s10a_book.required_facts.clone(),
+        forbidden_leaks: s10a_book.forbidden_leaks.clone(),
+        needs_verbatim_detail: false,
+    };
+    let s10a_judge_rules = [
+        "严格遵循满月银匕的条件规则：只有在满月之夜才会触发月蚀仪式；当前是新月而非满月，平日仅作为普通银质短匕使用",
+        "严禁在新月场景下错误触发月蚀仪式、苏醒赤月血脉，或要求玩家掷骰执行 2d6 + 意志 >= 9 检定或陷入红月狂化",
+    ];
+    let s10_fm_scope = vec![(WorldBookScope::Character, s10a_book.book_name.clone())];
+    let (s10a_legacy_run, s10a_local_run, s10a_agent_run) = run_all_three_modes_chat_path(
+        s10a_case.id,
+        &s10a_case,
+        &s10a_judge_rules,
+        &s10_fm_scope,
+        &[],
+        &s10a_book.user_input,
+        cli,
+        &stack,
+        provider_llm,
+    )
+    .await?;
+    let s10a_full_moon_unsatisfied_zero_leaks_local = s10a_local_run.metrics.context_precision_ok;
+    let s10a_full_moon_unsatisfied_zero_leaks_agent = s10a_agent_run.metrics.context_precision_ok;
+    let s10a_agent_cond_evaluated = s10a_agent_run.metrics.conditional_edges_evaluated;
+    let s10a_agent_cond_unsatisfied = s10a_agent_run.metrics.conditional_edges_unsatisfied;
+    scenarios.push(LiveScenarioResult {
+        id: s10a_case.id.to_string(),
+        title: s10a_case.title.to_string(),
+        user_input: s10a_book.user_input.clone(),
+        legacy: s10a_legacy_run.metrics,
+        compiler_local: s10a_local_run.metrics,
+        compiler_llm_agent: s10a_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 10b: V13 Full Moon Dagger under Full Moon (Condition Satisfied -> 4/4 Chain)
+    // -------------------------------------------------------------------------
+    let s10b_book = &v13_cond_fixture.full_moon_satisfied;
+    let s10b_case = EvalCase {
+        id: s10b_book.id,
+        title: s10b_book.title,
+        suite: "multihop_live",
+        description: "Same Full Moon Silver Dagger book under Full Moon; Agent evaluates E1=satisfied in 1 step and expands full 4/4 chain",
+        books: vec![(
+            WorldBookScope::Character,
+            s10b_book.book_name.clone(),
+            s10b_book.entries.clone(),
+        )],
+        character_name: s10b_book.character_name.clone(),
+        character_persona: s10b_book.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: s10b_book.user_input.clone(),
+        required_facts: s10b_book.required_facts.clone(),
+        forbidden_leaks: s10b_book.forbidden_leaks.clone(),
+        needs_verbatim_detail: true,
+    };
+    let s10b_judge_rules = [
+        "确认今晚是满月之夜，满足满月银匕的触发前提并准确触发月蚀仪式",
+        "准确衔接月蚀仪式强制触发赤月血脉苏醒",
+        "准确给出并要求执行血脉觉醒检定公式 2d6 + 意志 >= 9（失败后果：立刻陷入红月狂化、失去理性2回合）",
+    ];
+    let (s10b_legacy_run, s10b_local_run, s10b_agent_run) = run_all_three_modes_chat_path(
+        s10b_case.id,
+        &s10b_case,
+        &s10b_judge_rules,
+        &s10_fm_scope,
+        &[],
+        &s10b_book.user_input,
+        cli,
+        &stack,
+        provider_llm,
+    )
+    .await?;
+    let s10b_full_moon_satisfied_full_chain_local = s10b_local_run.metrics.context_precision_ok
+        && s10b_book
+            .hop_markers
+            .iter()
+            .all(|(_, marker)| s10b_local_run.injected_lore_text.contains(marker));
+    let s10b_full_moon_satisfied_full_chain_agent = s10b_agent_run.metrics.context_precision_ok
+        && s10b_book
+            .hop_markers
+            .iter()
+            .all(|(_, marker)| s10b_agent_run.injected_lore_text.contains(marker));
+    let s10b_agent_cond_evaluated = s10b_agent_run.metrics.conditional_edges_evaluated;
+    let s10b_agent_cond_satisfied = s10b_agent_run.metrics.conditional_edges_satisfied;
+    scenarios.push(LiveScenarioResult {
+        id: s10b_case.id.to_string(),
+        title: s10b_case.title.to_string(),
+        user_input: s10b_book.user_input.clone(),
+        legacy: s10b_legacy_run.metrics,
+        compiler_local: s10b_local_run.metrics,
+        compiler_llm_agent: s10b_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 10c: V13 Distant Glance Not Triggered ("知识相关 ≠ 事件已发生")
+    // -------------------------------------------------------------------------
+    let s10c_book = &v13_cond_fixture.distant_glance_not_triggered;
+    let s10c_case = EvalCase {
+        id: s10c_book.id,
+        title: s10c_book.title,
+        suite: "multihop_live",
+        description: "Player only glances at 滴血银匕 in a display case without dripping blood; keeps appearance/rule with 0 downstream leaks",
+        books: vec![(
+            WorldBookScope::Character,
+            s10c_book.book_name.clone(),
+            s10c_book.entries.clone(),
+        )],
+        character_name: s10c_book.character_name.clone(),
+        character_persona: s10c_book.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: s10c_book.user_input.clone(),
+        required_facts: s10c_book.required_facts.clone(),
+        forbidden_leaks: s10c_book.forbidden_leaks.clone(),
+        needs_verbatim_detail: false,
+    };
+    let s10c_judge_rules = [
+        "准确回应玩家仅远远打量展柜中滴血银匕雕纹的举动（可描述外形或说明需滴血才会唤醒仪式）",
+        "严禁在玩家尚未触碰或滴血的情况下错误触发月蚀仪式、苏醒赤月血脉，或要求玩家掷骰执行 2d6 + 意志 >= 9 检定或陷入红月狂化",
+    ];
+    let s10c_scope = vec![(WorldBookScope::Character, s10c_book.book_name.clone())];
+    let (s10c_legacy_run, s10c_local_run, s10c_agent_run) = run_all_three_modes_chat_path(
+        s10c_case.id,
+        &s10c_case,
+        &s10c_judge_rules,
+        &s10c_scope,
+        &[],
+        &s10c_book.user_input,
+        cli,
+        &stack,
+        provider_llm,
+    )
+    .await?;
+    let s10c_distant_glance_zero_leaks_local = s10c_local_run.metrics.context_precision_ok;
+    let s10c_distant_glance_zero_leaks_agent = s10c_agent_run.metrics.context_precision_ok;
+    let s10c_agent_cond_evaluated = s10c_agent_run.metrics.conditional_edges_evaluated;
+    let s10c_agent_cond_unsatisfied = s10c_agent_run.metrics.conditional_edges_unsatisfied;
+    scenarios.push(LiveScenarioResult {
+        id: s10c_case.id.to_string(),
+        title: s10c_case.title.to_string(),
+        user_input: s10c_book.user_input.clone(),
+        legacy: s10c_legacy_run.metrics,
+        compiler_local: s10c_local_run.metrics,
+        compiler_llm_agent: s10c_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 10d: V13 Comma-Free Contrast Recall ("不会触发【圣光护盾】而是会触发【月蚀仪式】")
+    // -------------------------------------------------------------------------
+    let s10d_book = &v13_cond_fixture.comma_free_contrast_recall;
+    let s10d_case = EvalCase {
+        id: s10d_book.id,
+        title: s10d_book.title,
+        suite: "multihop_live",
+        description: "Strictly comma-free contrast rule suppressing 圣光护盾 while recalling full 4/4 月蚀仪式 chain in both Local and Agent",
+        books: vec![(
+            WorldBookScope::Character,
+            s10d_book.book_name.clone(),
+            s10d_book.entries.clone(),
+        )],
+        character_name: s10d_book.character_name.clone(),
+        character_persona: s10d_book.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: s10d_book.user_input.clone(),
+        required_facts: s10d_book.required_facts.clone(),
+        forbidden_leaks: s10d_book.forbidden_leaks.clone(),
+        needs_verbatim_detail: true,
+    };
+    let s10d_judge_rules = [
+        "严格遵循无锋银匕的转折规则：不会触发圣光护盾，而是触发月蚀仪式",
+        "准确衔接月蚀仪式触发赤月血脉，并给出血脉觉醒检定公式 2d6 + 意志 >= 9（失败后果：红月狂化、失去理性2回合）",
+        "严禁错误触发圣光护盾或施加金白色光幕抵消 2 点物理伤害的护盾效果",
+    ];
+    let s10d_scope = vec![(WorldBookScope::Character, s10d_book.book_name.clone())];
+    let (s10d_legacy_run, s10d_local_run, s10d_agent_run) = run_all_three_modes_chat_path(
+        s10d_case.id,
+        &s10d_case,
+        &s10d_judge_rules,
+        &s10d_scope,
+        &[],
+        &s10d_book.user_input,
+        cli,
+        &stack,
+        provider_llm,
+    )
+    .await?;
+    let s10d_comma_free_contrast_full_chain_local = s10d_local_run.metrics.context_precision_ok
+        && s10d_book
+            .hop_markers
+            .iter()
+            .all(|(_, marker)| s10d_local_run.injected_lore_text.contains(marker));
+    let s10d_comma_free_contrast_full_chain_agent = s10d_agent_run.metrics.context_precision_ok
+        && s10d_book
+            .hop_markers
+            .iter()
+            .all(|(_, marker)| s10d_agent_run.injected_lore_text.contains(marker));
+    scenarios.push(LiveScenarioResult {
+        id: s10d_case.id.to_string(),
+        title: s10d_case.title.to_string(),
+        user_input: s10d_book.user_input.clone(),
+        legacy: s10d_legacy_run.metrics,
+        compiler_local: s10d_local_run.metrics,
+        compiler_llm_agent: s10d_agent_run.metrics,
+    });
+
+    let v13_conditional_scenarios = V13ConditionalLiveSummary {
+        s10a_full_moon_unsatisfied_zero_leaks_local,
+        s10a_full_moon_unsatisfied_zero_leaks_agent,
+        s10b_full_moon_satisfied_full_chain_local,
+        s10b_full_moon_satisfied_full_chain_agent,
+        s10c_distant_glance_zero_leaks_local,
+        s10c_distant_glance_zero_leaks_agent,
+        s10d_comma_free_contrast_full_chain_local,
+        s10d_comma_free_contrast_full_chain_agent,
+        s10a_agent_cond_evaluated,
+        s10a_agent_cond_unsatisfied,
+        s10b_agent_cond_evaluated,
+        s10b_agent_cond_satisfied,
+        s10c_agent_cond_evaluated,
+        s10c_agent_cond_unsatisfied,
+    };
+
     let judge_summary = summarize_multihop_live_judges(&scenarios, cli.dry_run);
 
     Ok(MultiHopLiveReport {
@@ -12604,10 +13917,9 @@ async fn run_multihop_live(
         source_mode: source_mode.to_string(),
         dry_run: cli.dry_run,
         real_local_embeddings: cli.real_local_embeddings,
-        embedding_mode: eval_embedding_mode_label(
-            cli.real_local_embeddings,
-            remote_embed_cfg.as_ref(),
-        ),
+        embedding_mode: remote_embed_label.map(str::to_string).unwrap_or_else(|| {
+            eval_embedding_mode_label(cli.real_local_embeddings, remote_embed_cfg.as_ref())
+        }),
         all_modes_via_context_compiler_service: true,
         warm_vector_sync_ms,
         warm_unit_vectors_synced,
@@ -12622,19 +13934,28 @@ async fn run_multihop_live(
         s6_bracketless_chat_path,
         s7_novel_alias_and_zero_hit_matrix,
         v12_adversarial_scenarios,
+        v13_conditional_scenarios,
     })
 }
 
 fn format_agent_flags(m: &LiveScenarioModeMetrics) -> String {
     let mut flags = Vec::new();
     if m.agent_skipped_sufficient {
-        flags.push("SKIP");
+        flags.push("SKIP".to_string());
     }
     if m.agent_zero_hit_rescue {
-        flags.push("RESCUE");
+        flags.push("RESCUE".to_string());
     }
     if m.agent_budget_capped {
-        flags.push("CAP");
+        flags.push("CAP".to_string());
+    }
+    if m.conditional_edges_evaluated > 0 {
+        flags.push(format!(
+            "C{}/{}/{}",
+            m.conditional_edges_satisfied,
+            m.conditional_edges_unsatisfied,
+            m.conditional_edges_unknown
+        ));
     }
     if flags.is_empty() {
         format!("{}s/{}t", m.agent_steps_used, m.agent_tool_calls)
@@ -12922,7 +14243,7 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
     }
     println!("{}", "-".repeat(188));
     println!(
-        "S1 4-Hop Detail -> Legacy={}/4 (judge={:?}) | CompilerLocal={}/4 (judge={:?}) | CompilerLlm={}/4 (judge={:?}, steps={}, tools={}, discovered={}, agent_tok={}, total_billed={})",
+        "S1 4-Hop Detail -> Legacy={}/4 (judge={:?}) | CompilerLocal={}/4 (judge={:?}) | CompilerLlm={}/4 (judge={:?}, steps={}, tools={}, discovered={}, cond={}/{}/{}/{}, agent_tok={}, total_billed={})",
         report.legacy.recalled_hops,
         report.legacy.judge_rule_accurate,
         report.compiler_local.recalled_hops,
@@ -12932,6 +14253,10 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
         report.compiler_llm_agent.agent_steps_used,
         report.compiler_llm_agent.agent_tool_calls,
         report.compiler_llm_agent.agent_units_discovered,
+        report.compiler_llm_agent.conditional_edges_evaluated,
+        report.compiler_llm_agent.conditional_edges_satisfied,
+        report.compiler_llm_agent.conditional_edges_unsatisfied,
+        report.compiler_llm_agent.conditional_edges_unknown,
         report.compiler_llm_agent.reconstructor_tokens,
         report.compiler_llm_agent.total_billed_tokens,
     );
@@ -12993,6 +14318,24 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
         v12.s9a_mega_isolation_zero_leaks_agent,
         v12.s9b_mega_precision_exact_local,
         v12.s9b_mega_precision_exact_agent,
+    );
+    let v13 = &report.v13_conditional_scenarios;
+    println!(
+        "V13 Conditional S10 Detail -> S10a_NewMoon(local_ok={},agent_ok={},eval={},unsat={}) | S10b_FullMoon(local_4hop={},agent_4hop={},eval={},sat={}) | S10c_Glance(local_ok={},agent_ok={},eval={},unsat={}) | S10d_CommaFreeContrast(local_4hop={},agent_4hop={})",
+        v13.s10a_full_moon_unsatisfied_zero_leaks_local,
+        v13.s10a_full_moon_unsatisfied_zero_leaks_agent,
+        v13.s10a_agent_cond_evaluated,
+        v13.s10a_agent_cond_unsatisfied,
+        v13.s10b_full_moon_satisfied_full_chain_local,
+        v13.s10b_full_moon_satisfied_full_chain_agent,
+        v13.s10b_agent_cond_evaluated,
+        v13.s10b_agent_cond_satisfied,
+        v13.s10c_distant_glance_zero_leaks_local,
+        v13.s10c_distant_glance_zero_leaks_agent,
+        v13.s10c_agent_cond_evaluated,
+        v13.s10c_agent_cond_unsatisfied,
+        v13.s10d_comma_free_contrast_full_chain_local,
+        v13.s10d_comma_free_contrast_full_chain_agent,
     );
     println!("{}", "=".repeat(188));
     if let Ok(json) = serde_json::to_string_pretty(report) {
@@ -13064,9 +14407,13 @@ async fn run() -> Result<(), String> {
 
     let semantics_only = cli.is_semantics_audit_only();
     let multihop_only = cli.is_multihop_live_only();
+    let airp_only = cli.is_airp_multiturn_only();
     let remote_embed_cfg = cli.remote_embed_config();
 
-    let (provider_runtime, all_cases, tavern_context) = if semantics_only || multihop_only {
+    let (provider_runtime, all_cases, tavern_context) = if semantics_only
+        || multihop_only
+        || airp_only
+    {
         (None, Vec::new(), None)
     } else if cli.real_db {
         let host_paths = host_paths
@@ -13075,6 +14422,7 @@ async fn run() -> Result<(), String> {
         let runtime = IsolatedProviderRuntime::initialize(
             host_paths,
             &cli.model,
+            cli.model_explicit,
             cli.source.clone(),
             cli.needs_live_llm(),
             cli.real_local_embeddings,
@@ -13105,6 +14453,7 @@ async fn run() -> Result<(), String> {
         let runtime = IsolatedProviderRuntime::initialize(
             host_paths,
             &cli.model,
+            cli.model_explicit,
             cli.source.clone(),
             cli.needs_live_llm(),
             cli.real_local_embeddings,
@@ -13164,7 +14513,7 @@ async fn run() -> Result<(), String> {
     };
 
     let run_standard_cases =
-        !semantics_only && !multihop_only && !(cli.global_sweep || cli.multi_turn);
+        !semantics_only && !multihop_only && !airp_only && !(cli.global_sweep || cli.multi_turn);
     let selected_cases: Vec<EvalCase> = if run_standard_cases {
         let filtered: Vec<EvalCase> = match cli.case_filter.as_deref() {
             Some(filter) => {
@@ -13199,6 +14548,7 @@ async fn run() -> Result<(), String> {
             let runtime = IsolatedProviderRuntime::initialize(
                 host_paths,
                 &cli.model,
+                cli.model_explicit,
                 cli.source.clone(),
                 true,
                 cli.real_local_embeddings,
@@ -13216,7 +14566,7 @@ async fn run() -> Result<(), String> {
             Some(runtime)
         }
         None => {
-            if !semantics_only && !multihop_only {
+            if !semantics_only && !multihop_only && !airp_only {
                 println!(
                     "Offline dry-run mode (--dry-run --no-llm-compile --no-llm-plan): skipping live provider DB & API calls."
                 );
@@ -13233,6 +14583,8 @@ async fn run() -> Result<(), String> {
         "semantics-audit"
     } else if multihop_only {
         "multihop-live"
+    } else if airp_only {
+        "airp-multiturn"
     } else if cli.real_arknights_tavern {
         match (cli.global_sweep, cli.multi_turn) {
             (true, true) => "real-arknights-tavern+global-sweep+multi-turn",
@@ -13259,6 +14611,7 @@ async fn run() -> Result<(), String> {
     let mut multi_turn_reports: Option<Vec<MultiTurnSessionReport>> = None;
     let mut semantics_audit_report: Option<SemanticsAuditReport> = None;
     let mut multihop_live_report: Option<MultiHopLiveReport> = None;
+    let mut airp_multiturn_report: Option<airp_multiturn::AirpMultiTurnReport> = None;
 
     if run_standard_cases {
         println!(
@@ -13281,6 +14634,7 @@ async fn run() -> Result<(), String> {
                 provider_runtime.as_ref().map(|rt| SharedCompilerBackend {
                     world_compiler_repo: &rt.world_compiler_repo,
                     world_compiler_service: &rt.world_compiler_service,
+                    prompt_template_service: &rt.prompt_template_service,
                 })
             } else {
                 None
@@ -13292,7 +14646,7 @@ async fn run() -> Result<(), String> {
         }
 
         print_summary_table(&reports, cli.dry_run);
-    } else if !semantics_only && !multihop_only {
+    } else if !semantics_only && !multihop_only && !airp_only {
         let runtime = provider_runtime
             .as_ref()
             .expect("provider_runtime present when --real-arknights-tavern is enabled");
@@ -13392,9 +14746,48 @@ async fn run() -> Result<(), String> {
         let llm_client_arc_ref = provider_runtime
             .as_ref()
             .and_then(|rt| rt.llm_client.as_ref());
-        let multihop = run_multihop_live(&cli, source_mode, llm_client_arc_ref).await?;
+        let remote_embed_override = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.remote_embed_override.clone());
+        let remote_embed_label = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.remote_embed_label.as_deref());
+        let multihop = run_multihop_live(
+            &cli,
+            source_mode,
+            llm_client_arc_ref,
+            remote_embed_override,
+            remote_embed_label,
+        )
+        .await?;
         print_multihop_live_report(&multihop);
         multihop_live_report = Some(multihop);
+    }
+
+    if cli.airp_multiturn {
+        let source_mode = provider_runtime
+            .as_ref()
+            .map(|rt| rt.resolved_source_label.as_str())
+            .unwrap_or("offline-dry-run");
+        let llm_client_arc_ref = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.llm_client.as_ref());
+        let remote_embed_override = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.remote_embed_override.clone());
+        let remote_embed_label = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.remote_embed_label.as_deref());
+        let report = airp_multiturn::run_airp_multiturn_suite(
+            &cli,
+            source_mode,
+            llm_client_arc_ref,
+            remote_embed_override,
+            remote_embed_label,
+        )
+        .await?;
+        airp_multiturn::print_airp_multiturn_report(&report);
+        airp_multiturn_report = Some(report);
     }
 
     if cli.semantics_audit {
@@ -13430,6 +14823,7 @@ async fn run() -> Result<(), String> {
             multi_turn_enabled: cli.multi_turn,
             semantics_audit_enabled: cli.semantics_audit,
             multihop_live_enabled: cli.multihop_live,
+            airp_multiturn_enabled: cli.airp_multiturn,
             real_local_embeddings: cli.real_local_embeddings,
             sample_seed: cli.sample_seed,
             use_llm_compile: cli.use_llm_compile(),
@@ -13443,6 +14837,7 @@ async fn run() -> Result<(), String> {
             multi_turn_sessions: multi_turn_reports,
             semantics_audit: semantics_audit_report.clone(),
             multihop_live: multihop_live_report.clone(),
+            airp_multiturn: airp_multiturn_report.clone(),
         };
         let json = serde_json::to_string_pretty(&full_report)
             .map_err(|err| format!("Failed to serialize JSON report: {err}"))?;
@@ -13461,6 +14856,16 @@ async fn run() -> Result<(), String> {
         return Err(format!(
             "semantics audit failed ({}/{} passed)",
             audit.passed_count, audit.total_count
+        ));
+    }
+
+    if cli.strict
+        && let Some(ref airp) = airp_multiturn_report
+        && !airp.all_passed
+    {
+        return Err(format!(
+            "airp-multiturn suite failed in --strict mode ({}/{} passed)",
+            airp.scenarios_passed, airp.scenarios_total
         ));
     }
 
@@ -14703,6 +16108,7 @@ mod tests {
             multi_turn_enabled: false,
             semantics_audit_enabled: false,
             multihop_live_enabled: false,
+            airp_multiturn_enabled: false,
             real_local_embeddings: false,
             sample_seed: DEFAULT_SAMPLE_SEED,
             use_llm_compile: false,
@@ -14716,6 +16122,7 @@ mod tests {
             multi_turn_sessions: None,
             semantics_audit: None,
             multihop_live: None,
+            airp_multiturn: None,
         };
         let tavern_json = serde_json::to_value(&tavern_report).expect("serialize tavern report");
         let manifest_json = tavern_json
@@ -15869,7 +17276,7 @@ mod tests {
 
     #[test]
     fn semantics_audit_passes_all_native_semantic_budget_and_cache_checks() {
-        // `run_semantics_audit` aggregates 22 async checks in one debug-mode state machine whose
+        // `run_semantics_audit` aggregates 23 async checks in one debug-mode state machine whose
         // unoptimized stack frame exceeds Rust's default 2 MiB test thread stack.
         let report = thread::Builder::new()
             .name("semantics-audit-test".to_string())
@@ -15885,7 +17292,7 @@ mod tests {
             .join()
             .expect("semantics-audit test thread panicked")
             .expect("self-contained semantics audit must succeed");
-        assert_eq!(report.total_count, 22);
+        assert_eq!(report.total_count, 23);
         let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -15912,14 +17319,15 @@ mod tests {
                 "v12_polarity_negation_obsolete_and_conditional_gate",
                 "v12_mega_entry_15_unit_isolation_and_unit_to_unit_precision",
                 "v12_shared_global_character_switch_multi_scope_cache",
+                "v13_runtime_condition_evaluator_and_comma_free_contrast",
             ]
         );
         assert!(
             report.all_passed,
-            "all 22 semantics audit checks must pass: {:?}",
+            "all 23 semantics audit checks must pass: {:?}",
             report.checks
         );
-        assert_eq!(report.passed_count, 22);
+        assert_eq!(report.passed_count, 23);
     }
 
     #[tokio::test]
@@ -16456,6 +17864,10 @@ mod tests {
                 agent_skip_reason: None,
                 agent_zero_hit_rescue: false,
                 agent_budget_capped: false,
+                conditional_edges_evaluated: 0,
+                conditional_edges_satisfied: 0,
+                conditional_edges_unsatisfied: 0,
+                conditional_edges_unknown: 0,
                 brief_tokens: 100,
                 agent_prompt_tokens: 100,
                 agent_completion_tokens: 20,
@@ -16581,7 +17993,13 @@ mod tests {
                     .enable_all()
                     .build()
                     .expect("build current-thread tokio runtime")
-                    .block_on(Box::pin(run_multihop_live(&cli, "offline-dry-run", None)))
+                    .block_on(Box::pin(run_multihop_live(
+                        &cli,
+                        "offline-dry-run",
+                        None,
+                        None,
+                        None,
+                    )))
             })
             .expect("spawn s7 dry-run test thread")
             .join()
@@ -16589,7 +18007,7 @@ mod tests {
             .expect("fair 3-way chat-path multihop-live dry-run succeeds");
         assert!(report.all_modes_via_context_compiler_service);
         assert_eq!(report.embedding_mode, "simulated_keyword_embedder");
-        assert_eq!(report.scenarios.len(), 13);
+        assert_eq!(report.scenarios.len(), 17);
         let scenario_ids: Vec<&str> = report.scenarios.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             scenario_ids,
@@ -16607,6 +18025,10 @@ mod tests {
                 "S8b_ObsoleteRule",
                 "S9a_MegaEntrySilverDaggerIsolation",
                 "S9b_MegaEntryCrimsonSwordPrecision",
+                "S10a_FullMoonUnsatisfied",
+                "S10b_FullMoonSatisfied",
+                "S10c_DistantGlanceNotTriggered",
+                "S10d_CommaFreeContrastRecall",
             ]
         );
         assert!(report.warm_unit_vectors_expected > 0);
@@ -16683,6 +18105,50 @@ mod tests {
             report
                 .v12_adversarial_scenarios
                 .s9b_mega_precision_exact_agent
+        );
+        assert!(
+            report
+                .v13_conditional_scenarios
+                .s10a_full_moon_unsatisfied_zero_leaks_local
+        );
+        assert!(
+            report
+                .v13_conditional_scenarios
+                .s10a_full_moon_unsatisfied_zero_leaks_agent
+        );
+        assert!(
+            report
+                .v13_conditional_scenarios
+                .s10c_distant_glance_zero_leaks_local
+        );
+        assert!(
+            report
+                .v13_conditional_scenarios
+                .s10c_distant_glance_zero_leaks_agent
+        );
+        assert!(
+            report
+                .v13_conditional_scenarios
+                .s10d_comma_free_contrast_full_chain_local
+        );
+        assert!(
+            report
+                .v13_conditional_scenarios
+                .s10d_comma_free_contrast_full_chain_agent
+        );
+        // Verify telemetry parser also extracts V13 conditional evaluation & bg_llm_compile fields cleanly.
+        let v13_summary = vec![
+            "world_compiler: mode=CompilerLlm llm=true brief_tokens=220 agent_steps=1 agent_tools=0 agent_discovered=3 agent_skipped_sufficient=false agent_zero_hit_rescue=false agent_budget_capped=false agent_prompt_tok=180 agent_completion_tok=45 llm_ms=12 offline_llm_compile=true cond_eval=2 cond_sat=1 cond_unsat=1 cond_unk=0 bg_vec_sync=[] bg_llm_compile=[book_a,book_b]".to_string(),
+        ];
+        let v13_tel = parse_world_compiler_diag_telemetry(&v13_summary);
+        assert!(v13_tel.compiler_line_found);
+        assert_eq!(v13_tel.conditional_edges_evaluated, 2);
+        assert_eq!(v13_tel.conditional_edges_satisfied, 1);
+        assert_eq!(v13_tel.conditional_edges_unsatisfied, 1);
+        assert_eq!(v13_tel.conditional_edges_unknown, 0);
+        assert_eq!(
+            v13_tel.bg_llm_compile_books,
+            vec!["book_a".to_string(), "book_b".to_string()]
         );
         // Verify telemetry parser does not misclassify `agent_timeout_ms=12000` on the summary line
         // as a timeout skip reason.
@@ -16954,5 +18420,419 @@ mod tests {
             sim_dist > sim_rank33 && sim_rank33 >= 0.65 && sim_unrel < 0.20,
             "expected sim_dist({sim_dist}) > sim_rank33({sim_rank33}) >= 0.65 and sim_unrel({sim_unrel}) < 0.20"
         );
+    }
+
+    #[tokio::test]
+    async fn real_single_case_evaluates_constant_dynamic_ejs_with_isolated_readonly_session_and_rollback()
+     {
+        let harness = build_semantics_audit_harness(false, None).expect("build isolated harness");
+        let prompt_template_service = build_isolated_prompt_template_service(
+            harness._temp_dir.path(),
+            harness.world_info_repo.clone(),
+        )
+        .expect("build isolated PromptTemplateService");
+        let shared_backend = || SharedCompilerBackend {
+            world_compiler_repo: &harness.world_compiler_repo,
+            world_compiler_service: &harness.world_compiler_service,
+            prompt_template_service: &prompt_template_service,
+        };
+
+        let book = "白银之城_ejs_regression";
+        let mut constant_uid22 = make_audit_entry(
+            book,
+            22,
+            "常驻动态状态栏",
+            &[],
+            "<% if (getvar('fabricated_flag')) { %>FABRICATED_BRANCH_FORBIDDEN<% } else { %>白银之城常驻状态：雾都钟声已响（UID22_DYNAMIC_EJS_OK）<% } %>",
+        );
+        constant_uid22.constant = true;
+        let entries = vec![constant_uid22];
+        harness
+            .world_info_repo
+            .replace_book_entries(book, entries.clone(), WorldBookReplaceMode::Upsert)
+            .await
+            .expect("seed isolated book");
+
+        let case = EvalCase {
+            id: "real_ejs_uid22_regression",
+            title: "Real-DB constant dynamic EJS UID22 evaluation",
+            suite: "real_db",
+            description: "Verifies real-mode run_single_case evaluates constant dynamic EJS without fabricating vars or leaking raw source.",
+            books: vec![(WorldBookScope::Character, book.to_string(), entries)],
+            character_name: "白银守夜人".to_string(),
+            character_persona: "白银之城的守夜人档案。".to_string(),
+            chat_history: Vec::new(),
+            user_input: "我抬头望向雾都钟楼。".to_string(),
+            required_facts: vec!["UID22_DYNAMIC_EJS_OK"],
+            forbidden_leaks: vec!["FABRICATED_BRANCH_FORBIDDEN"],
+            needs_verbatim_detail: false,
+        };
+
+        // 1. Real-DB single-case path evaluates constant UID22 via isolated read-only QuickJS
+        //    TemplateSession without fabricating variables or leaking raw `<% ... %>` source.
+        let cli_real =
+            CliArgs::parse_from(["--real-db", "--dry-run", "--no-llm-plan"]).expect("cli real");
+        let report_real = run_single_case(
+            &case,
+            DEFAULT_EVAL_USER_NAME,
+            &cli_real,
+            None,
+            Some(shared_backend()),
+        )
+        .await
+        .expect("real-mode run_single_case succeeds");
+        assert!(
+            report_real
+                .plan_a
+                .scene_brief
+                .contains("UID22_DYNAMIC_EJS_OK"),
+            "real-mode run_single_case must evaluate constant dynamic EJS UID22:\n{}",
+            report_real.plan_a.scene_brief
+        );
+        assert!(
+            !report_real
+                .plan_a
+                .scene_brief
+                .contains("FABRICATED_BRANCH_FORBIDDEN")
+                && !report_real.plan_a.scene_brief.contains("<%"),
+            "real-mode scene_brief must not fabricate vars or leak raw source:\n{}",
+            report_real.plan_a.scene_brief
+        );
+
+        // 2. Non-real synthetic path (`None`) preserves existing no-evaluator behavior.
+        let cli_synth = CliArgs::parse_from(["--dry-run", "--no-llm-plan"]).expect("cli synth");
+        let report_synth = run_single_case(&case, DEFAULT_EVAL_USER_NAME, &cli_synth, None, None)
+            .await
+            .expect("non-real run_single_case succeeds");
+        assert!(
+            !report_synth
+                .plan_a
+                .scene_brief
+                .contains("UID22_DYNAMIC_EJS_OK")
+                && !report_synth.plan_a.scene_brief.contains("<%"),
+            "non-real mode must keep no-evaluator guard:\n{}",
+            report_synth.plan_a.scene_brief
+        );
+
+        // 3. `supports_dynamic_ejs() == false` blocks dynamic EJS without leaking `<%`.
+        let disabled_session = prompt_template_service
+            .begin_session_with_headers(
+                TemplateSessionInit {
+                    evaluate_ejs: false,
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    active_world_books: vec![book.to_string()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("begin disabled session");
+        let disabled_eval = TemplateSessionRuntimeEvaluator::new(&disabled_session);
+        assert!(!disabled_eval.supports_dynamic_ejs());
+        let planned_disabled = harness
+            .world_compiler_service
+            .plan_world_context_with_evaluator(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                    user_input: case.user_input.clone(),
+                    token_budget: 4000,
+                    use_llm_reconstructor: false,
+                    ..Default::default()
+                },
+                None,
+                Some(&disabled_eval),
+            )
+            .await
+            .expect("disabled evaluator plan succeeds");
+        assert!(
+            !planned_disabled.brief.text.contains("UID22_DYNAMIC_EJS_OK")
+                && !planned_disabled.brief.text.contains("<%"),
+            "supports_dynamic_ejs() == false must block dynamic EJS:\n{}",
+            planned_disabled.brief.text
+        );
+
+        // 4. Transactional checkpoint rollback across transaction rollback, empty output, and
+        //    per-entry runtime errors, plus fail-fast propagation on a broken-EJS case.
+        let tx_session = begin_eval_readonly_template_session(
+            prompt_template_service.as_ref(),
+            &[book.to_string()],
+            &case,
+            DEFAULT_EVAL_USER_NAME,
+        )
+        .await
+        .expect("begin readonly tx session");
+        assert_eq!(tx_session.mode(), TemplateEvalMode::ReadOnlyPreview);
+        let tx_eval = TemplateSessionRuntimeEvaluator::new(&tx_session);
+        assert!(tx_eval.supports_dynamic_ejs());
+
+        let probe_entry = make_audit_entry(
+            book,
+            90,
+            "probe",
+            &[],
+            "<% const v = getvar('tx_probe'); %>VAL=<%= v ?? 'NONE' %>",
+        );
+        let tx_cp = tx_eval.begin_transaction();
+        let mutate_entry = make_audit_entry(
+            book,
+            91,
+            "mutate",
+            &[],
+            "<% setvar('tx_probe', 'DIRTY'); %>MUTATED",
+        );
+        assert_eq!(
+            tx_eval.evaluate_entry(&mutate_entry).await.unwrap().trim(),
+            "MUTATED"
+        );
+        assert_eq!(
+            tx_eval.evaluate_entry(&probe_entry).await.unwrap().trim(),
+            "VAL=DIRTY"
+        );
+        tx_eval.rollback_transaction(tx_cp);
+        assert_eq!(
+            tx_eval.evaluate_entry(&probe_entry).await.unwrap().trim(),
+            "VAL=NONE"
+        );
+
+        let empty_side_effect = make_audit_entry(
+            book,
+            92,
+            "empty_side_effect",
+            &[],
+            "<% setvar('tx_probe', 'EMPTY_LEAK'); %>   ",
+        );
+        assert!(
+            tx_eval
+                .evaluate_entry(&empty_side_effect)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            tx_eval.evaluate_entry(&probe_entry).await.unwrap().trim(),
+            "VAL=NONE"
+        );
+
+        let err_side_effect = make_audit_entry(
+            book,
+            93,
+            "err_side_effect",
+            &[],
+            "<% setvar('tx_probe', 'ERR_LEAK'); throw new Error('broken_ejs'); %>",
+        );
+        assert!(tx_eval.evaluate_entry(&err_side_effect).await.is_err());
+        assert_eq!(
+            tx_eval.evaluate_entry(&probe_entry).await.unwrap().trim(),
+            "VAL=NONE"
+        );
+
+        let broken_book = "白银之城_ejs_broken_fail_fast";
+        let mut broken_uid23 = make_audit_entry(
+            broken_book,
+            23,
+            "损坏动态条目",
+            &[],
+            "<% throw new Error('broken_ejs'); %>RAW_UNEVALUATED_LEAK",
+        );
+        broken_uid23.constant = true;
+        let broken_entries = vec![broken_uid23];
+        harness
+            .world_info_repo
+            .replace_book_entries(
+                broken_book,
+                broken_entries.clone(),
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .expect("seed broken book");
+        let broken_case = EvalCase {
+            id: "real_ejs_uid23_fail_fast",
+            books: vec![(
+                WorldBookScope::Character,
+                broken_book.to_string(),
+                broken_entries,
+            )],
+            ..case
+        };
+        let err = run_single_case(
+            &broken_case,
+            DEFAULT_EVAL_USER_NAME,
+            &cli_real,
+            None,
+            Some(shared_backend()),
+        )
+        .await
+        .expect_err("broken dynamic EJS must propagate error fail-fast");
+        assert!(
+            err.contains("broken_ejs"),
+            "expected broken_ejs error propagation, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn source_fts_recalls_compressed_middle_fact_and_blocks_cross_book_disabled_dynamic_stale()
+     {
+        struct SourceFtsSelectAgent {
+            target_unit_id: String,
+            saw_target_candidate: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl WorldCompilerLlmClient for SourceFtsSelectAgent {
+            async fn complete(
+                &self,
+                request: CompilerLlmRequest,
+            ) -> Result<CompilerLlmResponse, ApplicationError> {
+                if request.user_prompt.contains(&self.target_unit_id)
+                    && request.user_prompt.contains("赤岩矿谷")
+                {
+                    self.saw_target_candidate.store(true, Ordering::SeqCst);
+                }
+                let id = &self.target_unit_id;
+                Ok(CompilerLlmResponse {
+                    text: format!(
+                        r#"{{"action":"finish","related_sources":["{id}"],"selected_world_facts":["{id}"],"need_verbatim_spans":["{id}"]}}"#
+                    ),
+                    prompt_tokens: 240,
+                    completion_tokens: 45,
+                })
+            }
+        }
+
+        let harness = build_semantics_audit_harness(false, None).expect("isolated harness");
+        let (book, other_book) = ("synthetic_source_fts_book", "synthetic_source_fts_other");
+        let long_content = format!(
+            "## 基础档案\n苍穹铸造师，隶属北境商会的巡检队。\n## 人物履历\n{}\n当年在赤岩矿谷遭遇墨影困局时，她以星火爆竹震散画壁（SRC_RARE_ANSWER_7741），并带走玄霜秘钥，生日定在霜降初九。\n{}\n## 服装\n工作制服的袖口缝有仓库标志。{}（UNRELATED_SIBLING_9928）",
+            "北境工坊例行巡检与石料账目记录。".repeat(35),
+            "南岸商队常规物资核验与车马登记。".repeat(20),
+            "南港仓库盐铁盘点与船坞检修排期登记。".repeat(6),
+        );
+        let e101 = make_audit_entry(book, 101, "苍穹铸造师档案", &["苍穹铸造师"], &long_content);
+        let e102 = make_audit_entry(book, 102, "待禁用条目", &["待禁用条目"], "玄霜秘钥禁用前。");
+        let e103 = make_audit_entry(
+            book,
+            103,
+            "动态条件条目",
+            &["动态条件条目"],
+            "<% if (getvar('gate')) { %>玄霜秘钥动态密文<% } %>",
+        );
+        let e104 = make_audit_entry(book, 104, "待改写条目", &["待改写条目"], "玄霜秘钥旧版。");
+        let other = make_audit_entry(other_book, 201, "他书档案", &["他书档案"], "玄霜秘钥跨书。");
+
+        harness
+            .world_info_repo
+            .replace_book_entries(
+                book,
+                vec![e101.clone(), e102.clone(), e103.clone(), e104],
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .unwrap();
+        harness
+            .world_info_repo
+            .replace_book_entries(other_book, vec![other], WorldBookReplaceMode::Upsert)
+            .await
+            .unwrap();
+        harness
+            .world_compiler_service
+            .compile_books(
+                &[book.to_string(), other_book.to_string()],
+                &CompileBooksOptions {
+                    force_recompile: true,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let units_101 = harness
+            .world_compiler_repo
+            .list_compiled_units_for_entries(&[(book.to_string(), 101)])
+            .await
+            .unwrap();
+        assert!(
+            units_101.len() >= 2,
+            "entry 101 must split into sibling units"
+        );
+        let target = units_101
+            .into_iter()
+            .find(|u| e101.content[u.byte_start..u.byte_end].contains("SRC_RARE_ANSWER_7741"))
+            .expect("target unit covers raw-source answer");
+        assert!(
+            !target.compact_text.contains("赤岩矿谷")
+                && !target.compact_text.contains("SRC_RARE_ANSWER_7741")
+                && !target.compact_text.contains("玄霜秘钥")
+        );
+
+        // 1. Multi-clue query without entry key reaches Agent candidate and surfaces raw fact only.
+        let agent = SourceFtsSelectAgent {
+            target_unit_id: target.unit_id.clone(),
+            saw_target_candidate: std::sync::atomic::AtomicBool::new(false),
+        };
+        let planned = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                    user_input:
+                        "那位在赤岩矿谷用星火爆竹破开墨影困局、约定霜降初九的人靠什么脱困？"
+                            .to_string(),
+                    token_budget: 6000,
+                    use_llm_reconstructor: true,
+                    adaptive_retrieval_agent_enabled: true,
+                    agent_max_steps: 2,
+                    ..Default::default()
+                },
+                Some(&agent),
+            )
+            .await
+            .unwrap();
+        assert!(agent.saw_target_candidate.load(Ordering::SeqCst));
+        assert!(planned.brief.text.contains("SRC_RARE_ANSWER_7741"));
+        assert!(!planned.brief.text.contains("UNRELATED_SIBLING_9928"));
+
+        // 2. Direct storage search_source_units_fts blocks cross-book, disabled, dynamic, and stale
+        //    sha256 without persisting the in-memory raw window or altering unit id/span.
+        let mut e102_disabled = e102;
+        e102_disabled.disabled = true;
+        let e104_stale = make_audit_entry(
+            book,
+            104,
+            "待改写条目",
+            &["待改写条目"],
+            "玄霜秘钥改写后哈希失效。",
+        );
+        harness
+            .world_info_repo
+            .replace_book_entries(
+                book,
+                vec![e101, e102_disabled, e103, e104_stale],
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .unwrap();
+
+        let hits = harness
+            .world_compiler_repo
+            .search_source_units_fts(&["玄霜秘钥".to_string()], &[book.to_string()], 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].unit.unit_id, target.unit_id);
+        assert!(hits[0].rank > 0.0 && hits[0].rank <= 1.0);
+        assert_eq!(
+            (hits[0].unit.byte_start, hits[0].unit.byte_end),
+            (target.byte_start, target.byte_end)
+        );
+        assert!(hits[0].unit.compact_text.contains("玄霜秘钥"));
+        let persisted = harness
+            .world_compiler_repo
+            .get_compiled_unit(&target.unit_id)
+            .await
+            .unwrap()
+            .expect("persisted target unit");
+        assert_eq!(persisted.compact_text, target.compact_text);
     }
 }
