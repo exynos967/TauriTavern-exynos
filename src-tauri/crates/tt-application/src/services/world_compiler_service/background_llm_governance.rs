@@ -754,17 +754,97 @@ impl BackgroundRunGovernance {
         (failures, quarantined, backoff_ms)
     }
 
-    pub(super) fn record_budget_deferred_batch(&self) {
+    pub(super) fn record_budget_deferred_entries_and_batches(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
         let mut inner = self
             .state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.total_deferred_budget_batches = inner.total_deferred_budget_batches.saturating_add(1);
+        inner.total_deferred_budget_entries =
+            inner.total_deferred_budget_entries.saturating_add(count);
+        inner.total_deferred_budget_batches =
+            inner.total_deferred_budget_batches.saturating_add(count);
     }
 
-    pub(super) fn record_budget_deferred_entry(&self) {
-        self.state.record_deferred_budget_entries(1);
+    /// Returns `true` if the bounded succeeded-batch reuse cache currently holds any partial
+    /// batches for `entry_key` (fast O(1) bailout when the cache is empty).
+    pub(super) fn has_cached_batches_for_entry(&self, entry_key: &BackgroundEntryKey) -> bool {
+        let inner = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.batch_cache.is_empty() {
+            return false;
+        }
+        inner.batch_cache.keys().any(|k| &k.entry_key == entry_key)
+    }
+
+    /// Cheap pre-flight check for whether this background run or rolling window has already
+    /// exhausted its call or minimum-token budget, so remaining already-fresh entries can
+    /// short-circuit without loading entry bodies, building LLM prompts, or flooding logs.
+    ///
+    /// Lock order is strictly `state.inner` -> `run_budget` (identical to `try_reserve_batch_call`).
+    pub(super) fn check_call_cap_exhausted(
+        &self,
+        min_required_tokens: usize,
+    ) -> Option<BackgroundBudgetDeferral> {
+        let now_ms = self.state.now_ms();
+        let cfg = &self.state.config;
+        let min_needed = min_required_tokens.max(1);
+
+        let mut inner = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.prune_window(now_ms, cfg.window_ms);
+
+        let run = self
+            .run_budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let run_calls_used = run.calls_committed.saturating_add(run.calls_reserved);
+        if run_calls_used.saturating_add(1) > cfg.max_calls_per_run {
+            return Some(BackgroundBudgetDeferral::RunCalls {
+                used: run_calls_used,
+                limit: cfg.max_calls_per_run,
+            });
+        }
+        let run_tokens_used = run.tokens_committed.saturating_add(run.tokens_reserved);
+        if run_tokens_used.saturating_add(min_needed) > cfg.max_tokens_per_run {
+            return Some(BackgroundBudgetDeferral::RunTokens {
+                used: run_tokens_used,
+                needed: min_needed,
+                limit: cfg.max_tokens_per_run,
+            });
+        }
+
+        let window_calls_used = inner
+            .window_calls_committed
+            .saturating_add(inner.window_calls_reserved);
+        if window_calls_used.saturating_add(1) > cfg.max_calls_per_window {
+            return Some(BackgroundBudgetDeferral::WindowCalls {
+                used: window_calls_used,
+                limit: cfg.max_calls_per_window,
+            });
+        }
+        let window_tokens_used = inner
+            .window_tokens_committed
+            .saturating_add(inner.window_tokens_reserved);
+        if window_tokens_used.saturating_add(min_needed) > cfg.max_tokens_per_window {
+            return Some(BackgroundBudgetDeferral::WindowTokens {
+                used: window_tokens_used,
+                needed: min_needed,
+                limit: cfg.max_tokens_per_window,
+            });
+        }
+
+        None
     }
 
     /// Atomically reserves one batch call and worst-case outbound token headroom

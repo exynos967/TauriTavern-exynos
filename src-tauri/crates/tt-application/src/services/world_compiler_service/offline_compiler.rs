@@ -46,8 +46,8 @@ use tt_ports::repositories::world_compiler_repository::{
 use tt_ports::repositories::world_info_repository::WorldEntryHeader;
 
 use super::background_llm_governance::{
-    BackgroundEntryGate, BackgroundEntryKey, BackgroundRunGovernance, BatchSuccessCacheKey,
-    compute_batch_request_sha256,
+    BackgroundBudgetDeferral, BackgroundEntryGate, BackgroundEntryKey, BackgroundRunGovernance,
+    BatchSuccessCacheKey, compute_batch_request_sha256,
 };
 use super::llm_client::{
     CompilerLlmRequest, WorldCompilerLlmClient, sanitize_error_for_log, sanitize_text_for_log,
@@ -408,6 +408,8 @@ struct LlmSemanticExtras {
     dependencies: Vec<LlmExtractedDependency>,
 }
 
+const MAX_BG_BUDGET_DEFERRED_DIAG_SAMPLES: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackgroundEntryCompileOutcome {
     Succeeded,
@@ -415,22 +417,44 @@ enum BackgroundEntryCompileOutcome {
     BudgetDeferred,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderFreshness {
+    Fresh,
+    NeedsCompile,
+    BudgetDeferred(BackgroundBudgetDeferral),
+}
+
+struct PlannedCompileEntry {
+    entry: WorldEntry,
+    local_bundle: CompiledEntryBundle,
+    eligible_for_llm: bool,
+    /// `true` strictly when `is_entry_ir_fresh` verified that persisted SQLite IR (including
+    /// units, exclusive groups, sensory propagation, and direct-lore slots) is already current
+    /// and the SOLE reason this entry entered `to_compile` is an optional LLM semantic upgrade.
+    upgrade_only: bool,
+}
+
 struct CompiledWorkItem {
     entry: Option<WorldEntry>,
     bundle: CompiledEntryBundle,
     llm_semantic_extras: LlmSemanticExtras,
     used_llm: bool,
+    /// `true` when at least one LLM batch (live or replayed from batch cache) modified `bundle`.
+    applied_any_enrichment: bool,
+    upgrade_only: bool,
     prompt_tokens: usize,
     completion_tokens: usize,
     diagnostics: Vec<String>,
     governance_outcome: Option<(BackgroundEntryKey, BackgroundEntryCompileOutcome)>,
+    budget_deferral_detail: Option<String>,
+    budget_deferral_reason: Option<String>,
 }
 
 struct BookCompilePlan {
     live_entries: Vec<(i64, String)>,
     cached_bundles: Vec<CompiledEntryBundle>,
     loaded_cached_entries: HashMap<i64, WorldEntry>,
-    to_compile: Vec<(WorldEntry, CompiledEntryBundle, bool)>,
+    to_compile: Vec<PlannedCompileEntry>,
     skipped_cached: usize,
     has_existing_units: bool,
 }
@@ -776,22 +800,38 @@ impl WorldCompilerService {
             let mut unchanged_headers = Vec::<&WorldEntryHeader>::with_capacity(headers.len());
             let mut dirty_headers = Vec::<&WorldEntryHeader>::new();
             let mut live_header_uids = HashSet::<i64>::with_capacity(headers.len());
+            let mut header_deferred_uids = HashSet::<i64>::new();
+            let mut header_budget_deferral_reason: Option<String> = None;
 
             for header in &headers {
                 live_header_uids.insert(header.uid);
                 let is_forced = book_forced_uids.is_some_and(|set| set.contains(&header.uid));
-                if !is_forced
-                    && is_header_fresh_with_governance(
-                        header,
-                        &existing_by_uid,
-                        options,
-                        llm.is_some(),
-                        background_governance.as_ref(),
-                    )
-                {
-                    unchanged_headers.push(header);
-                } else {
+                if is_forced {
                     dirty_headers.push(header);
+                    continue;
+                }
+                match classify_header_freshness_with_governance(
+                    header,
+                    &existing_by_uid,
+                    options,
+                    llm.is_some(),
+                    background_governance.as_ref(),
+                ) {
+                    HeaderFreshness::Fresh => unchanged_headers.push(header),
+                    HeaderFreshness::NeedsCompile => dirty_headers.push(header),
+                    HeaderFreshness::BudgetDeferred(deferral) => {
+                        // Entry already has up-to-date local IR in SQLite and the background
+                        // run/window budget cannot issue another LLM call: treat as clean so
+                        // subsequent large books take the zero-IO Warm No-Op fast path.
+                        // Deferred counts & summary diagnostics are settled once per book below
+                        // (either on Warm No-Op return or merged with task outcomes) to prevent
+                        // double-counting if incremental planning falls back to full-book compile.
+                        unchanged_headers.push(header);
+                        header_deferred_uids.insert(header.uid);
+                        if header_budget_deferral_reason.is_none() {
+                            header_budget_deferral_reason = Some(deferral.safe_reason());
+                        }
+                    }
                 }
             }
 
@@ -843,6 +883,18 @@ impl WorldCompilerService {
                         report.unit_vectors_synced += synced;
                     }
                 }
+                if !header_deferred_uids.is_empty()
+                    && let Some(gov) = background_governance.as_ref()
+                {
+                    let deferred_count = header_deferred_uids.len();
+                    gov.record_budget_deferred_entries_and_batches(deferred_count);
+                    report.diagnostics.push(format!(
+                        "offline_compiler bg_budget_deferred_summary [book={book_name} total_deferred={deferred_count} reason={}]",
+                        header_budget_deferral_reason
+                            .as_deref()
+                            .unwrap_or("budget_cap")
+                    ));
+                }
                 let skipped_count = headers.len();
                 let book_is_sensory_pack =
                     existing_manifest.is_some_and(|m| m.book_role == "sensory_craft_pack");
@@ -861,6 +913,7 @@ impl WorldCompilerService {
 
             // Stage 3: Incremental entry-level path vs. full-book cold/fallback path.
             let mut preloaded_units: Option<(HashMap<i64, Vec<CompiledUnit>>, bool)> = None;
+            let mut used_full_book_plan = false;
 
             let plan = if headers.is_empty() {
                 // Live empty book (e.g. all entries deleted or manifest revision drifted).
@@ -901,6 +954,7 @@ impl WorldCompilerService {
                 match incremental_plan {
                     Some(plan) => plan,
                     None => {
+                        used_full_book_plan = true;
                         self.build_full_book_plan(
                             book_name,
                             &book_slice,
@@ -917,6 +971,12 @@ impl WorldCompilerService {
                     }
                 }
             };
+            if used_full_book_plan {
+                // Full-book planning re-classified every live entry from scratch, so any
+                // preliminary header-stage deferrals will be settled authoritatively from task
+                // outcomes below without double-counting.
+                header_deferred_uids.clear();
+            }
 
             report.entries_skipped_cached += plan.skipped_cached;
             let BookCompilePlan {
@@ -932,7 +992,13 @@ impl WorldCompilerService {
             // All LLM network calls complete strictly outside any storage transaction.
             let semaphore = Arc::new(Semaphore::new(concurrency));
             let mut tasks = Vec::with_capacity(to_compile.len());
-            for (entry, local_bundle, eligible_for_llm) in to_compile {
+            for PlannedCompileEntry {
+                entry,
+                local_bundle,
+                eligible_for_llm,
+                upgrade_only,
+            } in to_compile
+            {
                 let sem = Arc::clone(&semaphore);
                 let run_gov = background_governance.clone();
                 tasks.push(async move {
@@ -942,10 +1008,14 @@ impl WorldCompilerService {
                             bundle: local_bundle,
                             llm_semantic_extras: LlmSemanticExtras::default(),
                             used_llm: false,
+                            applied_any_enrichment: false,
+                            upgrade_only,
                             prompt_tokens: 0,
                             completion_tokens: 0,
                             diagnostics: Vec::new(),
                             governance_outcome: None,
+                            budget_deferral_detail: None,
+                            budget_deferral_reason: None,
                         };
                     }
                     let Some(client) = llm else {
@@ -954,10 +1024,14 @@ impl WorldCompilerService {
                             bundle: local_bundle,
                             llm_semantic_extras: LlmSemanticExtras::default(),
                             used_llm: false,
+                            applied_any_enrichment: false,
+                            upgrade_only,
                             prompt_tokens: 0,
                             completion_tokens: 0,
                             diagnostics: Vec::new(),
                             governance_outcome: None,
+                            budget_deferral_detail: None,
+                            budget_deferral_reason: None,
                         };
                     };
                     if let Some(gov) = run_gov.as_ref() {
@@ -970,17 +1044,26 @@ impl WorldCompilerService {
                                 bundle: local_bundle,
                                 llm_semantic_extras: LlmSemanticExtras::default(),
                                 used_llm: false,
+                                applied_any_enrichment: false,
+                                upgrade_only,
                                 prompt_tokens: 0,
                                 completion_tokens: 0,
                                 diagnostics: Vec::new(),
                                 governance_outcome: None,
+                                budget_deferral_detail: None,
+                                budget_deferral_reason: None,
                             };
                         }
                     }
                     let _permit = sem.acquire_owned().await.ok();
-                    let mut item =
-                        enrich_bundle_with_llm(&entry, local_bundle, client, run_gov.as_ref())
-                            .await;
+                    let mut item = enrich_bundle_with_llm(
+                        &entry,
+                        local_bundle,
+                        client,
+                        run_gov.as_ref(),
+                        upgrade_only,
+                    )
+                    .await;
                     item.entry = Some(entry);
                     item
                 });
@@ -990,14 +1073,18 @@ impl WorldCompilerService {
 
             let mut newly_compiled_bundles =
                 Vec::<CompiledEntryBundle>::with_capacity(work_results.len());
+            let mut unchanged_deferred_bundles = Vec::<CompiledEntryBundle>::new();
             let mut prefetched_entries = HashMap::<i64, WorldEntry>::new();
             let mut recompiled_uids = HashSet::<i64>::with_capacity(work_results.len());
             let mut llm_extras_by_uid = HashMap::<i64, LlmSemanticExtras>::new();
             let mut succeeded_governance_keys = Vec::<BackgroundEntryKey>::new();
             let mut manual_upgraded_uids = Vec::<i64>::new();
+            let mut task_deferred_uids = HashSet::<i64>::new();
+            let mut deferred_diag_samples = Vec::<String>::new();
+            let mut first_task_deferral_reason: Option<String> = None;
             for item in work_results {
                 let uid = item.bundle.entry.uid;
-                recompiled_uids.insert(uid);
+                header_deferred_uids.remove(&uid);
                 if let Some(entry) = item.entry {
                     prefetched_entries.insert(entry.uid, entry);
                 }
@@ -1007,9 +1094,20 @@ impl WorldCompilerService {
                     llm_extras_by_uid.insert(uid, item.llm_semantic_extras);
                 }
                 report.diagnostics.extend(item.diagnostics);
+                if let Some(detail) = item.budget_deferral_detail
+                    && deferred_diag_samples.len() < MAX_BG_BUDGET_DEFERRED_DIAG_SAMPLES
+                {
+                    deferred_diag_samples.push(detail);
+                }
+                if first_task_deferral_reason.is_none()
+                    && let Some(reason) = item.budget_deferral_reason
+                {
+                    first_task_deferral_reason = Some(reason);
+                }
                 report.llm_prompt_tokens += item.prompt_tokens;
                 report.llm_completion_tokens += item.completion_tokens;
 
+                let mut is_budget_deferred = false;
                 if let (Some(gov), Some((entry_key, outcome))) =
                     (background_governance.as_ref(), item.governance_outcome)
                 {
@@ -1026,22 +1124,59 @@ impl WorldCompilerService {
                             ));
                         }
                         BackgroundEntryCompileOutcome::BudgetDeferred => {
-                            gov.record_budget_deferred_entry();
+                            is_budget_deferred = true;
+                            task_deferred_uids.insert(uid);
                         }
                     }
                 } else if background_governance.is_none() && item.used_llm {
                     manual_upgraded_uids.push(uid);
                 }
 
-                if item.bundle.entry.audience != EntryAudience::Foreground {
-                    report.entries_filtered_non_foreground += 1;
-                } else if item.used_llm {
-                    report.entries_compiled_llm += 1;
-                } else {
-                    report.entries_compiled_local += 1;
-                }
+                // Only skip SQLite persistence when `classify_entry_into_plan` proved via full
+                // `is_entry_ir_fresh` that this was a pure LLM-upgrade task (`upgrade_only`) AND
+                // no batch (live or cached) mutated the bundle (`!applied_any_enrichment`).
+                // Entries with stale/propagated local IR or partial batch enrichment MUST persist.
+                let unchanged_deferred_local = is_budget_deferred
+                    && item.upgrade_only
+                    && !item.used_llm
+                    && !item.applied_any_enrichment;
 
-                newly_compiled_bundles.push(item.bundle);
+                if unchanged_deferred_local {
+                    report.entries_skipped_cached += 1;
+                    unchanged_deferred_bundles.push(item.bundle);
+                } else {
+                    recompiled_uids.insert(uid);
+                    if item.bundle.entry.audience != EntryAudience::Foreground {
+                        report.entries_filtered_non_foreground += 1;
+                    } else if item.used_llm {
+                        report.entries_compiled_llm += 1;
+                    } else {
+                        report.entries_compiled_local += 1;
+                    }
+                    newly_compiled_bundles.push(item.bundle);
+                }
+            }
+            let total_book_deferred = header_deferred_uids.len() + task_deferred_uids.len();
+            if total_book_deferred > 0
+                && let Some(gov) = background_governance.as_ref()
+            {
+                gov.record_budget_deferred_entries_and_batches(total_book_deferred);
+                let emitted_samples = deferred_diag_samples.len();
+                for detail in deferred_diag_samples {
+                    report
+                        .diagnostics
+                        .push(format!("offline_compiler bg_budget_deferred [{detail}]"));
+                }
+                if total_book_deferred > emitted_samples {
+                    let omitted = total_book_deferred.saturating_sub(emitted_samples);
+                    let reason = first_task_deferral_reason
+                        .as_deref()
+                        .or(header_budget_deferral_reason.as_deref())
+                        .unwrap_or("budget_cap");
+                    report.diagnostics.push(format!(
+                        "offline_compiler bg_budget_deferred_summary [book={book_name} total_deferred={total_book_deferred} omitted={omitted} reason={reason}]"
+                    ));
+                }
             }
 
             // Persist full per-entry IR losslessly (cross-entry skill deduplication runs
@@ -1052,11 +1187,14 @@ impl WorldCompilerService {
                 report.triples_produced += bundle.triples.len();
             }
 
-            // Build an accurate book manifest combining cached + newly compiled live bundles.
+            // Build an accurate book manifest combining cached + unchanged-deferred + newly compiled live bundles.
             let mut all_live_bundles = Vec::<CompiledEntryBundle>::with_capacity(
-                cached_bundles.len() + newly_compiled_bundles.len(),
+                cached_bundles.len()
+                    + unchanged_deferred_bundles.len()
+                    + newly_compiled_bundles.len(),
             );
             all_live_bundles.extend(cached_bundles);
+            all_live_bundles.extend(unchanged_deferred_bundles);
             all_live_bundles.extend(newly_compiled_bundles.iter().cloned());
 
             let live_sha_by_uid: HashMap<i64, &str> = live_entries
@@ -2219,8 +2357,7 @@ impl WorldCompilerService {
         let mut live_entries = Vec::<(i64, String)>::with_capacity(total_live);
         let mut cached_bundles = Vec::<CompiledEntryBundle>::with_capacity(unchanged_headers.len());
         let mut loaded_cached_entries = HashMap::<i64, WorldEntry>::new();
-        let mut to_compile =
-            Vec::<(WorldEntry, CompiledEntryBundle, bool)>::with_capacity(dirty_pairs.len());
+        let mut to_compile = Vec::<PlannedCompileEntry>::with_capacity(dirty_pairs.len());
         let mut skipped_cached = 0usize;
 
         for header in unchanged_headers {
@@ -2303,7 +2440,7 @@ impl WorldCompilerService {
         let mut live_entries = Vec::<(i64, String)>::with_capacity(entries.len());
         let mut cached_bundles = Vec::<CompiledEntryBundle>::new();
         let mut loaded_cached_entries = HashMap::<i64, WorldEntry>::new();
-        let mut to_compile = Vec::<(WorldEntry, CompiledEntryBundle, bool)>::new();
+        let mut to_compile = Vec::<PlannedCompileEntry>::new();
         let mut skipped_cached = 0usize;
 
         for (entry, local_bundle) in entries.into_iter().zip(local_bundles) {
@@ -6123,7 +6260,7 @@ fn classify_entry_into_plan(
     live_entries: &mut Vec<(i64, String)>,
     cached_bundles: &mut Vec<CompiledEntryBundle>,
     loaded_cached_entries: &mut HashMap<i64, WorldEntry>,
-    to_compile: &mut Vec<(WorldEntry, CompiledEntryBundle, bool)>,
+    to_compile: &mut Vec<PlannedCompileEntry>,
     skipped_cached: &mut usize,
 ) {
     let entry_sha = local_bundle.entry.content_sha256.clone();
@@ -6153,6 +6290,7 @@ fn classify_entry_into_plan(
         false
     };
 
+    let mut upgrade_only = false;
     if !is_forced && let Some(existing) = existing_by_uid.get(&entry.uid) {
         let existing_units_for_uid = existing_units_by_uid
             .get(&entry.uid)
@@ -6163,11 +6301,10 @@ fn classify_entry_into_plan(
             && !blocked_by_bg_gate
             && existing.compiler_mode == CompilerSourceMode::LocalHeuristic;
 
-        let is_fresh_cache = !options.force_recompile
-            && is_entry_ir_fresh(&entry, &local_bundle, existing, existing_units_for_uid)
-            && !needs_llm_upgrade;
+        let local_ir_fresh = !options.force_recompile
+            && is_entry_ir_fresh(&entry, &local_bundle, existing, existing_units_for_uid);
 
-        if is_fresh_cache {
+        if local_ir_fresh && !needs_llm_upgrade {
             *skipped_cached += 1;
             let units = existing_units_by_uid.remove(&entry.uid).unwrap_or_default();
             loaded_cached_entries.insert(entry.uid, entry);
@@ -6178,11 +6315,17 @@ fn classify_entry_into_plan(
             });
             return;
         }
+        upgrade_only = local_ir_fresh && needs_llm_upgrade;
     }
 
     let eligible_for_llm = raw_llm_eligible && !blocked_by_bg_gate;
 
-    to_compile.push((entry, local_bundle, eligible_for_llm));
+    to_compile.push(PlannedCompileEntry {
+        entry,
+        local_bundle,
+        eligible_for_llm,
+        upgrade_only,
+    });
 }
 
 /// Fast zero-body freshness check using `WorldEntryHeader` and v2 header-isomorphic compile
@@ -6192,20 +6335,16 @@ fn classify_entry_into_plan(
 /// fresh and whose ONLY reason to recompile is an automatic LLM upgrade is kept cached whenever
 /// its `(book, uid, content_fingerprint, model_route)` is currently in failure backoff or
 /// quarantined—preventing sibling-entry scheduling in the same book from bypassing isolation.
-fn is_header_fresh_with_governance(
+/// Returns `true` when a persisted `CompiledEntryRecord` is still fresh with respect to
+/// `header` using only header metadata (IR version, non-empty SHA-256, timestamp, and
+/// header-isomorphic compile fingerprint).
+pub(super) fn is_header_record_fresh(
     header: &WorldEntryHeader,
-    existing_by_uid: &HashMap<i64, CompiledEntryRecord>,
-    options: &CompileBooksOptions,
-    has_llm: bool,
-    background_governance: Option<&BackgroundRunGovernance>,
+    existing: &CompiledEntryRecord,
 ) -> bool {
-    if options.force_recompile || header.content_sha256.is_empty() {
+    if header.content_sha256.is_empty() {
         return false;
     }
-
-    let Some(existing) = existing_by_uid.get(&header.uid) else {
-        return false;
-    };
 
     if existing.ir_version != WORLD_IR_VERSION
         || existing.content_sha256 != header.content_sha256
@@ -6214,9 +6353,32 @@ fn is_header_fresh_with_governance(
         return false;
     }
 
-    if compute_entry_compile_fingerprint(&header.to_matcher_stub()) != existing.input_fingerprint {
-        return false;
+    compute_entry_compile_fingerprint(&header.to_matcher_stub()) == existing.input_fingerprint
+}
+
+fn fresh_local_entry_record<'a>(
+    header: &WorldEntryHeader,
+    existing_by_uid: &'a HashMap<i64, CompiledEntryRecord>,
+    options: &CompileBooksOptions,
+) -> Option<&'a CompiledEntryRecord> {
+    if options.force_recompile {
+        return None;
     }
+
+    let existing = existing_by_uid.get(&header.uid)?;
+    is_header_record_fresh(header, existing).then_some(existing)
+}
+
+fn classify_header_freshness_with_governance(
+    header: &WorldEntryHeader,
+    existing_by_uid: &HashMap<i64, CompiledEntryRecord>,
+    options: &CompileBooksOptions,
+    has_llm: bool,
+    background_governance: Option<&BackgroundRunGovernance>,
+) -> HeaderFreshness {
+    let Some(existing) = fresh_local_entry_record(header, existing_by_uid, options) else {
+        return HeaderFreshness::NeedsCompile;
+    };
 
     let needs_llm_upgrade = options.use_llm
         && has_llm
@@ -6231,13 +6393,18 @@ fn is_header_fresh_with_governance(
             let gate = gov.check_entry_gate(&key);
             if gate != BackgroundEntryGate::Allow {
                 gov.record_skipped_gate(&key, gate);
-                return true;
+                return HeaderFreshness::Fresh;
+            }
+            if !gov.has_cached_batches_for_entry(&key)
+                && let Some(deferral) = gov.check_call_cap_exhausted(LLM_BATCH_MAX_TOKENS as usize)
+            {
+                return HeaderFreshness::BudgetDeferred(deferral);
             }
         }
-        return false;
+        return HeaderFreshness::NeedsCompile;
     }
 
-    true
+    HeaderFreshness::Fresh
 }
 
 fn is_foreground_countable(record: &CompiledEntryRecord) -> bool {
@@ -6405,6 +6572,7 @@ async fn enrich_bundle_with_llm(
     mut bundle: CompiledEntryBundle,
     llm: &dyn WorldCompilerLlmClient,
     background_governance: Option<&BackgroundRunGovernance>,
+    upgrade_only: bool,
 ) -> CompiledWorkItem {
     let total_units = bundle.units.len();
     if total_units == 0 {
@@ -6413,20 +6581,54 @@ async fn enrich_bundle_with_llm(
             bundle,
             llm_semantic_extras: LlmSemanticExtras::default(),
             used_llm: false,
+            applied_any_enrichment: false,
+            upgrade_only,
             prompt_tokens: 0,
             completion_tokens: 0,
             diagnostics: Vec::new(),
             governance_outcome: None,
+            budget_deferral_detail: None,
+            budget_deferral_reason: None,
         };
     }
 
     let entry_key = background_governance.map(|gov| gov.entry_key_for_bundle(entry, &bundle));
     let total_batches = total_units.div_ceil(MAX_UNITS_PER_LLM_BATCH);
+
+    // Fast-path: if this background run/window has already exhausted its call or minimum-token
+    // budget and this entry has no cached partial batches to finish, short-circuit BEFORE
+    // constructing LLM prompts, hashing requests, or estimating prompt tokens.
+    if let (Some(gov), Some(ek)) = (background_governance, entry_key.as_ref())
+        && !gov.has_cached_batches_for_entry(ek)
+        && let Some(deferral) = gov.check_call_cap_exhausted(LLM_BATCH_MAX_TOKENS as usize)
+    {
+        let reason = deferral.safe_reason();
+        return CompiledWorkItem {
+            entry: None,
+            bundle,
+            llm_semantic_extras: LlmSemanticExtras::default(),
+            used_llm: false,
+            applied_any_enrichment: false,
+            upgrade_only,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            diagnostics: Vec::new(),
+            governance_outcome: Some((ek.clone(), BackgroundEntryCompileOutcome::BudgetDeferred)),
+            budget_deferral_detail: Some(format!(
+                "{}#{} batch=0/{total_batches} reason={reason}",
+                entry.book_name, entry.uid
+            )),
+            budget_deferral_reason: Some(reason),
+        };
+    }
+
     let mut total_prompt_tokens = 0usize;
     let mut total_completion_tokens = 0usize;
     let mut succeeded_batches = 0usize;
     let mut failed_batches = 0usize;
     let mut budget_deferred = false;
+    let mut budget_deferral_detail: Option<String> = None;
+    let mut budget_deferral_reason: Option<String> = None;
     let mut llm_semantic_extras = LlmSemanticExtras::default();
     let mut diagnostics = Vec::<String>::new();
 
@@ -6485,13 +6687,12 @@ async fn enrich_bundle_with_llm(
                 Ok(permit) => Some(permit),
                 Err(deferral) => {
                     budget_deferred = true;
-                    gov.record_budget_deferred_batch();
-                    diagnostics.push(format!(
-                        "offline_compiler bg_budget_deferred [{}#{} batch={batch_idx}/{total_batches} reason={} est_prompt_tokens={estimated_prompt_tokens}]",
-                        entry.book_name,
-                        entry.uid,
-                        deferral.safe_reason()
+                    let reason = deferral.safe_reason();
+                    budget_deferral_detail = Some(format!(
+                        "{}#{} batch={batch_idx}/{total_batches} reason={reason} est_prompt_tokens={estimated_prompt_tokens}",
+                        entry.book_name, entry.uid
                     ));
+                    budget_deferral_reason = Some(reason);
                     break;
                 }
             }
@@ -6629,10 +6830,14 @@ async fn enrich_bundle_with_llm(
         bundle,
         llm_semantic_extras,
         used_llm,
+        applied_any_enrichment: succeeded_batches > 0,
+        upgrade_only,
         prompt_tokens: total_prompt_tokens,
         completion_tokens: total_completion_tokens,
         diagnostics,
         governance_outcome,
+        budget_deferral_detail,
+        budget_deferral_reason,
     }
 }
 
@@ -8412,7 +8617,7 @@ fn is_entry_eligible_for_unit_vector(header: &WorldEntryHeader, rec: &CompiledEn
         && (header.content_sha256.is_empty() || rec.content_sha256 == header.content_sha256)
 }
 
-fn is_unit_eligible_for_unit_vector(
+pub(super) fn is_unit_eligible_for_unit_vector(
     unit: &CompiledUnit,
     header: &WorldEntryHeader,
     rec: &CompiledEntryRecord,
@@ -15148,5 +15353,764 @@ mod incremental_tests {
         assert_eq!(snap_fit.total_budget_tokens_charged, 3_428);
         assert!(snap_fit.total_budget_tokens_charged <= 4_500);
         assert!(!snap_fit.accounting_has_estimates);
+    }
+
+    #[tokio::test]
+    async fn background_llm_run_cap_short_circuits_subsequent_books_and_bounds_deferral_diagnostics()
+     {
+        use super::super::BackgroundLlmGovernanceConfig;
+        use std::sync::atomic::AtomicI64;
+
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let clock_ms = Arc::new(AtomicI64::new(15_000_000));
+        let clock_clone = Arc::clone(&clock_ms);
+
+        let book_a = "背景短路主书A";
+        let book_b = "背景短路大词典B";
+        let long_body = "古老档案详述各域法则、仪轨脉络、城邦谱系与器物工艺细节，用于确保条目长度超过后台语义升级阈值。".repeat(16);
+
+        let entries_a: Vec<WorldEntry> = (1..=10_i64)
+            .map(|uid| {
+                make_test_entry(
+                    book_a,
+                    uid,
+                    &format!("主书档案{uid}"),
+                    &[&format!("主书键{uid}")],
+                    &format!("{long_body} [A#{uid}]"),
+                    false,
+                )
+            })
+            .collect();
+        let entries_b: Vec<WorldEntry> = (1..=30_i64)
+            .map(|uid| {
+                make_test_entry(
+                    book_b,
+                    uid,
+                    &format!("词典条目{uid}"),
+                    &[&format!("词典键{uid}")],
+                    &format!("{long_body} [B#{uid}]"),
+                    false,
+                )
+            })
+            .collect();
+
+        wi_repo.put_book(book_a, 1, entries_a).await;
+        wi_repo.put_book(book_b, 1, entries_b).await;
+
+        let books = vec![book_a.to_string(), book_b.to_string()];
+
+        // Seed fresh LocalHeuristic IR for both books first.
+        let seed_service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+        seed_service
+            .compile_books(
+                &books,
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Reset I/O & write counters before the governed background run.
+        wi_repo.list_entries_calls.store(0, Ordering::SeqCst);
+        wi_repo.get_entries_by_keys_calls.store(0, Ordering::SeqCst);
+        compiler_repo.publish_calls.store(0, Ordering::SeqCst);
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_background_llm_governance_and_clock(
+                BackgroundLlmGovernanceConfig {
+                    max_calls_per_run: 2,
+                    max_tokens_per_run: 32_000,
+                    max_calls_per_window: 16,
+                    max_tokens_per_window: 96_000,
+                    ..Default::default()
+                },
+                Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+            );
+
+        let llm = Arc::new(RoutedMockCompilerLlm::new(
+            "route-short-circuit",
+            Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "短路回归测试摘要",
+                        "units": [{
+                            "unit_id": unit_id,
+                            "title": "短路回归条目",
+                            "compact_text": "短路回归蒸馏文本。"
+                        }],
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 1_200,
+                    completion_tokens: 400,
+                })
+            }),
+        ));
+
+        let run_gov = service
+            .background_llm_governance
+            .begin_run("route-short-circuit".to_string());
+        let report = service
+            .compile_books_with_governance(
+                &books,
+                &CompileBooksOptions {
+                    use_llm: true,
+                    force_recompile: false,
+                    max_concurrency: 2,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                &HashMap::new(),
+                None,
+                Some(llm.as_ref()),
+                Some(run_gov),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(report.entries_compiled_llm, 2);
+        assert_eq!(
+            report.entries_compiled_local, 0,
+            "budget-deferred entries with fresh local IR must not be recompiled locally"
+        );
+        assert_eq!(
+            wi_repo.list_entries_calls.load(Ordering::SeqCst),
+            1,
+            "BookB must short-circuit on Warm No-Op header scan without reading entry bodies"
+        );
+        assert_eq!(
+            compiler_repo.publish_calls.load(Ordering::SeqCst),
+            1,
+            "only BookA (which upgraded 2 entries) should publish to SQLite; BookB must do 0 writes"
+        );
+
+        let sample_diags = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.starts_with("offline_compiler bg_budget_deferred ["))
+            .count();
+        assert!(
+            sample_diags <= super::MAX_BG_BUDGET_DEFERRED_DIAG_SAMPLES,
+            "per-entry bg_budget_deferred diagnostics must be bounded to <= {}, got {sample_diags}: {:?}",
+            super::MAX_BG_BUDGET_DEFERRED_DIAG_SAMPLES,
+            report.diagnostics
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| {
+                d.contains("bg_budget_deferred_summary")
+                    && d.contains(book_a)
+                    && d.contains("total_deferred=8")
+            }),
+            "expected BookA deferred summary diagnostic, got {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| {
+                d.contains("bg_budget_deferred_summary")
+                    && d.contains(book_b)
+                    && d.contains("total_deferred=30")
+                    && d.contains("run_calls_cap(2/2)")
+            }),
+            "expected BookB warm-short-circuit deferred summary diagnostic, got {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.diagnostics.len() <= 8,
+            "total diagnostics must stay tightly bounded (no log flood), got {}: {:?}",
+            report.diagnostics.len(),
+            report.diagnostics
+        );
+
+        let snap = service.background_llm_governance_snapshot();
+        assert_eq!(snap.total_llm_calls, 2);
+        assert_eq!(snap.total_succeeded_entries, 2);
+        assert_eq!(snap.total_deferred_budget_entries, 38);
+        assert_eq!(snap.total_deferred_budget_batches, 38);
+        assert_eq!(snap.total_failed_entries, 0);
+        assert_eq!(snap.active_failure_entries, 0);
+    }
+
+    #[tokio::test]
+    async fn background_llm_sensory_propagation_fallback_under_exhausted_budget_persists_propagated_ir_and_deduplicates_deferrals()
+     {
+        use super::super::BackgroundLlmGovernanceConfig;
+        use std::sync::atomic::AtomicI64;
+
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let clock_ms = Arc::new(AtomicI64::new(16_000_000));
+        let clock_clone = Arc::clone(&clock_ms);
+
+        let book_a = "预算消耗书A";
+        let book_sensory = "雾夜手札传播书";
+        let long_pad = "详细记录了海港建筑结构、材质触感、人物习惯动作与过往档案细节，用于超过后台语义升级阈值。".repeat(14);
+
+        wi_repo
+            .put_book(
+                book_a,
+                1,
+                vec![make_test_entry(
+                    book_a,
+                    1,
+                    "主书消耗条目",
+                    &["主书消耗键"],
+                    &long_pad,
+                    false,
+                )],
+            )
+            .await;
+
+        // Seed 5 entries in `book_sensory`: only 2 sensory (< 60%), so entries 3..=5 compile
+        // initially as non-sensory `LocalHeuristic` records.
+        let mut sensory_entries = vec![
+            make_test_entry(
+                book_sensory,
+                1,
+                "光影与视觉特写模板",
+                &["逆光轮廓", "霜纹冷光"],
+                &format!("重点刻画逆光轮廓、霜纹冷光层次与空气尘埃漂浮的视觉质感。{long_pad}"),
+                false,
+            ),
+            make_test_entry(
+                book_sensory,
+                2,
+                "空气气味与嗅觉描写",
+                &["潮湿石壁", "松脂余烟"],
+                &format!("通过潮湿石壁、旧纸张与松脂余烟的嗅觉层次渲染场景氛围。{long_pad}"),
+                false,
+            ),
+            make_test_entry(
+                book_sensory,
+                3,
+                "港口档案室记录",
+                &["港口档案室"],
+                &format!("旧港档案室存放着过去二十年的潮汐航道登记册与货船清单。{long_pad}"),
+                false,
+            ),
+            make_test_entry(
+                book_sensory,
+                4,
+                "雨夜长廊慢镜头素材",
+                &["雨夜长廊"],
+                &format!("水滴顺着廊檐滑落，脚步在湿润石板上激起轻响。{long_pad}"),
+                false,
+            ),
+            make_test_entry(
+                book_sensory,
+                5,
+                "雾港旧阶场记素材",
+                &["雾港旧阶"],
+                &format!("海雾缠绕着旧石阶，远处灯塔光束缓慢掠过水面。{long_pad}"),
+                false,
+            ),
+        ];
+        wi_repo
+            .put_book(book_sensory, 1, sensory_entries.clone())
+            .await;
+
+        let books = vec![book_a.to_string(), book_sensory.to_string()];
+        let seed_service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+        seed_service
+            .compile_books(
+                &books,
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Confirm entry 4 is NOT yet sensory before threshold crossing.
+        let before_units: Vec<CompiledUnit> = compiler_repo
+            .units
+            .lock()
+            .await
+            .values()
+            .filter(|u| u.book_name == book_sensory && u.uid == 4)
+            .cloned()
+            .collect();
+        assert!(!before_units.is_empty());
+        assert!(
+            !before_units.iter().all(super::is_sensory_skill_unit),
+            "entry 4 should start non-sensory before sensory-pack threshold crossing"
+        );
+
+        // Mutate entry 3 into a 3rd sensory entry (3/5 = 60% >= threshold), forcing
+        // `try_build_incremental_book_plan` -> `Ok(None)` -> `build_full_book_plan` fallback!
+        sensory_entries[2] = make_test_entry(
+            book_sensory,
+            3,
+            "触感与温度质感描写",
+            &["冰冷铁栏", "湿润石面"],
+            &format!("刻画指尖触碰冰冷铁栏、湿润石面与微风拂面时的触觉质感描写。{long_pad}"),
+            false,
+        );
+        sensory_entries[2].updated_at_ms = 16_000_001;
+        wi_repo.put_book(book_sensory, 2, sensory_entries).await;
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_background_llm_governance_and_clock(
+                BackgroundLlmGovernanceConfig {
+                    max_calls_per_run: 1,
+                    max_tokens_per_run: 32_000,
+                    max_calls_per_window: 8,
+                    max_tokens_per_window: 96_000,
+                    ..Default::default()
+                },
+                Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+            );
+
+        let llm = Arc::new(RoutedMockCompilerLlm::new(
+            "route-sensory-fallback",
+            Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "主书升级摘要",
+                        "units": [{
+                            "unit_id": unit_id,
+                            "title": "主书升级条目",
+                            "compact_text": "主书蒸馏文本。"
+                        }],
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 1_100,
+                    completion_tokens: 300,
+                })
+            }),
+        ));
+
+        let run_gov = service
+            .background_llm_governance
+            .begin_run("route-sensory-fallback".to_string());
+        let report = service
+            .compile_books_with_governance(
+                &books,
+                &CompileBooksOptions {
+                    use_llm: true,
+                    force_recompile: false,
+                    max_concurrency: 2,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                &HashMap::new(),
+                None,
+                Some(llm.as_ref()),
+                Some(run_gov),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+        // P1-01: Entry 4 & 5 had untouched content/headers, but sensory-pack propagation changed
+        // their compiled units -> `upgrade_only` MUST be false -> SQLite MUST persist their
+        // propagated sensory units even though the run budget was already exhausted!
+        for uid in [4_i64, 5_i64] {
+            let after_units: Vec<CompiledUnit> = compiler_repo
+                .units
+                .lock()
+                .await
+                .values()
+                .filter(|u| u.book_name == book_sensory && u.uid == uid)
+                .cloned()
+                .collect();
+            assert!(
+                !after_units.is_empty() && after_units.iter().all(super::is_sensory_skill_unit),
+                "propagated sensory units for uid={uid} must be persisted to SQLite despite budget deferral; got {after_units:?}"
+            );
+        }
+
+        // P2-01: Fallback from incremental to full-book must NOT double-count deferred UIDs and
+        // must emit at most ONE `bg_budget_deferred_summary` for `book_sensory`.
+        let snap = service.background_llm_governance_snapshot();
+        assert_eq!(
+            snap.total_deferred_budget_entries, 5,
+            "all 5 entries of book_sensory deferred exactly once (zero fallback double-counting)"
+        );
+        assert_eq!(snap.total_deferred_budget_batches, 5);
+        let summary_count_sensory = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.contains("bg_budget_deferred_summary") && d.contains(book_sensory))
+            .count();
+        assert_eq!(
+            summary_count_sensory, 1,
+            "book_sensory must emit exactly 1 unified summary diagnostic, got {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[tokio::test]
+    async fn background_llm_partial_batch_enrichment_before_budget_deferral_persists_and_resumes_from_cache()
+     {
+        use super::super::BackgroundLlmGovernanceConfig;
+        use std::sync::atomic::AtomicI64;
+
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let clock_ms = Arc::new(AtomicI64::new(17_000_000));
+        let clock_clone = Arc::clone(&clock_ms);
+
+        let book = "多批次部分持久化书";
+        // Construct 8 sizable markdown sections so local compiler splits this entry into >6 units (2 LLM batches).
+        let section_body = "本节详述汐钟议会港口税契、潮汐水闸调度细则、违约罚则、巡夜人交接规程与海图校准步骤，内容独立成段且包含完整细节与历史沿革。".repeat(6);
+        let mut body = String::new();
+        for idx in 1..=8 {
+            body.push_str(&format!(
+                "## 第{idx}章 汐钟秘仪条款{idx}\n第{idx}号条目：{section_body}\n\n"
+            ));
+        }
+        let entry = make_test_entry(book, 1, "汐钟秘仪全卷", &["汐钟秘仪"], &body, false);
+        wi_repo.put_book(book, 1, vec![entry]).await;
+
+        let seed_service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+        seed_service
+            .compile_books(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let seeded_units = compiler_repo
+            .units
+            .lock()
+            .await
+            .values()
+            .filter(|u| u.book_name == book && u.uid == 1)
+            .count();
+        assert!(
+            seeded_units > super::MAX_UNITS_PER_LLM_BATCH,
+            "fixture must produce >{} units to span >=2 batches, got {seeded_units}",
+            super::MAX_UNITS_PER_LLM_BATCH
+        );
+
+        compiler_repo.publish_calls.store(0, Ordering::SeqCst);
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_background_llm_governance_and_clock(
+                BackgroundLlmGovernanceConfig {
+                    max_calls_per_run: 1,
+                    max_tokens_per_run: 32_000,
+                    max_calls_per_window: 8,
+                    max_tokens_per_window: 96_000,
+                    ..Default::default()
+                },
+                Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+            );
+
+        let llm = Arc::new(RoutedMockCompilerLlm::new(
+            "route-multi-batch",
+            Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let units_json: Vec<serde_json::Value> = parsed["units"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|u| {
+                        serde_json::json!({
+                            "unit_id": u["unit_id"].as_str().unwrap(),
+                            "title": u["title"].as_str().unwrap_or("章节"),
+                            "compact_text": "已精炼的汐钟秘仪条款摘要。"
+                        })
+                    })
+                    .collect();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "第一批已精炼核心卡",
+                        "units": units_json,
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 1_300,
+                    completion_tokens: 500,
+                })
+            }),
+        ));
+
+        // Run 1: batch 0 succeeds (mutating `core_card` + units), batch 1 hits `run_calls_cap(1/1)`.
+        let run1 = service
+            .background_llm_governance
+            .begin_run("route-multi-batch".to_string());
+        let r1 = service
+            .compile_books_with_governance(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    force_recompile: false,
+                    max_concurrency: 1,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                &HashMap::new(),
+                None,
+                Some(llm.as_ref()),
+                Some(run1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            compiler_repo.publish_calls.load(Ordering::SeqCst),
+            1,
+            "P1-02: partial batch enrichment must persist to SQLite (never dropped as unchanged)"
+        );
+        let persisted_after_r1 = compiler_repo
+            .entries
+            .lock()
+            .await
+            .get(&(book.to_string(), 1))
+            .cloned()
+            .expect("entry persisted");
+        assert_eq!(persisted_after_r1.core_card, "第一批已精炼核心卡");
+        assert_eq!(
+            persisted_after_r1.compiler_mode,
+            super::CompilerSourceMode::LocalHeuristic
+        );
+        assert!(
+            r1.diagnostics
+                .iter()
+                .any(|d| d.contains("partial_llm_compile")),
+            "expected partial_llm_compile diagnostic, got {:?}",
+            r1.diagnostics
+        );
+
+        // Run 2: batch 0 replays from bounded cache (0 re-bill), batch 1 runs live -> LlmCompiled!
+        let run2 = service
+            .background_llm_governance
+            .begin_run("route-multi-batch".to_string());
+        let r2 = service
+            .compile_books_with_governance(
+                &[book.to_string()],
+                &CompileBooksOptions {
+                    use_llm: true,
+                    force_recompile: false,
+                    max_concurrency: 1,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                &HashMap::new(),
+                None,
+                Some(llm.as_ref()),
+                Some(run2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            llm.calls.load(Ordering::SeqCst),
+            2,
+            "batch 0 must replay from cache; only batch 1 should call LLM"
+        );
+        assert_eq!(r2.entries_compiled_llm, 1);
+        let snap2 = service.background_llm_governance_snapshot();
+        assert_eq!(snap2.total_batch_cache_hits, 1);
+        assert_eq!(snap2.total_succeeded_entries, 1);
+        let persisted_after_r2 = compiler_repo
+            .entries
+            .lock()
+            .await
+            .get(&(book.to_string(), 1))
+            .cloned()
+            .expect("entry persisted");
+        assert_eq!(
+            persisted_after_r2.compiler_mode,
+            super::CompilerSourceMode::LlmCompiled
+        );
+    }
+
+    #[tokio::test]
+    async fn background_llm_mixed_incremental_book_settles_header_and_task_deferrals_in_one_summary()
+     {
+        use super::super::BackgroundLlmGovernanceConfig;
+        use std::sync::atomic::AtomicI64;
+
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let clock_ms = Arc::new(AtomicI64::new(18_000_000));
+        let clock_clone = Arc::clone(&clock_ms);
+
+        let book_a = "混合增量前置书A";
+        let book_mixed = "混合冷热增量书B";
+        let long_body = "城邦秘史记录了各派系契约、航道律法、仪轨禁忌与器物纹章，确保长度超过后台语义升级阈值。".repeat(16);
+
+        wi_repo
+            .put_book(
+                book_a,
+                1,
+                vec![make_test_entry(
+                    book_a,
+                    1,
+                    "前置升级条目",
+                    &["前置键"],
+                    &long_body,
+                    false,
+                )],
+            )
+            .await;
+
+        let mut mixed_entries: Vec<WorldEntry> = (1..=6_i64)
+            .map(|uid| {
+                make_test_entry(
+                    book_mixed,
+                    uid,
+                    &format!("旧热条目{uid}"),
+                    &[&format!("旧热键{uid}")],
+                    &format!("{long_body} [warm#{uid}]"),
+                    false,
+                )
+            })
+            .collect();
+        wi_repo.put_book(book_mixed, 1, mixed_entries.clone()).await;
+
+        let books = vec![book_a.to_string(), book_mixed.to_string()];
+        let seed_service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+        seed_service
+            .compile_books(
+                &books,
+                &CompileBooksOptions {
+                    use_llm: false,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Add 1 brand-new cold entry (uid=7) to `book_mixed` so incremental planning runs
+        // (uid=1..=6 deferred at header stage, uid=7 deferred at task stage).
+        let mut cold_entry = make_test_entry(
+            book_mixed,
+            7,
+            "新增冷条目7",
+            &["新增冷键7"],
+            &format!("{long_body} [cold#7]"),
+            false,
+        );
+        cold_entry.updated_at_ms = 18_000_001;
+        mixed_entries.push(cold_entry);
+        wi_repo.put_book(book_mixed, 2, mixed_entries).await;
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_background_llm_governance_and_clock(
+                BackgroundLlmGovernanceConfig {
+                    max_calls_per_run: 1,
+                    max_tokens_per_run: 32_000,
+                    max_calls_per_window: 8,
+                    max_tokens_per_window: 96_000,
+                    ..Default::default()
+                },
+                Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+            );
+
+        let llm = Arc::new(RoutedMockCompilerLlm::new(
+            "route-mixed-incremental",
+            Arc::new(|req| {
+                let parsed: serde_json::Value = serde_json::from_str(&req.user_prompt).unwrap();
+                let unit_id = parsed["units"][0]["unit_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(super::super::CompilerLlmResponse {
+                    text: serde_json::json!({
+                        "core_card": "前置书精炼摘要",
+                        "units": [{
+                            "unit_id": unit_id,
+                            "title": "前置升级条目",
+                            "compact_text": "前置书蒸馏文本。"
+                        }],
+                        "triples": [],
+                        "dependencies": []
+                    })
+                    .to_string(),
+                    prompt_tokens: 1_100,
+                    completion_tokens: 300,
+                })
+            }),
+        ));
+
+        let run_gov = service
+            .background_llm_governance
+            .begin_run("route-mixed-incremental".to_string());
+        let report = service
+            .compile_books_with_governance(
+                &books,
+                &CompileBooksOptions {
+                    use_llm: true,
+                    force_recompile: false,
+                    max_concurrency: 2,
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                &HashMap::new(),
+                None,
+                Some(llm.as_ref()),
+                Some(run_gov),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+        // Cold entry uid=7 (`upgrade_only == false`) MUST still be persisted locally to SQLite!
+        assert!(
+            compiler_repo
+                .entries
+                .lock()
+                .await
+                .contains_key(&(book_mixed.to_string(), 7)),
+            "cold entry uid=7 must persist LocalHeuristic IR even when budget-deferred"
+        );
+
+        // P2-01: 6 header-deferred + 1 task-deferred = 7 exact unique UIDs, 1 unified summary!
+        let snap = service.background_llm_governance_snapshot();
+        assert_eq!(snap.total_deferred_budget_entries, 7);
+        assert_eq!(snap.total_deferred_budget_batches, 7);
+
+        let mixed_summaries: Vec<&String> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.contains("bg_budget_deferred_summary") && d.contains(book_mixed))
+            .collect();
+        assert_eq!(
+            mixed_summaries.len(),
+            1,
+            "mixed incremental book must emit exactly 1 unified summary, got {:?}",
+            report.diagnostics
+        );
+        assert!(
+            mixed_summaries[0].contains("total_deferred=7")
+                && mixed_summaries[0].contains("omitted=6"),
+            "expected total_deferred=7 omitted=6 (1 sample for uid=7), got {:?}",
+            mixed_summaries[0]
+        );
     }
 }
