@@ -90,7 +90,7 @@ function normalizeStatus(status) {
 
     return {
         running: Boolean(status?.running),
-        deviceName: String(status?.device_name || 'TauriTavern'),
+        deviceName: String(status?.device_name || 'LumenTavern'),
         address: String(status?.address || ''),
         availableAddresses: Array.isArray(status?.available_addresses)
             ? status.available_addresses

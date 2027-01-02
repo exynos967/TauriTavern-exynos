@@ -11,8 +11,8 @@ const MODULE_NAME = 'data-migration';
 const JOB_POLL_INTERVAL_MS = 1200;
 const TERMINAL_JOB_STATES = new Set(['completed', 'failed', 'cancelled']);
 
-const SILLYTAVERN_MIGRATION_COPY_KEY = 'Import a SillyTavern data archive (zip, tar, tar.gz, or tgz) and migrate it to TauriTavern.';
-const TAURITAVERN_MIGRATION_COPY_KEY = 'Import a TauriTavern data zip archive from another device and migrate it to this TauriTavern.';
+const SILLYTAVERN_MIGRATION_COPY_KEY = 'Import a SillyTavern data archive (zip, tar, tar.gz, or tgz) and migrate it to LumenTavern.';
+const TAURITAVERN_MIGRATION_COPY_KEY = 'Import a LumenTavern data zip archive from another device and migrate it to this LumenTavern.';
 
 const jobState = {
     jobId: '',

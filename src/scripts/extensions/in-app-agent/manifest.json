@@ -9,7 +9,7 @@
         "zh-cn": "i18n/zh-cn.json",
         "zh-tw": "i18n/zh-tw.json"
     },
-    "author": "TauriTavern",
+    "author": "LumenTavern",
     "version": "0.1.0",
     "description": "Session-based application assistant and WebView tools.",
     "homePage": "https://github.com/exynos967/LumenTavern"

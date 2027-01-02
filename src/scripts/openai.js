@@ -7537,9 +7537,18 @@ function onReverseProxyInput() {
     saveSettingsDebounced();
 }
 
-async function onConnectButtonClick(e) {
+async function onConnectButtonClick(e, options) {
     e.stopPropagation();
     if (isConnectionValidationSuspended()) return;
+    const silent = Boolean(options?.silent);
+    const handleMissingCredentials = (message) => {
+        if (silent) {
+            setOnlineStatus('no_connection');
+            resultCheckStatus();
+            return;
+        }
+        toastr.error(message);
+    };
 
     try {
         await readSecretState();
@@ -7584,14 +7593,14 @@ async function onConnectButtonClick(e) {
             && oai_settings.vertexai_auth_mode === 'express'
             && isVertexAiClaudeModelId()
             && !oai_settings.reverse_proxy) {
-            toastr.error(t`Claude on Vertex AI requires Full mode service account authentication or a reverse proxy.`);
+            handleMissingCredentials(t`Claude on Vertex AI requires Full mode service account authentication or a reverse proxy.`);
             return;
         }
 
         // Vertex AI Full version - use service account
         if (oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'full') {
             if (!secret_state[SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT]) {
-                toastr.error(t`Service Account JSON is required for Vertex AI full version. Please validate and save your Service Account JSON.`);
+                handleMissingCredentials(t`Service Account JSON is required for Vertex AI full version. Please validate and save your Service Account JSON.`);
                 return;
             }
         }
@@ -7605,7 +7614,7 @@ async function onConnectButtonClick(e) {
             }
 
             if (!secret_state[config.key] && (!config.proxy || !oai_settings.reverse_proxy) && !config.keyless) {
-                toastr.error(t`Please enter an API key or select a saved key.`);
+                handleMissingCredentials(t`Please enter an API key or select a saved key.`);
                 return;
             }
         }
@@ -7680,7 +7689,7 @@ async function testApiConnection() {
     }
 }
 
-function reconnectOpenAi() {
+function reconnectOpenAi({ silent = true } = {}) {
     if (isConnectionValidationSuspended()) {
         cancelStatusCheck('OpenAI reconnection deferred');
         return;
@@ -7689,7 +7698,7 @@ function reconnectOpenAi() {
     if (main_api == 'openai') {
         setOnlineStatus('no_connection');
         resultCheckStatus();
-        $('#api_button_openai').trigger('click');
+        $('#api_button_openai').trigger('click', [{ silent }]);
     }
 }
 

@@ -72,11 +72,11 @@ function authorRequest(tr: WebStorageTranslate): string {
         'Every method is asynchronous. JSON: getJson, tryGetJson, setJson, updateJson, deleteJson, listKeys. Binary: setBlob, getBlob.',
         'namespace, table and key may only use letters, digits, _, . and -. Each key is a separate file, so split data that keeps growing into several keys and read them when needed.',
         'State that only belongs to this device\'s interface (window positions, per-device toggles) can stay in localStorage. Put caches that can be rebuilt in IndexedDB; keeping them in localStorage is not recommended.',
-        'On the first run in TauriTavern, copy the data already in localStorage and IndexedDB into the extension store, and delete the old copies only after the writes succeed.',
+        'On the first run in LumenTavern, copy the data already in localStorage and IndexedDB into the extension store, and delete the old copies only after the writes succeed.',
     ];
     return [
-        tr('Your extension (or character card script) keeps its data in the WebView\'s localStorage or IndexedDB in TauriTavern. TauriTavern is a native SillyTavern client: all extensions share about 5 MB of localStorage, and once it is full every extension fails to save. This data also stays on the current device only and cannot move with TauriTavern sync or backups.'),
-        tr('In TauriTavern, please save the data that should be kept with the native extension store, window.__TAURITAVERN__.api.extension.store, instead. It has a much higher capacity limit, keeps data in the user\'s data directory, and moves to other devices with sync. Keep the current behavior unchanged in upstream SillyTavern.'),
+        tr('Your extension (or character card script) keeps its data in the WebView\'s localStorage or IndexedDB in LumenTavern. LumenTavern is a native SillyTavern client: all extensions share about 5 MB of localStorage, and once it is full every extension fails to save. This data also stays on the current device only and cannot move with LumenTavern sync or backups.'),
+        tr('In LumenTavern, please save the data that should be kept with the native extension store, window.__TAURITAVERN__.api.extension.store, instead. It has a much higher capacity limit, keeps data in the user\'s data directory, and moves to other devices with sync. Keep the current behavior unchanged in upstream SillyTavern.'),
         EXTENSION_STORE_EXAMPLE,
         [tr('Notes:'), ...notes.map(note => `- ${tr(note)}`)].join('\n'),
         tr('Full reference: {url}').replace('{url}', EXTENSION_STORE_DOCS_URL),
@@ -273,7 +273,7 @@ function WebStorageApp({ snapshot, actions, tr, initialTab = 'web-storage' }: We
             <small className="tt-web-storage-total">{tr('Total: {size}').replace('{size}', formatBytes(extensionData.extensionStore.totalBytes))}</small>
             <SelectableList items={visibleNamespaces.map(entry => ({ id: entry.namespace, label: entry.namespace, size: formatBytes(entry.totalBytes), meta: `${entry.jsonEntries} JSON · ${entry.blobEntries} blobs` }))} selected={selectedNamespaces} tr={tr} onChange={setSelectedNamespaces} />
         </StorageGroup>
-        <small className="tt-web-storage-note">{tr('Built-in core settings and TauriTavern internal namespaces are protected and hidden. Deletion syncs to user data across devices.')}</small>
+        <small className="tt-web-storage-note">{tr('Built-in core settings and LumenTavern internal namespaces are protected and hidden. Deletion syncs to user data across devices.')}</small>
         <footer className="tt-web-storage-footer">
             <span>{extensionSelectedCount === 0 ? tr('Please select the items to delete.') : tr('{count} selected, freeing {size}').replace('{count}', String(extensionSelectedCount)).replace('{size}', formatBytes(extensionSelectedBytes))}</span>
             <button type="button" className="menu_button menu_button_icon tt-web-storage-delete" disabled={extensionSelectedCount === 0 || busy || !actions.cleanUpExtensionData} onClick={() => void cleanUpExtensionData()}><i className="fa-solid fa-trash-can" aria-hidden="true"></i><span>{tr('Delete Selected')}</span></button>

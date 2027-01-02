@@ -214,6 +214,21 @@ class PinnedChatsManager {
     }
 }
 
+export function hasAssignedPermanentAssistant() {
+    const assistantAvatar = accountStorage.getItem(assistantAvatarKey);
+    if (!assistantAvatar) {
+        return false;
+    }
+
+    const character = characters.find(x => x.avatar === assistantAvatar);
+    if (character === undefined) {
+        accountStorage.removeItem(assistantAvatarKey);
+        return false;
+    }
+
+    return true;
+}
+
 export function getPermanentAssistantAvatar() {
     const assistantAvatar = accountStorage.getItem(assistantAvatarKey);
     if (assistantAvatar === null) {
@@ -794,13 +809,13 @@ async function getRecentChats() {
     return dataWithEntities.map(t => t.chat);
 }
 
-export async function openPermanentAssistantChat({ tryCreate = true, created = false } = {}) {
+export async function openPermanentAssistantChat({ tryCreate = false, created = false } = {}) {
     const avatar = getPermanentAssistantAvatar();
     const characterId = characters.findIndex(x => x.avatar === avatar);
     if (characterId === -1) {
         if (!tryCreate) {
-            console.error(`Character not found for avatar ID: ${avatar}. Cannot create.`);
-            return;
+            console.debug(`Character not found for avatar ID: ${avatar}. Opening temporary assistant chat instead.`);
+            return newAssistantChat({ temporary: true });
         }
 
         try {

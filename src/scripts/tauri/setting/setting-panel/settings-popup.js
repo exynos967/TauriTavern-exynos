@@ -57,7 +57,7 @@ const HELP_TOPICS = {
     },
     generationNotifications: {
         title: 'Generation notifications',
-        lines: ['Notifies you when generation ends while TauriTavern is in the background.'],
+        lines: ['Notifies you when generation ends while LumenTavern is in the background.'],
     },
     generationNotificationsWithProgress: {
         title: 'Generation notifications',
@@ -270,7 +270,7 @@ async function showGenerationNotificationsOffNotice() {
     title.textContent = translate('Generation notifications turned off');
     const explanation = document.createElement('div');
     explanation.textContent = translate(
-        'Note: with notifications off, the system may pause or end TauriTavern while it is in the background, and a reply being generated may not arrive.',
+        'Note: with notifications off, the system may pause or end LumenTavern while it is in the background, and a reply being generated may not arrive.',
     );
     content.append(title, explanation);
 
@@ -296,7 +296,7 @@ async function reconcileGenerationNotificationsChange(update, capabilities) {
     if (permission === 'denied') {
         toastr.warning(
             translate(
-                'System notification permission is disabled. To be notified when generation ends, enable notifications for TauriTavern in system settings.',
+                'System notification permission is disabled. To be notified when generation ends, enable notifications for LumenTavern in system settings.',
             ),
         );
     }
@@ -444,7 +444,7 @@ export async function openTauriTavernSettingsPopup() {
 
     try {
         const popup = createTauriTavernPanelPopup(mount, POPUP_TYPE.CONFIRM, '', {
-            label: translate('TauriTavern Settings'),
+            label: translate('LumenTavern Settings'),
             okButton: translate('Save'),
             cancelButton: translate('Close'),
             allowVerticalScrolling: true,

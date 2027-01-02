@@ -288,7 +288,7 @@ function SyncMainView({ controller, canScanPairUri, tr }: SyncMainViewProps) {
                         <div className="tt-sync-preference-row">
                             <div className="tt-sync-preference-copy">
                                 <b>{tr('Device name')}</b>
-                                <span className="tt-sync-muted">{status?.deviceName || 'TauriTavern'}</span>
+                                <span className="tt-sync-muted">{status?.deviceName || 'LumenTavern'}</span>
                             </div>
                             <SyncButton
                                 label={tr('Rename')}

@@ -185,7 +185,7 @@ function inspectEntry(
                 'volatile_constant',
                 'info',
                 'Dynamic macro or script in constant entry',
-                'Contains volatile EJS or macros ({sample}). TauriTavern isolates it into EphemeralTail to protect KV cache.',
+                'Contains volatile EJS or macros ({sample}). LumenTavern isolates it into EphemeralTail to protect KV cache.',
                 { sample: clipText(match[0], 32) },
                 'Keep static lore separate from dynamic or scripted blocks so static content stays cache-pinned.',
                 entry.tokenCount,

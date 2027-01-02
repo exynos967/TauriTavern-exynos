@@ -264,7 +264,7 @@ async function viewSecrets() {
         data = await viewSecretsIpc();
     } catch (error) {
         if (error?.status == 403) {
-            const hint = t`To view your API keys here, enable Allow Keys Exposure in TauriTavern Settings and restart the app.`;
+            const hint = t`To view your API keys here, enable Allow Keys Exposure in LumenTavern Settings and restart the app.`;
             await Popup.show.text(t`Forbidden`, hint);
         }
         return;
@@ -408,7 +408,7 @@ async function authorizeOpenRouter() {
     const codeChallenge = toBase64Url(sha256.array(codeVerifier));
     try {
         // Omitting callback_url tells OpenRouter to display the code for manual entry.
-        await openExternalUrl(`https://openrouter.ai/auth?code_challenge=${codeChallenge}&code_challenge_method=S256&key_label=TauriTavern`);
+        await openExternalUrl(`https://openrouter.ai/auth?code_challenge=${codeChallenge}&code_challenge_method=S256&key_label=LumenTavern`);
         const code = (await Popup.show.input(t`Authorize OpenRouter`, t`Paste the code OpenRouter shows after you authorize.`))?.trim();
         if (!code) {
             return;
@@ -553,7 +553,7 @@ async function openKeyManagerDialog(key) {
             itemTemplate.find('button[data-action="copy-secret"]').on('click', async function () {
                 const secretValue = await findSecret(key, secret.id);
                 if (secretValue === null) {
-                    const hint = t`The key exposure is disabled. Enable Allow Keys Exposure in TauriTavern Settings and restart the app.`;
+                    const hint = t`The key exposure is disabled. Enable Allow Keys Exposure in LumenTavern Settings and restart the app.`;
                     toastr.error(hint, t`Failed to copy secret value`);
                     return;
                 }

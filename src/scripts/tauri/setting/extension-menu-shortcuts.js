@@ -158,7 +158,7 @@ export async function openExtensionMenuShortcutsManager() {
     title.className = 'margin0';
     title.textContent = translate('Quick Access Menu');
     const hint = document.createElement('small');
-    hint.textContent = translate('Choose which TauriTavern tools appear in the wand menu beside the message box.');
+    hint.textContent = translate('Choose which LumenTavern tools appear in the wand menu beside the message box.');
     content.append(title, hint);
 
     const popup = createTauriTavernPanelPopup(content, POPUP_TYPE.CONFIRM, '', {

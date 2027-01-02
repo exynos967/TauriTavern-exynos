@@ -344,7 +344,7 @@ import { initBulkEdit } from './scripts/bulk-edit.js';
 import { getContext } from './scripts/st-context.js';
 import { extractReasoningFromData, extractReasoningSignatureFromData, initReasoning, parseReasoningInSwipes, PromptReasoning, updateReasoningUI } from './scripts/reasoning.js';
 import { accountStorage } from './scripts/util/AccountStorage.js';
-import { initWelcomeScreen, openPermanentAssistantChat, openPermanentAssistantCard, getPermanentAssistantAvatar } from './scripts/welcome-screen.js';
+import { initWelcomeScreen, openPermanentAssistantChat, openPermanentAssistantCard, getPermanentAssistantAvatar, hasAssignedPermanentAssistant } from './scripts/welcome-screen.js';
 import { initDataMaid } from './scripts/data-maid.js';
 import { captureItemizedPromptsSaveSnapshot, clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPrompts, findItemizedPromptSet, initItemizedPrompts, itemizedParams, itemizedPrompts, loadItemizedPrompts, promptItemize, replaceItemizedPromptText, saveItemizedPrompts, swapItemizedPrompts, unloadItemizedPrompts, upsertItemizedPromptRecord } from './scripts/itemized-prompts.js';
 import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMessage, system_message_types, system_messages } from './scripts/system-messages.js';
@@ -1246,7 +1246,7 @@ export function enqueueChatSave(
 let firstRun = false;
 export let settingsReady = false;
 let currentVersion = '0.0.0';
-export let displayVersion = 'TauriTavern';
+export let displayVersion = 'LumenTavern';
 
 let generation_started = new Date();
 /** @type {Character[]} */
@@ -1566,7 +1566,7 @@ async function getClientVersion() {
         const data = await getBridgeClientVersion();
         CLIENT_VERSION = data.agent || `SillyTavern:${SILLYTAVERN_COMPAT_VERSION}:TauriTavern`;
         const tauriVersion = data.tauriVersion || data.pkgVersion;
-        displayVersion = `TauriTavern ${tauriVersion || 'UNKNOWN'}`;
+        displayVersion = `LumenTavern ${tauriVersion || 'UNKNOWN'}`;
         currentVersion = tauriVersion || '0.0.0';
 
         if (data.gitRevision && data.gitBranch) {
@@ -3427,7 +3427,7 @@ async function generateFromChatInput() {
         routeToAgentMode = Boolean(agentOptions.agentMode);
 
         if (textareaText && !selected_group && this_chid === undefined && name2 !== neutralCharacterName) {
-            await newAssistantChat({ temporary: false });
+            await newAssistantChat({ temporary: !hasAssignedPermanentAssistant() });
         }
 
         if (!isChatScrollUserInteracting && !power_user.waifuMode) {
@@ -10303,7 +10303,7 @@ jQuery(async function () {
             }
             if (!selected_group && this_chid === undefined && !is_send_press) {
                 const alreadyInTempChat = this_chid === undefined && name2 === neutralCharacterName;
-                await newAssistantChat({ temporary: alreadyInTempChat });
+                await newAssistantChat({ temporary: alreadyInTempChat || !hasAssignedPermanentAssistant() });
             }
         } else if (id == 'option_regenerate') {
             //Attempting to regenerate a user message will instead generate a new message.
