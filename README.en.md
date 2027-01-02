@@ -6,7 +6,7 @@
 
 **A native desktop & mobile app built with Rust (Tauri v2) and the SillyTavern frontend ecosystem**
 
-[简体中文](README.md) · **English** · [日本語](README.ja.md) · [Русский](README.ru.md) · [Português (Brasil)](README.pt-BR.md)
+[简体中文](README.md) · **English**
 
 [GitHub Releases](https://github.com/exynos967/LumenTavern/releases) · [Issues](https://github.com/exynos967/LumenTavern/issues)
 
@@ -64,12 +64,11 @@ No Node.js to install, no command line — just download and run. Your character
 
 ## Performance Engineering
 
-LumenTavern is engineered end to end for long chats, large lorebooks, and responsive desktop/mobile interaction:
+LumenTavern deepens storage, allocation, and rendering hot paths for large libraries, heavy streaming output, and demanding editing sessions:
 
-- **SQLite storage & incremental read/write paths**: transactional local SQLite backed by read-only repository epoch caching, incremental saves, and conflict guards avoids redundant full rewrites, with `O(1)` fast-path skipping of full-table variable scans when state versions are absent.
-- **Fast cold startup & asset streaming**: phased startup, lazy BPE tokenizer warmup, and backgrounded disk maintenance keep launch times snappy; character cards use single-pass streaming decoding, and built-in template sanitization/localization results are cached.
-- **Virtual scrolling & incremental streaming render**: virtualized long-chat rendering avoids forced layout thrashing and redundant height re-measurements; streaming replies combine incremental Markdown block caching, single-pass DOM sanitization, and adaptive frame scheduling.
-- **Jank-free large editors & panels**: incremental world info persistence and deferred DOM rendering for hidden panels cut down synchronous reflows and redundant deep clones on large inputs.
+- **SQLite storage & incremental persistence**: replaces repeated full-file JSON rewrites with transactional local SQLite, read-only repository epoch caching, incremental saves, conflict guards, and `O(1)` skipping of full-table variable scans when state versions are absent.
+- **Leaner cold startup & asset decoding**: lazy BPE tokenizer warmup, backgrounded startup disk maintenance, single-pass streaming character card decoding, and cached sanitization/localization for built-in static templates.
+- **Smooth streaming & large-editor responsiveness**: streaming combines incremental Markdown block caching, single-pass DOM sanitization, and adaptive frame scheduling while avoiding forced layout thrashing and redundant height re-measurements in virtualized chats; large text editors and hidden panels defer DOM rendering to avoid synchronous reflows and redundant deep clones.
 - **Regex compilation cache & timeout safety**: backend regex caching speeds up repeated scans, while catastrophic-backtracking timeouts automatically fall back to a time-bounded QuickJS sandbox so the UI never freezes.
 
 ## Smart World Info Compiler
@@ -80,6 +79,18 @@ Traditional keyword-triggered lorebooks struggle at scale with missed triggers, 
 - **Parallel hybrid retrieval & graph propagation**: runs **scoped SQLite FTS full-text search**, **unit-level batch vector recall** (supporting local or dedicated remote embedding endpoints with query-embedding caching), and **dependency-graph propagation / bounded local closure (PPR)** in parallel — accurately surfacing lore even through aliases, metaphors, or indirect references.
 - **AI RP retrieval planner (auxiliary API)**: optionally pairs a fast auxiliary LLM to plan targeted multi-step lookups from recent dialogue, governed by **dynamic time budgets, conditional cancellation rollback, and live retrieval status indicators** to balance recall quality with low latency.
 - **Level-of-Detail (LoD) & token budget control**: dynamically balances concise briefs against full entry text under token budgets, handling polarity/exclusion edges, core constant-entry visibility, and active-rule guidance to minimize wasted context tokens.
+
+**Empirical benchmark (`world_compiler_eval --airp-e2e`, 14-turn double-blind end-to-end AI RP evaluation, `deepseek-flash` + `Qwen3-Embedding-8B`, position-swapped pairwise judge):**
+
+| Metric | Legacy Keyword Injection | Smart World Info Compiler |
+|---|---:|---:|
+| Pairwise double-blind wins (0 errors / 0 timeouts) | 4 wins | **9 wins** (1 tie) |
+| Retrieval knowledge delivery (`CtxMark`) | 15/17 (88.2%) | **17/17 (100.0%)** |
+| Writer fact & rule execution (`WrtMark`) | 7/12 (58.3%) | **10/12 (83.3%, +25.0pp)** |
+| Avg. World Info tokens injected / turn (`AvgWITok`) | 2,167 tok | **525 tok (−75.8%)** |
+| Cross-turn memory & query-embedding cache | — | **10/12 turns hit** (continuation latency 4.4s → **2.7s**, −38.4%) |
+
+> Note: In the 17-scenario multi-hop live suite (`--multihop-live`), structured judge accuracy reached **17/17 (100%)** with 0 context leaks, and cache-hit local hybrid retrieval averaged **~20 ms**. Enabling an auxiliary planner adds planning-call tokens on very small lorebooks; the biggest gains show on **multi-hop linked lore** and **medium-to-large lorebooks (thousands of entries)**.
 
 ## Architecture at a Glance
 
@@ -157,10 +168,8 @@ Issues and PRs are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) first
 
 ## Acknowledgements & License
 
-Special thanks to the open-source project [TauriTavern](https://github.com/Darkatse/TauriTavern) for its foundational work, as well as [SillyTavern](https://github.com/SillyTavern/SillyTavern), [Tauri](https://tauri.app/), and ecosystem projects [Cocktail](https://github.com/Lianues/cocktail), [Tavern-Helper](https://github.com/N0VI028/JS-Slash-Runner), [LittleWhiteBox](https://github.com/RT15548/LittleWhiteBox), [MikTik](https://github.com/Darkatse/MikTik), and [@LeenHawk](https://github.com/LeenHawk) for the HarmonyOS port.
+Special thanks to the open-source project [TauriTavern](https://github.com/Darkatse/TauriTavern) for its foundational work, as well as [SillyTavern](https://github.com/SillyTavern/SillyTavern), [Tauri](https://tauri.app/), and ecosystem projects [Cocktail](https://github.com/Lianues/cocktail), [Tavern-Helper](https://github.com/N0VI028/JS-Slash-Runner), [LittleWhiteBox](https://github.com/RT15548/LittleWhiteBox), and [MikTik](https://github.com/Darkatse/MikTik).
 
 Released under [AGPL-3.0](LICENSE) (same license family as SillyTavern).
-
-[![Contributors](https://contrib.rocks/image?repo=exynos967/LumenTavern)](https://github.com/exynos967/LumenTavern/graphs/contributors)
 
 <p align="center"><sub><em>Made with love and care ❤️ — LumenTavern</em></sub></p>
