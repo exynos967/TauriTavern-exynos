@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "TauriTavern"
+      "value": "LumenTavern"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "TauriTavern"
+      "value": "LumenTavern"
     },
     {
       "name": "EntryAbility_label",
-      "value": "TauriTavern"
+      "value": "LumenTavern"
     },
     {
       "name": "tauri_camera_reason",

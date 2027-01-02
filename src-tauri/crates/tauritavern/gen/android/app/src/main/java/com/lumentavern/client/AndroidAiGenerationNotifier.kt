@@ -1,4 +1,4 @@
-package com.tauritavern.client
+package com.lumentavern.client
 
 import android.app.NotificationChannel
 import android.app.NotificationManager

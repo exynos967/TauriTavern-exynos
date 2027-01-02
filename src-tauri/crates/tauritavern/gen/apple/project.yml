@@ -1,6 +1,6 @@
 name: tauritavern
 options:
-  bundleIdPrefix: com.tauritavern.client
+  bundleIdPrefix: com.lumentavern.client
   deploymentTarget:
     iOS: 15.0
 fileGroups: [../../src]
@@ -10,8 +10,8 @@ configs:
 settingGroups:
   app:
     base:
-      PRODUCT_NAME: TauriTavern
-      PRODUCT_BUNDLE_IDENTIFIER: com.tauritavern.client
+      PRODUCT_NAME: LumenTavern
+      PRODUCT_BUNDLE_IDENTIFIER: com.lumentavern.client
 targetTemplates:
   app:
     type: application

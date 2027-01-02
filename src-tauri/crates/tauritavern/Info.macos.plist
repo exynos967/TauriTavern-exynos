@@ -7,6 +7,6 @@
 		<string>_tauritavern._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>TauriTavern uses Local Network access to discover and sync with your paired devices on the same network.</string>
+	<string>LumenTavern uses Local Network access to discover and sync with your paired devices on the same network.</string>
 </dict>
 </plist>

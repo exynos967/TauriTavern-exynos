@@ -1,4 +1,4 @@
-app-id: com.tauritavern.client
+app-id: com.lumentavern.client
 runtime: org.gnome.Platform
 runtime-version: '50'
 sdk: org.gnome.Sdk

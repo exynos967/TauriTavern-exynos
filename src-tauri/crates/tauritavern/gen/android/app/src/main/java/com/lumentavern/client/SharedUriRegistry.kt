@@ -1,4 +1,4 @@
-package com.tauritavern.client
+package com.lumentavern.client
 
 import android.net.Uri
 import java.util.UUID

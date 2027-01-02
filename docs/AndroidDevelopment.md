@@ -216,8 +216,8 @@ Android WebView 可能暴露 `navigator.clipboard.writeText()`，却在调用时
 当前方案（Native→JS Back Bridge）：
 
 - `MainActivity` 在 `onCreate()` 里向 `onBackPressedDispatcher` 注册回调，并把 Back 交给 `AndroidBackNavigationController`：
-  - `src-tauri/crates/tauritavern/gen/android/app/src/main/java/com/tauritavern/client/MainActivity.kt`
-  - `src-tauri/crates/tauritavern/gen/android/app/src/main/java/com/tauritavern/client/AndroidBackNavigationController.kt`
+  - `src-tauri/crates/tauritavern/gen/android/app/src/main/java/com/lumentavern/client/MainActivity.kt`
+  - `src-tauri/crates/tauritavern/gen/android/app/src/main/java/com/lumentavern/client/AndroidBackNavigationController.kt`
 - controller 通过 `WebView.evaluateJavascript` 调用前端全局函数：`window.__TAURITAVERN_HANDLE_BACK__()`。
   - JS 返回 `true`：表示已消费 Back（关闭了一层 UI），原生不退出。
   - JS 返回 `false`：表示前端未消费，原生执行 `finish()` 退出。
@@ -272,7 +272,7 @@ Android WebView 可能暴露 `navigator.clipboard.writeText()`，却在调用时
 
 因此，fullscreen 的正式方案不应继续依赖“修改 generated 文件”，而应改为：
 
-- 在项目源码中提供本地 `com.tauritavern.client.RustWebChromeClient`；
+- 在项目源码中提供本地 `com.lumentavern.client.RustWebChromeClient`；
 - 在 Android Gradle 构建中排除 generated 版本参与编译；
 - 让 Wry native 侧继续通过原有类名加载，但实际落到项目自维护实现。
 
@@ -332,14 +332,14 @@ Tauri Android 当前不支持 raw byte invoke；嵌套 `Uint8Array` 会被编码
 
 Android 的 Rust mDNS 发现需要 `CHANGE_WIFI_MULTICAST_STATE` 权限。宿主只在 Activity 处于前台时持有 `MulticastLock`：停止发现或插件收到 `onPause(activity)` 时释放，Activity resume 后由 Rust 为已启动的发现重新获取；网络逻辑由 Rust 负责。插件构造参数保持 `Activity`，与 Tauri 的 JNI 加载签名一致。
 
-平台适配见 [LanDiscoveryPlugin](../src-tauri/crates/tauritavern/gen/android/app/src/main/java/com/tauritavern/client/LanDiscoveryPlugin.kt)，功能边界见[同步总览](CurrentState/Sync.md)。
+平台适配见 [LanDiscoveryPlugin](../src-tauri/crates/tauritavern/gen/android/app/src/main/java/com/lumentavern/client/LanDiscoveryPlugin.kt)，功能边界见[同步总览](CurrentState/Sync.md)。
 
 ## 13. Tauri Pilot
 
 `pnpm run android:dev:pilot` 构建带 Pilot 的 debug 包。插件在应用内监听 abstract socket，名字随每次启动变化，CLI 无法自动发现；页面加载后转发到私有目录，并用 `TAURI_PILOT_SOCKET` 指给 CLI：
 
 ```bash
-name=$(adb shell cat /proc/net/unix | grep -o 'tauri-pilot-com\.tauritavern\.-[0-9a-f]*\.sock' | tail -1)
+name=$(adb shell cat /proc/net/unix | grep -o 'tauri-pilot-com\.lumentavern\.-[0-9a-f]*\.sock' | tail -1)
 dir=$(mktemp -d /tmp/tauri-pilot.XXXXXX)
 adb forward "localfilesystem:$dir/pilot.sock" "localabstract:$name"
 export TAURI_PILOT_SOCKET="$dir/pilot.sock"

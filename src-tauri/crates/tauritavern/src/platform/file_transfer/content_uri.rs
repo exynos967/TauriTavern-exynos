@@ -161,7 +161,7 @@ pub fn plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("content-uri")
         .setup(|app, api| {
             let handle = api
-                .register_android_plugin("com.tauritavern.client", "ContentUriPlugin")
+                .register_android_plugin("com.lumentavern.client", "ContentUriPlugin")
                 .map_err(|error| error.to_string());
             app.manage(ContentUriPlugin { handle });
             Ok(())

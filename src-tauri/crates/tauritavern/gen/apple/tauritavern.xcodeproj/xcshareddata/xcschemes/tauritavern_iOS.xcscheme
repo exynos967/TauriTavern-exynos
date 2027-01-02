@@ -15,7 +15,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "2C7412B20842B94956129A85"
-               BuildableName = "TauriTavern.app"
+               BuildableName = "LumenTavern.app"
                BlueprintName = "tauritavern_iOS"
                ReferencedContainer = "container:tauritavern.xcodeproj">
             </BuildableReference>
@@ -31,7 +31,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "2C7412B20842B94956129A85"
-            BuildableName = "TauriTavern.app"
+            BuildableName = "LumenTavern.app"
             BlueprintName = "tauritavern_iOS"
             ReferencedContainer = "container:tauritavern.xcodeproj">
          </BuildableReference>
@@ -66,7 +66,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "2C7412B20842B94956129A85"
-            BuildableName = "TauriTavern.app"
+            BuildableName = "LumenTavern.app"
             BlueprintName = "tauritavern_iOS"
             ReferencedContainer = "container:tauritavern.xcodeproj">
          </BuildableReference>
@@ -95,7 +95,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "2C7412B20842B94956129A85"
-            BuildableName = "TauriTavern.app"
+            BuildableName = "LumenTavern.app"
             BlueprintName = "tauritavern_iOS"
             ReferencedContainer = "container:tauritavern.xcodeproj">
          </BuildableReference>

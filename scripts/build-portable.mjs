@@ -5,8 +5,8 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from "node
 import path from "node:path";
 import process from "node:process";
 
-const PRODUCT_NAME = "TauriTavern";
-const BINARY_CANDIDATES = ["tauritavern", "TauriTavern"];
+const PRODUCT_NAME = "LumenTavern";
+const BINARY_CANDIDATES = ["tauritavern", "LumenTavern", "TauriTavern"];
 
 function printHelp() {
     console.log(`Usage: node scripts/build-portable.mjs [options] [-- <extra tauri args>]

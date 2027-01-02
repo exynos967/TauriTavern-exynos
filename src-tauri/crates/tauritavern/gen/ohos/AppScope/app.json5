@@ -1,7 +1,7 @@
 {
   "app": {
-    "bundleName": "com.tauritavern.client",
-    "vendor": "TauriTavern",
+    "bundleName": "com.lumentavern.client",
+    "vendor": "LumenTavern",
     // Set from the merged Tauri config by the root hvigorfile.ts during build.
     "versionCode": 1,
     "versionName": "0.0.0",

@@ -1,4 +1,4 @@
-package com.tauritavern.client
+package com.lumentavern.client
 
 import android.app.Notification
 import android.app.NotificationManager
@@ -295,16 +295,16 @@ class AiGenerationForegroundService : Service() {
 
   companion object {
     private const val LOG_TAG = "TauriTavernAI"
-    const val ACTION_GENERATION_START = "com.tauritavern.client.action.AI_GENERATION_START"
-    const val ACTION_GENERATION_PROGRESS = "com.tauritavern.client.action.AI_GENERATION_PROGRESS"
-    const val ACTION_GENERATION_FINISH = "com.tauritavern.client.action.AI_GENERATION_FINISH"
+    const val ACTION_GENERATION_START = "com.lumentavern.client.action.AI_GENERATION_START"
+    const val ACTION_GENERATION_PROGRESS = "com.lumentavern.client.action.AI_GENERATION_PROGRESS"
+    const val ACTION_GENERATION_FINISH = "com.lumentavern.client.action.AI_GENERATION_FINISH"
 
-    const val EXTRA_TASK_ID = "com.tauritavern.client.extra.TASK_ID"
-    const val EXTRA_OUTPUT_TOKENS = "com.tauritavern.client.extra.OUTPUT_TOKENS"
-    const val EXTRA_OUTCOME = "com.tauritavern.client.extra.OUTCOME"
-    const val EXTRA_STATUS_CODE = "com.tauritavern.client.extra.STATUS_CODE"
+    const val EXTRA_TASK_ID = "com.lumentavern.client.extra.TASK_ID"
+    const val EXTRA_OUTPUT_TOKENS = "com.lumentavern.client.extra.OUTPUT_TOKENS"
+    const val EXTRA_OUTCOME = "com.lumentavern.client.extra.OUTCOME"
+    const val EXTRA_STATUS_CODE = "com.lumentavern.client.extra.STATUS_CODE"
     const val EXTRA_SHOW_COMPLETION_NOTIFICATION =
-      "com.tauritavern.client.extra.SHOW_COMPLETION_NOTIFICATION"
+      "com.lumentavern.client.extra.SHOW_COMPLETION_NOTIFICATION"
 
     const val OUTCOME_SUCCEEDED = "succeeded"
     const val OUTCOME_FAILED = "failed"

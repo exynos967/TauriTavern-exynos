@@ -5,7 +5,7 @@ pub(crate) fn plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         ))
         .setup(|_app, api| {
             if let Err(error) =
-                api.register_android_plugin("com.tauritavern.client", "SpeechSynthesisPlugin")
+                api.register_android_plugin("com.lumentavern.client", "SpeechSynthesisPlugin")
             {
                 tracing::warn!("Android system TTS is unavailable: {error}");
             }

@@ -66,7 +66,7 @@ CI：Stable 与 Canary 调用 `ohos.yml` 构建 aarch64，并传入各自的源�
 
 [`gen/ohos`](../src-tauri/crates/tauritavern/gen/ohos) 是 TT 自有的 DevEco 工程，与 `gen/android`、`gen/apple` 一样纳入版本控制，不要用 `ohos init` 重新生成。它持有：
 
-- 包名 `com.tauritavern.client`；
+- 包名 `com.lumentavern.client`；
 - 图标、权限、设备类型、未签名配置；
 - 屏幕方向：随传感器旋转，受系统旋转开关控制（`auto_rotation_restricted`）；
 - Ability 入口：插件桥初始化与返回键桥。

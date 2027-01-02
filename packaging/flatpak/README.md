@@ -1,6 +1,6 @@
 # Flatpak packaging
 
-The manifest builds TauriTavern from source inside the GNOME SDK. JavaScript
+The manifest builds LumenTavern from source inside the GNOME SDK. JavaScript
 and Rust dependencies are downloaded by `flatpak-builder`, then consumed
 offline during the build.
 
@@ -19,7 +19,7 @@ without installing it:
 ```bash
 flatpak-builder --run \
   .flatpak-build \
-  packaging/flatpak/com.tauritavern.client.yml \
+  packaging/flatpak/com.lumentavern.client.yml \
   tauritavern
 ```
 

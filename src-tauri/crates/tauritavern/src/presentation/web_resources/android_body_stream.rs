@@ -73,7 +73,7 @@ fn throw_io_error(env: &mut JNIEnv, message: String) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_tauritavern_client_HostResourceBodyStream_read(
+pub extern "system" fn Java_com_lumentavern_client_HostResourceBodyStream_read(
     mut env: JNIEnv,
     _class: JClass,
     id: jlong,
@@ -103,7 +103,7 @@ pub extern "system" fn Java_com_tauritavern_client_HostResourceBodyStream_read(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_tauritavern_client_HostResourceBodyStream_close(
+pub extern "system" fn Java_com_lumentavern_client_HostResourceBodyStream_close(
     _env: JNIEnv,
     _class: JClass,
     id: jlong,

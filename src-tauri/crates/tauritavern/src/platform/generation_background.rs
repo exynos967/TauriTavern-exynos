@@ -44,7 +44,7 @@ mod android {
         GenerationBackgroundOutcome, GenerationBackgroundRuntime, GenerationNotice,
     };
 
-    const PLUGIN_IDENTIFIER: &str = "com.tauritavern.client";
+    const PLUGIN_IDENTIFIER: &str = "com.lumentavern.client";
 
     pub(crate) fn plugin<R: Runtime>() -> TauriPlugin<R> {
         Builder::new("generation-background")

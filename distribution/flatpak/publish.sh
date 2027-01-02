@@ -5,7 +5,7 @@ set -euo pipefail
 export AWS_REQUEST_CHECKSUM_CALCULATION="${AWS_REQUEST_CHECKSUM_CALCULATION:-when_required}"
 export AWS_RESPONSE_CHECKSUM_VALIDATION="${AWS_RESPONSE_CHECKSUM_VALIDATION:-when_required}"
 
-readonly APP_ID="com.tauritavern.client"
+readonly APP_ID="com.lumentavern.client"
 readonly APP_ARCH="${FLATPAK_ARCH:-x86_64}"
 readonly APP_BRANCH="stable"
 readonly APP_REF="app/${APP_ID}/${APP_ARCH}/${APP_BRANCH}"
@@ -101,7 +101,7 @@ fi
 # delta generation on subsequent publishes.
 mkdir -p "$repository_dir/refs/remotes"
 
-release_subject="TauriTavern ${RELEASE_VERSION}"
+release_subject="LumenTavern ${RELEASE_VERSION}"
 release_tag_line="Release tag: ${RELEASE_TAG}"
 source_commit_line="Source commit: ${RELEASE_COMMIT}"
 release_body="${release_tag_line}"$'\n'"${source_commit_line}"
@@ -146,15 +146,15 @@ gpg --batch --homedir "$GNUPG_HOME" --armor \
     die "unable to export Flatpak repository public key"
 
 flatpak build-update-repo \
-    --comment="Official TauriTavern Flatpak repository" \
+    --comment="Official LumenTavern Flatpak repository" \
     --default-branch="$APP_BRANCH" \
-    --description="Official stable Flatpak builds of TauriTavern" \
+    --description="Official stable Flatpak builds of LumenTavern" \
     --generate-static-deltas \
     --gpg-homedir="$GNUPG_HOME" \
     --gpg-import="$public_key" \
     --gpg-sign="$LINUX_REPOSITORY_SIGNING_FPR" \
-    --homepage="https://github.com/Darkatse/TauriTavern" \
-    --title="TauriTavern" \
+    --homepage="https://github.com/exynos967/LumenTavern" \
+    --title="LumenTavern" \
     "$repository_dir"
 
 [[ -s "$repository_dir/summary" && -s "$repository_dir/summary.sig" ]] ||
@@ -164,11 +164,11 @@ gpg_key="$(base64 --wrap=0 "$public_key")"
 {
     printf '%s\n' \
         "[Flatpak Repo]" \
-        "Title=TauriTavern" \
-        "Comment=Official TauriTavern Flatpak repository" \
-        "Description=Official stable Flatpak builds of TauriTavern" \
+        "Title=LumenTavern" \
+        "Comment=Official LumenTavern Flatpak repository" \
+        "Description=Official stable Flatpak builds of LumenTavern" \
         "Url=${REPOSITORY_URL}/repo/" \
-        "Homepage=https://github.com/Darkatse/TauriTavern" \
+        "Homepage=https://github.com/exynos967/LumenTavern" \
         "DefaultBranch=${APP_BRANCH}" \
         "GPGKey=${gpg_key}"
 } >"$descriptor"

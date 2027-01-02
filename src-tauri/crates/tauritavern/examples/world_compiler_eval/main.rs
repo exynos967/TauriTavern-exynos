@@ -618,24 +618,36 @@ struct ResolvedHostDataPaths {
     grant_candidate_app_roots: Vec<PathBuf>,
 }
 
-fn default_app_root() -> Option<PathBuf> {
+fn default_app_data_base_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        env::var_os("HOME").map(|home| {
-            PathBuf::from(home).join("Library/Application Support/com.tauritavern.client")
-        })
+        env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
     }
     #[cfg(target_os = "windows")]
     {
-        env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("com.tauritavern.client"))
+        env::var_os("APPDATA").map(PathBuf::from)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-            .map(|base| base.join("com.tauritavern.client"))
     }
+}
+
+fn default_app_root() -> Option<PathBuf> {
+    let base = default_app_data_base_dir()?;
+    let primary = base.join("com.lumentavern.client");
+    if primary.exists() {
+        return Some(primary);
+    }
+    // Smooth fallback to the legacy com.tauritavern.client directory when
+    // com.lumentavern.client has not been created/migrated yet.
+    let legacy = base.join("com.tauritavern.client");
+    if legacy.exists() {
+        return Some(legacy);
+    }
+    Some(primary)
 }
 
 fn read_runtime_json_data_root(app_root: &Path) -> Option<PathBuf> {

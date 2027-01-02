@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly APP_ID="com.tauritavern.client"
+readonly APP_ID="com.lumentavern.client"
 readonly IDENTITY_FILE="packaging/flatpak/build-identity.env"
 readonly PNPM_CLI="flatpak-pnpm/bin/pnpm.cjs"
 
@@ -54,7 +54,7 @@ mapfile -t staging_roots < <(
 cp -a "${staging_roots[0]}/." "$FLATPAK_DEST/"
 
 desktop_dir="$FLATPAK_DEST/share/applications"
-desktop_source="$desktop_dir/TauriTavern.desktop"
+desktop_source="$desktop_dir/LumenTavern.desktop"
 desktop_target="$desktop_dir/$APP_ID.desktop"
 [[ -f "$desktop_source" ]] ||
     die "Tauri staging tree did not contain $desktop_source"
@@ -84,7 +84,7 @@ metainfo="$FLATPAK_DEST/share/metainfo/$APP_ID.metainfo.xml"
 [[ -f "$metainfo" ]] ||
     die "Tauri staging tree did not contain $metainfo"
 sed -i \
-    "s#<launchable type=\"desktop-id\">TauriTavern.desktop</launchable>#<launchable type=\"desktop-id\">$APP_ID.desktop</launchable>#" \
+    "s#<launchable type=\"desktop-id\">LumenTavern.desktop</launchable>#<launchable type=\"desktop-id\">$APP_ID.desktop</launchable>#" \
     "$metainfo"
 grep -F "<launchable type=\"desktop-id\">$APP_ID.desktop</launchable>" "$metainfo" >/dev/null ||
     die "failed to normalize the AppStream launchable ID"

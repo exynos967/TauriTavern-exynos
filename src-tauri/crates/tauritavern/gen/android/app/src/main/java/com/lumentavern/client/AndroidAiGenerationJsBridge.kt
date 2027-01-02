@@ -1,4 +1,4 @@
-package com.tauritavern.client
+package com.lumentavern.client
 
 import android.os.Build
 import android.os.Handler

@@ -574,20 +574,20 @@ fn backup_data() -> Result<()> {
         let global_path = if cfg!(target_os = "windows") {
             env::var("APPDATA")
                 .ok()
-                .map(|p| Path::new(&p).join("com.tauritavern.client").join("data"))
+                .map(|p| Path::new(&p).join("com.lumentavern.client").join("data"))
         } else if cfg!(target_os = "macos") {
             env::var("HOME").ok().map(|p| {
-                Path::new(&p).join("Library/Application Support/com.tauritavern.client/data")
+                Path::new(&p).join("Library/Application Support/com.lumentavern.client/data")
             })
         } else {
             // Linux: XDG_CONFIG_HOME or ~/.config
             env::var("XDG_CONFIG_HOME")
                 .ok()
-                .map(|p| Path::new(&p).join("com.tauritavern.client/data"))
+                .map(|p| Path::new(&p).join("com.lumentavern.client/data"))
                 .or_else(|| {
                     env::var("HOME")
                         .ok()
-                        .map(|p| Path::new(&p).join(".config/com.tauritavern.client/data"))
+                        .map(|p| Path::new(&p).join(".config/com.lumentavern.client/data"))
                 })
         };
 
@@ -696,20 +696,20 @@ fn clean_webview2_cache() -> Result<()> {
     let cache_path = if cfg!(target_os = "windows") {
         env::var("LOCALAPPDATA")
             .ok()
-            .map(|p| Path::new(&p).join("com.tauritavern.client/EBWebView"))
+            .map(|p| Path::new(&p).join("com.lumentavern.client/EBWebView"))
     } else if cfg!(target_os = "macos") {
         env::var("HOME")
             .ok()
-            .map(|p| Path::new(&p).join("Library/Caches/com.tauritavern.client"))
+            .map(|p| Path::new(&p).join("Library/Caches/com.lumentavern.client"))
     } else {
         // Linux
         env::var("XDG_CACHE_HOME")
             .ok()
-            .map(|p| Path::new(&p).join("com.tauritavern.client"))
+            .map(|p| Path::new(&p).join("com.lumentavern.client"))
             .or_else(|| {
                 env::var("HOME")
                     .ok()
-                    .map(|p| Path::new(&p).join(".cache/com.tauritavern.client"))
+                    .map(|p| Path::new(&p).join(".cache/com.lumentavern.client"))
             })
     };
 
@@ -1217,20 +1217,20 @@ fn view_logs() -> Result<()> {
         let global_path = if cfg!(target_os = "windows") {
             env::var("APPDATA")
                 .ok()
-                .map(|p| Path::new(&p).join("com.tauritavern.client").join("logs"))
+                .map(|p| Path::new(&p).join("com.lumentavern.client").join("logs"))
         } else if cfg!(target_os = "macos") {
             env::var("HOME")
                 .ok()
-                .map(|p| Path::new(&p).join("Library/Logs/com.tauritavern.client"))
+                .map(|p| Path::new(&p).join("Library/Logs/com.lumentavern.client"))
         } else {
             // Linux: XDG_DATA_HOME or ~/.local/share
             env::var("XDG_DATA_HOME")
                 .ok()
-                .map(|p| Path::new(&p).join("com.tauritavern.client/logs"))
+                .map(|p| Path::new(&p).join("com.lumentavern.client/logs"))
                 .or_else(|| {
                     env::var("HOME")
                         .ok()
-                        .map(|p| Path::new(&p).join(".local/share/com.tauritavern.client/logs"))
+                        .map(|p| Path::new(&p).join(".local/share/com.lumentavern.client/logs"))
                 })
         };
 

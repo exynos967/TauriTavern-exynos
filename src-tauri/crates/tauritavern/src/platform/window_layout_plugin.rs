@@ -18,7 +18,7 @@ pub fn plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .setup(|app, api| {
             #[cfg(target_os = "android")]
             let handle =
-                api.register_android_plugin("com.tauritavern.client", "WindowLayoutPlugin")?;
+                api.register_android_plugin("com.lumentavern.client", "WindowLayoutPlugin")?;
             #[cfg(target_env = "ohos")]
             let handle = api.register_ohos_plugin()?;
             app.manage(WindowLayoutPlugin(handle));

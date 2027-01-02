@@ -12,7 +12,7 @@ pub fn plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .setup(|app, api| {
             #[cfg(target_os = "android")]
             let handle =
-                api.register_android_plugin("com.tauritavern.client", "PageProxyPlugin")?;
+                api.register_android_plugin("com.lumentavern.client", "PageProxyPlugin")?;
             #[cfg(target_env = "ohos")]
             let handle = api.register_ohos_plugin()?;
             app.manage(PageProxyPlugin(handle));

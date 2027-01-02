@@ -8,7 +8,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
-package com.tauritavern.client
+package com.lumentavern.client
 
 import android.net.Uri
 import android.webkit.*

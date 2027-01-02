@@ -6,7 +6,7 @@ readonly BUILDER_TOOLS_REPOSITORY="https://github.com/flatpak/flatpak-builder-to
 readonly BUILDER_TOOLS_COMMIT="737c0085912f9f7dabf9341d4608e2a77a51a73a"
 readonly PNPM_OUTPUT="packaging/flatpak/pnpm-sources.json"
 readonly CARGO_OUTPUT="packaging/flatpak/cargo-sources.json"
-readonly FLATPAK_MANIFEST="packaging/flatpak/com.tauritavern.client.yml"
+readonly FLATPAK_MANIFEST="packaging/flatpak/com.lumentavern.client.yml"
 
 die() {
     printf 'error: %s\n' "$*" >&2
@@ -31,7 +31,7 @@ for command_name in git node uv; do
 done
 
 repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" ||
-    die "run this script from the TauriTavern Git checkout"
+    die "run this script from the LumenTavern Git checkout"
 cd "$repo_root"
 
 package_manager="$(node -p 'require("./package.json").packageManager')"

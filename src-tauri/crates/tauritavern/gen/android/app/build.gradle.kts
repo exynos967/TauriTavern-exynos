@@ -19,10 +19,10 @@ val tauriProperties = Properties().apply {
 
 android {
     compileSdk = 36
-    namespace = "com.tauritavern.client"
+    namespace = "com.lumentavern.client"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "com.tauritavern.client"
+        applicationId = "com.lumentavern.client"
         minSdk = 26
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
@@ -122,8 +122,8 @@ rust {
 }
 
 tasks.withType<KotlinCompile>().configureEach {
-    exclude("**/com/tauritavern/client/generated/RustWebChromeClient.kt")
-    exclude("**/com/tauritavern/client/generated/RustWebViewClient.kt")
+    exclude("**/com/lumentavern/client/generated/RustWebChromeClient.kt")
+    exclude("**/com/lumentavern/client/generated/RustWebViewClient.kt")
 }
 
 dependencies {

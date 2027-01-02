@@ -50,7 +50,7 @@ pub(crate) fn plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("lan-discovery")
         .setup(|app, api| {
             let handle = api
-                .register_android_plugin("com.tauritavern.client", "LanDiscoveryPlugin")
+                .register_android_plugin("com.lumentavern.client", "LanDiscoveryPlugin")
                 .map_err(|error| error.to_string());
             // Keep a discovery failure local to discovery; existing HTTPS Sync can still run.
             app.manage(AndroidLanDiscovery { handle });

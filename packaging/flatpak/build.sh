@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly APP_ID="com.tauritavern.client"
+readonly APP_ID="com.lumentavern.client"
 readonly MANIFEST="packaging/flatpak/${APP_ID}.yml"
 readonly IDENTITY_FILE="packaging/flatpak/build-identity.env"
 readonly BUILD_DIR="${TAURITAVERN_FLATPAK_BUILD_DIR:-.flatpak-build}"
@@ -18,7 +18,7 @@ command -v git >/dev/null 2>&1 ||
     die "git is required"
 
 repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" ||
-    die "run this script from the TauriTavern Git checkout"
+    die "run this script from the LumenTavern Git checkout"
 cd "$repo_root"
 
 [[ ! -e "$IDENTITY_FILE" ]] ||

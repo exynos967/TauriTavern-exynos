@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "TauriTavern",
+  "productName": "LumenTavern",
   "version": "2.5.1",
-  "identifier": "com.tauritavern.client",
+  "identifier": "com.lumentavern.client",
   "build": {
     "beforeBuildCommand": {
       "script": "node scripts/tauri-before-build.mjs",
@@ -22,7 +22,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "TauriTavern",
+        "title": "LumenTavern",
         "width": 1280,
         "height": 800,
         "minWidth": 800,
@@ -60,7 +60,7 @@
       "appimage": {
         "bundleMediaFramework": true,
         "files": {
-          "/usr/share/metainfo/com.tauritavern.client.metainfo.xml": "bundle/linux/com.tauritavern.client.metainfo.xml"
+          "/usr/share/metainfo/com.lumentavern.client.metainfo.xml": "bundle/linux/com.lumentavern.client.metainfo.xml"
         }
       },
       "deb": {
@@ -69,9 +69,9 @@
           "gstreamer1.0-plugins-base",
           "gstreamer1.0-plugins-good"
         ],
-        "desktopTemplate": "bundle/linux/TauriTavern.desktop",
+        "desktopTemplate": "bundle/linux/LumenTavern.desktop",
         "files": {
-          "/usr/share/metainfo/com.tauritavern.client.metainfo.xml": "bundle/linux/com.tauritavern.client.metainfo.xml"
+          "/usr/share/metainfo/com.lumentavern.client.metainfo.xml": "bundle/linux/com.lumentavern.client.metainfo.xml"
         }
       },
       "rpm": {
@@ -84,9 +84,9 @@
           "gstreamer1(element-appsink)()(64bit)",
           "gstreamer1(element-autoaudiosink)()(64bit)"
         ],
-        "desktopTemplate": "bundle/linux/TauriTavern.desktop",
+        "desktopTemplate": "bundle/linux/LumenTavern.desktop",
         "files": {
-          "/usr/share/metainfo/com.tauritavern.client.metainfo.xml": "bundle/linux/com.tauritavern.client.metainfo.xml"
+          "/usr/share/metainfo/com.lumentavern.client.metainfo.xml": "bundle/linux/com.lumentavern.client.metainfo.xml"
         }
       }
     },

@@ -54,7 +54,7 @@ toggle_block() {
 
 configure_android() {
   local gradle="${ROOT_DIR}/src-tauri/crates/tauritavern/gen/android/app/build.gradle.kts"
-  local activity="${ROOT_DIR}/src-tauri/crates/tauritavern/gen/android/app/src/main/java/com/tauritavern/client/MainActivity.kt"
+  local activity="${ROOT_DIR}/src-tauri/crates/tauritavern/gen/android/app/src/main/java/com/lumentavern/client/MainActivity.kt"
 
   toggle_block \
     "${gradle}" \

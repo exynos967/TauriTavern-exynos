@@ -57,7 +57,7 @@ nix run github:exynos967/LumenTavern/<release-tag>
 
 ## Flatpak
 
-`packaging/flatpak/` 提供基于 GNOME 50 SDK 的源码构建 manifest（App ID 保持 `com.tauritavern.client`）。pnpm 与 Cargo
+`packaging/flatpak/` 提供基于 GNOME 50 SDK 的源码构建 manifest（App ID 为 `com.lumentavern.client`）。pnpm 与 Cargo
 依赖由 lockfile 生成固定清单，构建阶段不访问网络；Tauri 的 DEB staging tree
 只用于复用资源安装布局，不复用 Ubuntu 构建的二进制。
 
