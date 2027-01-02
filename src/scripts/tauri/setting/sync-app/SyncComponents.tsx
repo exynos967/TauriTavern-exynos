@@ -200,7 +200,7 @@ export function SyncDeviceCard({
                     {card.online && <span className="tt-sync-device-pill is-online">{tr('Online')}</span>}
                 </div>
                 <div className="tt-sync-device-meta">
-                    <code>{isLan ? 'LAN' : 'TT-Sync'}</code>
+                    <code>{isLan ? 'LAN' : 'LT-Sync'}</code>
                     <span>{secondaryLine}</span>
                     <span>{tr('Last sync')}: {lastSyncText}</span>
                 </div>

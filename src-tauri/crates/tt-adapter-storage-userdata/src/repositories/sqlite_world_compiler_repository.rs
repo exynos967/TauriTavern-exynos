@@ -739,7 +739,7 @@ mod tests {
 
         // Opening via SqliteLibrary must migrate v11 -> current schema automatically.
         let lib = SqliteLibrary::open(temp.path()).expect("migrate v11 -> current schema");
-        assert_eq!(SCHEMA_VERSION, 15);
+        assert_eq!(SCHEMA_VERSION, 16);
         assert_eq!(
             lib.get_meta("schema_version").expect("schema_version"),
             Some(SCHEMA_VERSION.to_string())
@@ -2414,7 +2414,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_direct_lore_policy_roundtrips_through_real_sqlite() {
-        assert_eq!(SCHEMA_VERSION, 15);
+        assert_eq!(SCHEMA_VERSION, 16);
 
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = SqliteLibrary::open(temp.path()).expect("open isolated sqlite");
@@ -2578,7 +2578,7 @@ mod tests {
 
         // 2. Reopening migrates v13 -> current schema automatically.
         let lib = SqliteLibrary::open(temp.path()).expect("migrate v13 -> current schema");
-        assert_eq!(SCHEMA_VERSION, 15);
+        assert_eq!(SCHEMA_VERSION, 16);
         assert_eq!(
             lib.get_meta("schema_version").expect("schema_version"),
             Some(SCHEMA_VERSION.to_string())

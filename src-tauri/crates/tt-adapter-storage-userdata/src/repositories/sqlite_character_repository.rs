@@ -12,9 +12,9 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 #[cfg(test)]
 use crate::png_card_metadata::read_character_data_from_png;
 use crate::png_card_metadata::{
-    CharacterPngReadOutcome, estimated_card_png_len, is_png_bytes,
-    read_character_data_from_png_classified, read_character_data_from_png_file,
-    strip_character_data_from_png, strip_character_data_from_png_file, write_character_data_to_png,
+    CharacterPngReadOutcome, is_png_bytes, read_character_data_from_png_classified,
+    read_character_data_from_png_file, strip_character_data_from_png,
+    strip_character_data_from_png_file, write_character_data_to_png,
     write_character_data_to_png_writer,
 };
 use crate::repositories::character_avatar_outbox::{
@@ -209,37 +209,6 @@ fn stream_character_png_to_writer_blocking(
             output,
         ),
     }
-}
-
-pub(crate) fn project_character_png_bytes_blocking(
-    characters_dir: &Path,
-    stem: &str,
-    full_card_json: &str,
-) -> Result<Vec<u8>, DomainError> {
-    let mut png = Vec::new();
-    match open_character_avatar_source_blocking(characters_dir, stem)? {
-        Some(file) => {
-            let avatar_len = file
-                .metadata()
-                .ok()
-                .and_then(|meta| usize::try_from(meta.len()).ok())
-                .unwrap_or(0);
-            png.reserve(estimated_card_png_len(avatar_len, full_card_json.len()));
-            write_character_data_to_png_writer(file, full_card_json, &mut png)?;
-        }
-        None => {
-            png.reserve(estimated_card_png_len(
-                PLACEHOLDER_AVATAR_PNG.len(),
-                full_card_json.len(),
-            ));
-            write_character_data_to_png_writer(
-                std::io::Cursor::new(PLACEHOLDER_AVATAR_PNG),
-                full_card_json,
-                &mut png,
-            )?;
-        }
-    }
-    Ok(png)
 }
 
 const MAX_CHARACTER_CACHE_ENTRIES: usize = 8;
@@ -2777,6 +2746,62 @@ mod sqlite_truth_tests {
         .to_string()
     }
 
+    fn build_character_lrec_mutation(
+        avatar: &str,
+        card_json: &str,
+        modified_ms: u64,
+    ) -> tt_ports::sync::SyncProjectedMutation {
+        use crate::SqliteSyncProjection;
+        use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+
+        let scratch = tempfile::tempdir().expect("scratch tempdir for LREC encoding");
+        let scratch_lib = SqliteLibrary::open(scratch.path()).expect("open scratch sqlite");
+        let decoded = decode_character(card_json).expect("decode test card");
+        let row = SqliteCharacterRepository::build_db_row(
+            &decoded,
+            card_json,
+            avatar,
+            0,
+            modified_ms as i64,
+            modified_ms as i64,
+        )
+        .expect("build scratch character row");
+        scratch_lib
+            .with_tx(|tx| {
+                exec(
+                    tx,
+                    "INSERT INTO characters (
+                        avatar, name, chat_stem, shallow_json, full_card_json,
+                        png_size, png_mtime_ms, png_ctime_ms, updated_at_ms, revision
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
+                    params![
+                        row.avatar,
+                        row.name,
+                        row.chat_stem,
+                        row.shallow_json,
+                        row.full_card_json,
+                        row.png_size,
+                        row.png_mtime_ms,
+                        row.png_ctime_ms,
+                        modified_ms as i64,
+                    ],
+                    "Seed scratch character row for LREC projection",
+                )
+            })
+            .expect("seed scratch character row");
+
+        let sync_path = crate::sqlite_sync_projection::encode_character_sync_path(avatar);
+        let projected = SqliteSyncProjection::new(scratch_lib)
+            .read_projected_file(&sync_path, true)
+            .expect("project character LREC")
+            .expect("projected character LREC file");
+        SyncProjectedMutation::Upsert {
+            relative_path: projected.relative_path,
+            bytes: projected.bytes,
+            modified_ms,
+        }
+    }
+
     #[tokio::test]
     async fn sqlite_sole_truth_stores_pure_avatar_png_and_metadata_update_skips_disk_rewrite() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -3658,13 +3683,15 @@ mod sqlite_truth_tests {
 
         let proj =
             SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+        assert!(proj.owns_sync_path("default-user/characters/UpperHero.png"));
+        assert!(!proj.owns_sync_path("default-user/characters/UpperHero/smile.png"));
         let scanned = proj
-            .scan_selected_metadata(&|rel| rel.starts_with("default-user/characters/"), true)
+            .scan_selected_metadata(&|rel| rel.starts_with("_lumen/records/characters/"), true)
             .unwrap();
         assert_eq!(scanned.len(), 1);
         assert_eq!(
             scanned[0].relative_path,
-            "default-user/characters/UpperHero.png"
+            crate::sqlite_sync_projection::encode_character_sync_path("UpperHero.png")
         );
         let read_back = proj
             .read_projected_file(&scanned[0].relative_path, true)
@@ -3707,14 +3734,15 @@ mod sqlite_truth_tests {
         );
     }
 
-    /// R2-P1-04: After startup (`repo.migrated_checked == true`), if Sync commits new metadata B
-    /// to SQLite while avatar B fails to publish, calling `duplicate` or `rename` on the SAME
-    /// repository instance WITHOUT restarting MUST fail closed instead of copying stale avatar A.
+    /// R2-P1-04: After startup (`repo.migrated_checked == true`), if new metadata B is committed
+    /// to SQLite while pending avatar B fails to publish, outbound Sync scan as well as
+    /// `duplicate` and `rename` on the SAME repository instance WITHOUT restarting MUST fail
+    /// closed instead of copying stale avatar A.
     #[tokio::test]
     async fn sync_publish_failure_blocks_same_process_duplicate_and_rename_without_restart() {
         use crate::SqliteSyncProjection;
         use crate::repositories::character_avatar_outbox::test_hooks::ScopedAvatarPublishFailure;
-        use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+        use tt_ports::sync::SyncPrimaryStorageProjection;
 
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
@@ -3735,6 +3763,7 @@ mod sqlite_truth_tests {
 
         let avatar_a = make_solid_png(220, 10, 10);
         let avatar_b = make_solid_png(10, 220, 20);
+        let pure_avatar_b = strip_character_data_from_png(&avatar_b).unwrap();
         let card_a_file = temp.path().join("alice_a.png");
         std::fs::write(
             &card_a_file,
@@ -3746,29 +3775,30 @@ mod sqlite_truth_tests {
             .expect("initial import sets repo.migrated_checked = true");
         assert!(repo.migrated_checked.load(Ordering::Acquire));
 
-        // Sync pushes Version B while `Alice.png` publish fails persistently!
-        let card_b_png =
-            write_character_data_to_png(&avatar_b, &sample_card("Alice", "Version B")).unwrap();
+        // Commit Version B via Policy v2 LREC metadata upsert + pending avatar B outbox write
+        // while `Alice.png` disk publish fails persistently!
+        let mutation_b =
+            build_character_lrec_mutation("Alice.png", &sample_card("Alice", "Version B"), 9_999);
         let _fail_alice = ScopedAvatarPublishFailure::persistent(
             chars_dir.join("Alice.png"),
             "sync avatar publish blocked",
         );
+        proj.apply_mutations(&[mutation_b], true)
+            .expect("Policy v2 LREC metadata upsert commits to SQLite");
+        lib.with_tx(|tx| {
+            enqueue_pending_avatar_write_in_tx(tx, "Alice.png", &pure_avatar_b, 9_999)
+        })
+        .expect("enqueue pending avatar B");
         assert!(
-            proj.apply_mutations(
-                &[SyncProjectedMutation::Upsert {
-                    relative_path: "default-user/characters/Alice.png".to_string(),
-                    bytes: card_b_png,
-                    modified_ms: 9_999,
-                }],
-                true,
-            )
-            .is_err()
+            proj.scan_selected_metadata(&|rel| rel.starts_with("_lumen/records/characters/"), true)
+                .is_err(),
+            "outbound Sync scan MUST fail closed when pending avatar publish is blocked"
         );
 
         // WITHOUT restarting or recreating `repo`, both `duplicate` and `rename` MUST fail closed!
         assert!(
             repo.duplicate("Alice").await.is_err(),
-            "same-process duplicate MUST fail closed when Sync avatar publish is pending"
+            "same-process duplicate MUST fail closed when avatar publish is pending"
         );
         assert!(
             !chars_dir.join("Alice_1.png").exists(),
@@ -3776,7 +3806,7 @@ mod sqlite_truth_tests {
         );
         assert!(
             repo.rename("Alice", "AliceRenamed").await.is_err(),
-            "same-process rename MUST fail closed when Sync avatar publish is pending"
+            "same-process rename MUST fail closed when avatar publish is pending"
         );
         assert!(
             !chars_dir.join("AliceRenamed.png").exists(),
@@ -3796,7 +3826,13 @@ mod sqlite_truth_tests {
         );
         assert_eq!(
             std::fs::read(chars_dir.join(format!("{dup}.png"))).unwrap(),
-            strip_character_data_from_png(&avatar_b).unwrap()
+            pure_avatar_b
+        );
+        assert_eq!(
+            proj.scan_selected_metadata(&|rel| rel.starts_with("_lumen/records/characters/"), true)
+                .unwrap()
+                .len(),
+            2
         );
     }
 
@@ -3972,7 +4008,7 @@ mod sqlite_truth_tests {
     #[tokio::test]
     async fn duplicate_concurrent_sync_replace_never_produces_mixed_metadata_and_avatar() {
         use crate::SqliteSyncProjection;
-        use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+        use tt_ports::sync::SyncPrimaryStorageProjection;
 
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
@@ -3984,6 +4020,7 @@ mod sqlite_truth_tests {
         let avatar_a = make_solid_png(220, 20, 20);
         let avatar_b = make_solid_png(20, 220, 20);
         assert_ne!(avatar_a, avatar_b);
+        let pure_avatar_b = strip_character_data_from_png(&avatar_b).unwrap();
 
         let card_a_file = temp.path().join("src_a.png");
         std::fs::write(
@@ -3994,8 +4031,11 @@ mod sqlite_truth_tests {
 
         let proj =
             SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
-        let card_b_png =
-            write_character_data_to_png(&avatar_b, &sample_card("DupRace", "Version B")).unwrap();
+        let mutation_b = build_character_lrec_mutation(
+            "DupRace.png",
+            &sample_card("DupRace", "Version B"),
+            8_888,
+        );
 
         let mut repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
@@ -4009,17 +4049,14 @@ mod sqlite_truth_tests {
             .expect("import Version A");
 
         // Right after `duplicate` takes its atomic snapshot (and BEFORE committing the copy),
-        // Sync completely replaces AND publishes `DupRace.png` to Version B (leaving Outbox empty).
+        // LT-Sync Policy v2 replaces the pure disk avatar PNG + applies the LREC metadata record
+        // for `DupRace.png` to Version B (leaving Outbox empty).
+        let chars_dir_hook = chars_dir.clone();
         repo.after_duplicate_snapshot_hook = Some(Arc::new(move || {
-            proj.apply_mutations(
-                &[SyncProjectedMutation::Upsert {
-                    relative_path: "default-user/characters/DupRace.png".to_string(),
-                    bytes: card_b_png.clone(),
-                    modified_ms: 8_888,
-                }],
-                true,
-            )
-            .expect("concurrent sync replace succeeds and clears outbox");
+            std::fs::write(chars_dir_hook.join("DupRace.png"), &pure_avatar_b)
+                .expect("concurrent LT-Sync writes pure avatar B");
+            proj.apply_mutations(std::slice::from_ref(&mutation_b), true)
+                .expect("concurrent Policy v2 LREC replace succeeds");
         }));
 
         let dup = repo
@@ -4059,7 +4096,7 @@ mod sqlite_truth_tests {
     #[tokio::test]
     async fn rename_conflict_with_concurrent_sync_target_creation_preserves_sync_avatar() {
         use crate::SqliteSyncProjection;
-        use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+        use tt_ports::sync::SyncPrimaryStorageProjection;
 
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
@@ -4071,6 +4108,7 @@ mod sqlite_truth_tests {
         let avatar_alice = make_solid_png(220, 40, 40);
         let avatar_bob_sync = make_solid_png(40, 80, 240);
         assert_ne!(avatar_alice, avatar_bob_sync);
+        let pure_avatar_bob = strip_character_data_from_png(&avatar_bob_sync).unwrap();
 
         let alice_file = temp.path().join("alice.png");
         std::fs::write(
@@ -4082,9 +4120,11 @@ mod sqlite_truth_tests {
 
         let proj =
             SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
-        let bob_sync_png =
-            write_character_data_to_png(&avatar_bob_sync, &sample_card("Bob", "Sync-created Bob"))
-                .unwrap();
+        let bob_mutation = build_character_lrec_mutation(
+            "Bob.png",
+            &sample_card("Bob", "Sync-created Bob"),
+            9_001,
+        );
 
         let mut repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
@@ -4097,18 +4137,14 @@ mod sqlite_truth_tests {
             .await
             .unwrap();
 
-        // Inject concurrent Sync creating `Bob` right after Rename pre-stages its private temp
-        // file and BEFORE Rename's SQLite transaction begins.
+        // Inject concurrent LT-Sync Policy v2 creating `Bob` (pure disk PNG + LREC metadata)
+        // right after Rename pre-stages its private temp file and BEFORE Rename's SQLite tx begins.
+        let chars_dir_hook = chars_dir.clone();
         repo.before_rename_sql_hook = Some(Arc::new(move || {
-            proj.apply_mutations(
-                &[SyncProjectedMutation::Upsert {
-                    relative_path: "default-user/characters/Bob.png".to_string(),
-                    bytes: bob_sync_png.clone(),
-                    modified_ms: 9_001,
-                }],
-                true,
-            )
-            .expect("concurrent Sync creates Bob and publishes Bob.png");
+            std::fs::write(chars_dir_hook.join("Bob.png"), &pure_avatar_bob)
+                .expect("concurrent LT-Sync writes pure Bob.png");
+            proj.apply_mutations(std::slice::from_ref(&bob_mutation), true)
+                .expect("concurrent Policy v2 LREC creates Bob metadata");
         }));
 
         let err = repo
@@ -4236,7 +4272,7 @@ mod sqlite_truth_tests {
     async fn rename_rejects_stale_snapshot_when_sync_changes_only_avatar_with_same_json_and_mtime()
     {
         use crate::SqliteSyncProjection;
-        use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+        use tt_ports::sync::SyncPrimaryStorageProjection;
 
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
@@ -4248,25 +4284,23 @@ mod sqlite_truth_tests {
         let avatar_a = make_solid_png(220, 30, 30);
         let avatar_b = make_solid_png(30, 220, 180);
         assert_ne!(avatar_a, avatar_b);
+        let pure_avatar_a = strip_character_data_from_png(&avatar_a).unwrap();
+        let pure_avatar_b = strip_character_data_from_png(&avatar_b).unwrap();
 
         let identical_card_json = sample_card("Alice", "Identical Card Metadata");
-        let png_a = write_character_data_to_png(&avatar_a, &identical_card_json).unwrap();
-        let png_b = write_character_data_to_png(&avatar_b, &identical_card_json).unwrap();
         let identical_mtime_ms = 10_000u64;
+        let mutation_a =
+            build_character_lrec_mutation("Alice.png", &identical_card_json, identical_mtime_ms);
+        let mutation_b =
+            build_character_lrec_mutation("Alice.png", &identical_card_json, identical_mtime_ms);
 
         let proj =
             SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
 
-        // Seed initial Alice via Sync with `modified_ms = 10_000` and avatar A.
-        proj.apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: "default-user/characters/Alice.png".to_string(),
-                bytes: png_a,
-                modified_ms: identical_mtime_ms,
-            }],
-            true,
-        )
-        .expect("seed Alice with avatar A");
+        // Seed initial Alice via Policy v2 (pure disk PNG + LREC metadata) with `modified_ms = 10_000`.
+        std::fs::write(chars_dir.join("Alice.png"), &pure_avatar_a).unwrap();
+        proj.apply_mutations(&[mutation_a], true)
+            .expect("seed Alice with avatar A");
 
         let mut repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
@@ -4280,21 +4314,16 @@ mod sqlite_truth_tests {
 
         let proj_hook =
             SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
-        let png_b_hook = png_b.clone();
-        // Right after Rename captures snapshot A (and BEFORE Rename's SQLite tx), Sync updates
-        // Alice with IDENTICAL JSON, IDENTICAL `modified_ms = 10_000`, and DIFFERENT avatar B,
-        // completing avatar B publication and draining the outbox completely!
+        let chars_dir_hook = chars_dir.clone();
+        // Right after Rename captures snapshot A (and BEFORE Rename's SQLite tx), LT-Sync Policy v2
+        // updates Alice with IDENTICAL JSON, IDENTICAL `modified_ms = 10_000`, and DIFFERENT pure
+        // disk avatar B (bumping monotonic internal `characters.revision` and refreshing disk stats).
         repo.before_rename_sql_hook = Some(Arc::new(move || {
+            std::fs::write(chars_dir_hook.join("Alice.png"), &pure_avatar_b)
+                .expect("concurrent LT-Sync writes pure avatar B");
             proj_hook
-                .apply_mutations(
-                    &[SyncProjectedMutation::Upsert {
-                        relative_path: "default-user/characters/Alice.png".to_string(),
-                        bytes: png_b_hook.clone(),
-                        modified_ms: identical_mtime_ms,
-                    }],
-                    true,
-                )
-                .expect("concurrent Sync avatar-only update succeeds and clears outbox");
+                .apply_mutations(std::slice::from_ref(&mutation_b), true)
+                .expect("concurrent Policy v2 LREC upsert bumps revision");
         }));
 
         let err = repo
@@ -5529,12 +5558,12 @@ mod sqlite_truth_tests {
         assert_eq!(sink.entries[0].0, "characters/Alice.png");
         assert_eq!(
             sink.entries[0].1,
-            project_character_png_bytes_blocking(&chars_dir, "Alice", &card_alice).unwrap()
+            write_character_data_to_png(&disk_avatar, &card_alice).unwrap()
         );
         assert_eq!(sink.entries[1].0, "characters/Bob.png");
         assert_eq!(
             sink.entries[1].1,
-            project_character_png_bytes_blocking(&chars_dir, "Bob", &card_bob).unwrap()
+            write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &card_bob).unwrap()
         );
 
         struct CancelAfterOneSink {

@@ -1,501 +1,508 @@
 use std::collections::BTreeMap;
 
-use tt_adapter_storage_core::{ALL_SYNC_PRESET_BUCKETS, SyncPresetBucket, validate_preset_name};
+use tt_adapter_storage_core::{ALL_SYNC_PRESET_BUCKETS, SyncPresetBucket};
 use tt_contracts::client_asset_paths::validate_path_segment;
-use tt_contracts::settings::{
-    APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
-};
 use tt_ports::sync::SyncProjectedMutation;
 
-use crate::repositories::character_avatar_outbox::strip_png_extension_ci;
+use crate::repositories::character_avatar_outbox::{
+    canonical_character_avatar, strip_png_extension_ci,
+};
 
-pub(super) const MCP_ZERO_FORK_SYNC_PREFIX: &str = "_tauritavern/extension-store/.tauritavern/mcp";
-pub(super) const MCP_LEGACY_SYNC_PREFIX: &str = "_tauritavern/mcp";
+use super::key_codec::{decode_record_key, encode_record_path};
 
-pub(super) const SETTINGS_SECTIONS: [(&str, &str); 5] = [
-    ("core", CORE_FILE),
-    ("appearance", APPEARANCE_FILE),
-    ("presets", PRESETS_FILE),
-    ("layout", LAYOUT_FILE),
-    ("persona_state", PERSONA_STATE_FILE),
+pub(super) const PREFIX_CHARACTER_AVATAR_PNG: &str = "default-user/characters";
+
+pub(super) const PATH_SETTINGS_CORE: &str = "_lumen/records/settings/core.lrec.zst";
+pub(super) const PATH_SETTINGS_APPEARANCE: &str = "_lumen/records/settings/appearance.lrec.zst";
+pub(super) const PATH_SETTINGS_PRESETS: &str = "_lumen/records/settings/presets.lrec.zst";
+pub(super) const PATH_SETTINGS_LAYOUT: &str = "_lumen/records/settings/layout.lrec.zst";
+pub(super) const PATH_SETTINGS_PERSONA_STATE: &str =
+    "_lumen/records/settings/persona_state.lrec.zst";
+pub(super) const PATH_SECRETS_API_KEYS: &str = "_lumen/records/secrets/api_keys.lrec.zst";
+pub(super) const PREFIX_SECRETS_MCP_HEADERS: &str = "_lumen/records/secrets/mcp_headers";
+
+pub(super) const PREFIX_CHARACTERS: &str = "_lumen/records/characters";
+pub(super) const PREFIX_CHATS_CHARACTER: &str = "_lumen/records/chats/character";
+pub(super) const PREFIX_CHAT_STORE_CHARACTER: &str = "_lumen/records/chat_store/character";
+pub(super) const PREFIX_GROUPS: &str = "_lumen/records/groups";
+pub(super) const PREFIX_CHATS_GROUP: &str = "_lumen/records/chats/group";
+pub(super) const PREFIX_CHAT_STORE_GROUP: &str = "_lumen/records/chat_store/group";
+pub(super) const PREFIX_WORLD_BOOKS: &str = "_lumen/records/world_books";
+pub(super) const PREFIX_WORLD_COMPILER_IR: &str = "_lumen/records/world_compiler_ir";
+pub(super) const PREFIX_PRESETS: &str = "_lumen/records/presets";
+pub(super) const PREFIX_QUICK_REPLIES: &str = "_lumen/records/quick_replies";
+pub(super) const PREFIX_THEMES: &str = "_lumen/records/themes";
+pub(super) const PREFIX_MOVING_UI: &str = "_lumen/records/moving_ui";
+pub(super) const PREFIX_MCP: &str = "_lumen/records/mcp";
+pub(super) const PREFIX_EXTENSION_KV: &str = "_lumen/records/extension_kv";
+pub(super) const PREFIX_CHAT_BACKUPS: &str = "_lumen/records/chat_backups";
+pub(super) const PREFIX_SETTINGS_SNAPSHOTS: &str = "_lumen/records/settings_snapshots";
+pub(super) const PREFIX_AGENT_PROFILES: &str = "_lumen/records/agent_profiles";
+pub(super) const PREFIX_LLM_CONNECTIONS: &str = "_lumen/records/llm_connections";
+pub(super) const PREFIX_AGENT_PERSISTENT_STATES: &str = "_lumen/records/agent_persistent_states";
+pub(super) const PREFIX_AGENT_RUNS_JOURNAL: &str = "_lumen/records/agent_runs/journal";
+pub(super) const PREFIX_AGENT_RUNS_CONTEXT: &str = "_lumen/records/agent_runs/context";
+pub(super) const PREFIX_AGENT_RUNS_TASKS: &str = "_lumen/records/agent_runs/tasks";
+pub(super) const PREFIX_AGENT_RUNS_CHECKPOINTS: &str = "_lumen/records/agent_runs/checkpoints";
+
+pub(super) const SIMPLE_SETTINGS_SECTIONS: [(&str, &str); 3] = [
+    ("presets", PATH_SETTINGS_PRESETS),
+    ("layout", PATH_SETTINGS_LAYOUT),
+    ("persona_state", PATH_SETTINGS_PERSONA_STATE),
 ];
 
-pub(super) const NATIVE_SETTINGS: [(&str, &str); 2] = [
-    ("tauritavern", "default-user/tauritavern-settings.json"),
-    ("dynamic_theme", "default-user/settings/dynamic-theme.json"),
-];
-
-#[derive(Debug, Eq, PartialEq)]
-pub(super) struct NamedJsonTable {
-    pub(super) dir: &'static str,
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) struct NamedJsonDomain {
+    pub(super) prefix: &'static str,
     pub(super) table: &'static str,
     pub(super) key_col: &'static str,
     pub(super) label: &'static str,
+    pub(super) kind: NamedJsonKind,
 }
 
-pub(super) const NAMED_JSON_TABLES: [NamedJsonTable; 6] = [
-    NamedJsonTable {
-        dir: "default-user/groups",
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum NamedJsonKind {
+    Group,
+    QuickReply,
+    Theme,
+    MovingUi,
+    AgentProfile,
+    LlmConnection,
+}
+
+pub(super) const NAMED_JSON_DOMAINS: [NamedJsonDomain; 6] = [
+    NamedJsonDomain {
+        prefix: PREFIX_GROUPS,
         table: "groups",
         key_col: "id",
         label: "group",
+        kind: NamedJsonKind::Group,
     },
-    NamedJsonTable {
-        dir: "default-user/themes",
-        table: "themes",
-        key_col: "name",
-        label: "theme",
-    },
-    NamedJsonTable {
-        dir: "default-user/QuickReplies",
+    NamedJsonDomain {
+        prefix: PREFIX_QUICK_REPLIES,
         table: "quick_replies",
         key_col: "name",
         label: "quick_reply",
+        kind: NamedJsonKind::QuickReply,
     },
-    NamedJsonTable {
-        dir: "default-user/movingUI",
+    NamedJsonDomain {
+        prefix: PREFIX_THEMES,
+        table: "themes",
+        key_col: "name",
+        label: "theme",
+        kind: NamedJsonKind::Theme,
+    },
+    NamedJsonDomain {
+        prefix: PREFIX_MOVING_UI,
         table: "moving_ui_presets",
         key_col: "name",
         label: "moving_ui_preset",
+        kind: NamedJsonKind::MovingUi,
     },
-    NamedJsonTable {
-        dir: "_tauritavern/agent-profiles/profiles",
+    NamedJsonDomain {
+        prefix: PREFIX_AGENT_PROFILES,
         table: "agent_profiles",
         key_col: "id",
         label: "agent_profile",
+        kind: NamedJsonKind::AgentProfile,
     },
-    NamedJsonTable {
-        dir: "_tauritavern/llm-connections/connections",
+    NamedJsonDomain {
+        prefix: PREFIX_LLM_CONNECTIONS,
         table: "llm_connections",
         key_col: "id",
         label: "llm_connection",
+        kind: NamedJsonKind::LlmConnection,
     },
 ];
 
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum SyncTarget<'a> {
-    SettingsSection(&'static str),
-    NativeSetting(&'static str),
-    Secrets,
-    Character {
-        stem: &'a str,
-    },
-    Chat {
-        kind: &'static str,
-        owner_key: &'a str,
-        stem: &'a str,
-    },
-    ChatStore {
-        scope_kind: &'static str,
-        owner_key: &'a str,
-        owner_identity: &'a str,
-        namespace: &'a str,
-        entry_key: &'a str,
-    },
-    WorldInfo {
-        name: &'a str,
-    },
-    WorldInfoL1Overlay {
-        name: &'a str,
-    },
-    Preset {
-        bucket: &'static SyncPresetBucket,
-        name: &'a str,
-    },
-    NamedJson(&'static NamedJsonTable, &'a str),
-    ChatBackup {
-        file_name: &'a str,
-    },
-    SettingsSnapshot {
-        id: &'a str,
-    },
-    McpRegistration {
-        id: &'a str,
-    },
-    McpCatalog {
-        id: &'a str,
-    },
-    ExtensionKv {
-        namespace: &'a str,
-        table_name: &'a str,
-        entry_key: &'a str,
-    },
-    AgentRunIndex {
-        run_id: &'a str,
-    },
-    AgentRunFile {
-        workspace_key: &'a str,
-        run_id: &'a str,
-        kind: AgentRunFileKind<'a>,
-    },
-    AgentPersistentStateManifest {
-        workspace_key: &'a str,
-        state_id: &'a str,
-    },
-    AgentChatStateVersion {
-        workspace_key: &'a str,
-        state_id: &'a str,
-    },
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum AgentRunFileKind<'a> {
-    RunJson,
-    EventsJsonl,
-    ManifestJson,
-    CheckpointLatest,
-    InputPrompt,
-    InputProfile,
-    InputPersist,
-    Invocation(&'a str),
-    Task(&'a str),
-}
-
-impl<'a> AgentRunFileKind<'a> {
-    pub(super) fn column(&self) -> Option<(&'static str, &'static str)> {
-        match self {
-            Self::ManifestJson => Some(("manifest_json", "manifest")),
-            Self::CheckpointLatest => Some(("checkpoint_json", "checkpoint")),
-            Self::InputPrompt => Some(("input_prompt_json", "input prompt")),
-            Self::InputProfile => Some(("input_profile_json", "input profile")),
-            Self::InputPersist => Some(("input_persist_json", "input persist")),
-            _ => None,
-        }
-    }
-
-    pub(super) fn child_table(
-        &self,
-    ) -> Option<(&'static str, &'static str, &'a str, &'static str)> {
-        match self {
-            Self::Invocation(id) => Some((
-                "agent_run_invocations",
-                "invocation_id",
-                id,
-                "agent_run_invocation",
-            )),
-            Self::Task(id) => Some(("agent_run_tasks", "task_id", id, "agent_run_task")),
-            _ => None,
-        }
-    }
-}
-
-fn json_stem_under<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    let file = path.strip_prefix(prefix)?;
-    if file.contains('/') {
-        return None;
-    }
-    file.strip_suffix(".json").filter(|stem| !stem.is_empty())
-}
-
-fn parse_chat_or_store<'a>(
-    kind: &'static str,
-    owner_key: &'a str,
-    tail: &[&'a str],
-) -> Option<SyncTarget<'a>> {
-    match tail {
-        [file] => {
-            let stem = file.strip_suffix(".jsonl").filter(|s| !s.is_empty())?;
-            Some(SyncTarget::Chat {
-                kind,
-                owner_key,
-                stem,
-            })
-        }
-        [".tauritavern", owner_identity, namespace, file] => {
-            let entry_key = file.strip_suffix(".json").filter(|s| !s.is_empty())?;
-            Some(SyncTarget::ChatStore {
-                scope_kind: kind,
-                owner_key,
-                owner_identity,
-                namespace,
-                entry_key,
-            })
-        }
+pub(super) fn preset_slug_for_bucket(bucket: &SyncPresetBucket) -> Option<&'static str> {
+    match bucket.db_type {
+        "OpenAI Settings" => Some("openai"),
+        "NovelAI Settings" => Some("novelai"),
+        "TextGen Settings" => Some("textgen"),
+        "KoboldAI Settings" => Some("kobold"),
+        "instruct" => Some("instruct"),
+        "context" => Some("context"),
+        "sysprompt" => Some("sysprompt"),
+        "reasoning" => Some("reasoning"),
         _ => None,
     }
 }
 
-pub(super) fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
-    for (section, rel) in SETTINGS_SECTIONS {
-        if relative_path
-            .strip_prefix("default-user/")
-            .is_some_and(|rest| rest == rel)
-        {
-            return Some(SyncTarget::SettingsSection(section));
-        }
-    }
-    for (key, full_rel) in NATIVE_SETTINGS {
-        if relative_path == full_rel {
-            return Some(SyncTarget::NativeSetting(key));
-        }
-    }
-    if relative_path == "default-user/secrets.json" {
-        return Some(SyncTarget::Secrets);
-    }
+pub(super) fn preset_bucket_for_slug(slug: &str) -> Option<&'static SyncPresetBucket> {
+    ALL_SYNC_PRESET_BUCKETS
+        .iter()
+        .find(|bucket| preset_slug_for_bucket(bucket) == Some(slug))
+}
 
-    if let Some(file) = relative_path.strip_prefix("default-user/characters/")
-        && !file.contains('/')
-        && let Some(stem) = strip_png_extension_ci(file)
-        && !stem.is_empty()
-        && validate_path_segment(stem)
-    {
-        return Some(SyncTarget::Character { stem });
-    }
+pub(super) fn preset_record_path(slug: &str, name: &str) -> String {
+    let prefix = format!("{PREFIX_PRESETS}/{slug}");
+    encode_record_path(&prefix, &[name])
+}
 
-    if let Some(rest) = relative_path.strip_prefix("default-user/chats/") {
-        let (owner_key, tail) = rest.split_once('/')?;
-        if owner_key.starts_with('.') {
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(super) enum SyncTarget {
+    SettingsCore,
+    SettingsAppearance,
+    SettingsSection(&'static str),
+    SecretsApiKeys,
+    McpServerHeaders {
+        id: String,
+    },
+    Character {
+        avatar: String,
+    },
+    CharacterAvatarPng {
+        avatar: String,
+        file_name: String,
+    },
+    Chat {
+        kind: &'static str,
+        owner_key: String,
+        file_name: String,
+    },
+    ChatStore {
+        scope_kind: &'static str,
+        owner_key: String,
+        owner_identity: String,
+        namespace: String,
+        entry_key: String,
+    },
+    WorldBook {
+        book_name: String,
+    },
+    WorldCompilerIr {
+        book_name: String,
+    },
+    Preset {
+        slug: &'static str,
+        bucket: &'static SyncPresetBucket,
+        name: String,
+    },
+    NamedJson {
+        domain: &'static NamedJsonDomain,
+        key: String,
+    },
+    McpServer {
+        id: String,
+    },
+    ExtensionKv {
+        namespace: String,
+        table_name: String,
+        entry_key: String,
+    },
+    ChatBackup {
+        file_name: String,
+    },
+    SettingsSnapshot {
+        id: String,
+    },
+    AgentPersistentState {
+        workspace_key: String,
+        state_id: String,
+    },
+    AgentRunJournal {
+        workspace_key: String,
+        run_id: String,
+    },
+    AgentRunContext {
+        workspace_key: String,
+        run_id: String,
+    },
+    AgentRunTasks {
+        workspace_key: String,
+        run_id: String,
+    },
+    AgentRunCheckpoint {
+        workspace_key: String,
+        run_id: String,
+    },
+}
+
+pub(super) fn is_reserved_lumen_records_path(relative_path: &str) -> bool {
+    relative_path == "_lumen/records" || relative_path.starts_with("_lumen/records/")
+}
+
+fn strip_domain<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(prefix)?;
+    rest.strip_prefix('/')
+}
+
+pub(super) fn parse_sync_target(relative_path: &str) -> Option<SyncTarget> {
+    if let Some(file_name) = strip_domain(relative_path, PREFIX_CHARACTER_AVATAR_PNG) {
+        if file_name.contains('/') || file_name.contains('\\') {
             return None;
         }
-        let parts: Vec<&str> = tail.split('/').collect();
-        return parse_chat_or_store("character", owner_key, &parts);
-    }
-
-    if let Some(rest) = relative_path.strip_prefix("default-user/group chats/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        return parse_chat_or_store("group", "", &parts);
-    }
-
-    if let Some(rest) = relative_path.strip_prefix("default-user/worlds/.tauritavern/")
-        && !rest.contains('/')
-        && let Some(name) = rest.strip_suffix(".l1.json").filter(|s| !s.is_empty())
-    {
-        return Some(SyncTarget::WorldInfoL1Overlay { name });
-    }
-
-    if let Some(name) = json_stem_under(relative_path, "default-user/worlds/") {
-        return Some(SyncTarget::WorldInfo { name });
-    }
-
-    if let Some(user_rest) = relative_path.strip_prefix("default-user/") {
-        for bucket in ALL_SYNC_PRESET_BUCKETS {
-            if let Some(dir_rest) = user_rest.strip_prefix(bucket.dir_name)
-                && let Some(name) = json_stem_under(dir_rest, "/")
-                && validate_preset_name(name).is_ok()
-            {
-                return Some(SyncTarget::Preset { bucket, name });
-            }
-        }
-    }
-
-    for table in &NAMED_JSON_TABLES {
-        if let Some(rest) = relative_path.strip_prefix(table.dir)
-            && let Some(key) = json_stem_under(rest, "/")
-        {
-            return Some(SyncTarget::NamedJson(table, key));
-        }
-    }
-
-    if let Some(file) = relative_path.strip_prefix("default-user/backups/") {
-        if file.contains('/') || file.starts_with(".tmp-") {
+        let stem = strip_png_extension_ci(file_name)?;
+        if stem.is_empty() || !validate_path_segment(stem) || !validate_path_segment(file_name) {
             return None;
         }
-        if file.starts_with("settings_") && file.ends_with(".json") {
-            return Some(SyncTarget::SettingsSnapshot { id: file });
-        }
-        if file.ends_with(".jsonl") || file.ends_with(".jsonl.zst") {
-            return Some(SyncTarget::ChatBackup { file_name: file });
-        }
+        return Some(SyncTarget::CharacterAvatarPng {
+            avatar: canonical_character_avatar(stem),
+            file_name: file_name.to_owned(),
+        });
+    }
+
+    match relative_path {
+        PATH_SETTINGS_CORE => return Some(SyncTarget::SettingsCore),
+        PATH_SETTINGS_APPEARANCE => return Some(SyncTarget::SettingsAppearance),
+        PATH_SETTINGS_PRESETS => return Some(SyncTarget::SettingsSection("presets")),
+        PATH_SETTINGS_LAYOUT => return Some(SyncTarget::SettingsSection("layout")),
+        PATH_SETTINGS_PERSONA_STATE => return Some(SyncTarget::SettingsSection("persona_state")),
+        PATH_SECRETS_API_KEYS => return Some(SyncTarget::SecretsApiKeys),
+        _ => {}
+    }
+
+    if !relative_path.starts_with("_lumen/records/") {
         return None;
     }
 
-    if let Some(file) = relative_path.strip_prefix("default-user/snapshots/") {
-        if !file.contains('/') && file.ends_with(".json") {
-            return Some(SyncTarget::SettingsSnapshot { id: file });
+    if let Some(rest) = strip_domain(relative_path, PREFIX_SECRETS_MCP_HEADERS) {
+        let [id] = decode_record_key::<1>(rest)?;
+        if id.is_empty() {
+            return None;
         }
-        return None;
+        return Some(SyncTarget::McpServerHeaders { id });
     }
 
-    for mcp_prefix in [MCP_ZERO_FORK_SYNC_PREFIX, MCP_LEGACY_SYNC_PREFIX] {
-        let reg_prefix = format!("{mcp_prefix}/registrations/");
-        if let Some(id) = json_stem_under(relative_path, &reg_prefix) {
-            return Some(SyncTarget::McpRegistration { id });
+    if let Some(rest) = strip_domain(relative_path, PREFIX_CHARACTERS) {
+        let [avatar] = decode_record_key::<1>(rest)?;
+        if avatar.is_empty() {
+            return None;
         }
-        let cat_prefix = format!("{mcp_prefix}/catalogs/");
-        if let Some(id) = json_stem_under(relative_path, &cat_prefix) {
-            return Some(SyncTarget::McpCatalog { id });
-        }
+        return Some(SyncTarget::Character { avatar });
     }
 
-    if let Some(rest) = relative_path.strip_prefix("_tauritavern/extension-store/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() == 4
-            && parts[1] == "kv"
-            && let Some(entry_key) = parts[3].strip_suffix(".json")
-            && !entry_key.is_empty()
+    if let Some(rest) = strip_domain(relative_path, PREFIX_CHATS_CHARACTER) {
+        let [owner_key, file_name] = decode_record_key::<2>(rest)?;
+        if owner_key.is_empty() || file_name.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::Chat {
+            kind: "character",
+            owner_key,
+            file_name,
+        });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_CHATS_GROUP) {
+        let [file_name] = decode_record_key::<1>(rest)?;
+        if file_name.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::Chat {
+            kind: "group",
+            owner_key: String::new(),
+            file_name,
+        });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_CHAT_STORE_CHARACTER) {
+        let [owner_key, owner_identity, namespace, entry_key] = decode_record_key::<4>(rest)?;
+        if owner_key.is_empty()
+            || owner_identity.is_empty()
+            || namespace.is_empty()
+            || entry_key.is_empty()
         {
-            return Some(SyncTarget::ExtensionKv {
-                namespace: parts[0],
-                table_name: parts[2],
-                entry_key,
-            });
+            return None;
         }
-        return None;
+        return Some(SyncTarget::ChatStore {
+            scope_kind: "character",
+            owner_key,
+            owner_identity,
+            namespace,
+            entry_key,
+        });
     }
 
-    if let Some(run_id) =
-        json_stem_under(relative_path, "_tauritavern/agent-workspaces/index/runs/")
-    {
-        return Some(SyncTarget::AgentRunIndex { run_id });
+    if let Some(rest) = strip_domain(relative_path, PREFIX_CHAT_STORE_GROUP) {
+        let [owner_identity, namespace, entry_key] = decode_record_key::<3>(rest)?;
+        if owner_identity.is_empty() || namespace.is_empty() || entry_key.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::ChatStore {
+            scope_kind: "group",
+            owner_key: String::new(),
+            owner_identity,
+            namespace,
+            entry_key,
+        });
     }
 
-    if let Some(rest) = relative_path.strip_prefix("_tauritavern/agent-workspaces/chats/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if let [workspace_key, "persistent-states", state_id, file_name] = parts.as_slice()
-            && !workspace_key.is_empty()
-            && !workspace_key.starts_with('.')
-            && !state_id.is_empty()
-            && !state_id.starts_with('.')
-        {
-            match *file_name {
-                "manifest.json" => {
-                    return Some(SyncTarget::AgentPersistentStateManifest {
-                        workspace_key,
-                        state_id,
-                    });
-                }
-                "state.json" => {
-                    return Some(SyncTarget::AgentChatStateVersion {
-                        workspace_key,
-                        state_id,
-                    });
-                }
-                _ => {}
+    if let Some(rest) = strip_domain(relative_path, PREFIX_WORLD_BOOKS) {
+        let [book_name] = decode_record_key::<1>(rest)?;
+        if book_name.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::WorldBook { book_name });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_WORLD_COMPILER_IR) {
+        let [book_name] = decode_record_key::<1>(rest)?;
+        if book_name.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::WorldCompilerIr { book_name });
+    }
+
+    if let Some(presets_rest) = strip_domain(relative_path, PREFIX_PRESETS) {
+        let (slug_raw, key_rest) = presets_rest.split_once('/')?;
+        let bucket = preset_bucket_for_slug(slug_raw)?;
+        let slug = preset_slug_for_bucket(bucket)?;
+        let [name] = decode_record_key::<1>(key_rest)?;
+        if name.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::Preset { slug, bucket, name });
+    }
+
+    for domain in &NAMED_JSON_DOMAINS {
+        if let Some(rest) = strip_domain(relative_path, domain.prefix) {
+            let [key] = decode_record_key::<1>(rest)?;
+            if key.is_empty() {
+                return None;
             }
+            return Some(SyncTarget::NamedJson { domain, key });
         }
-        if parts.len() >= 4 && parts[1] == "runs" {
-            let workspace_key = parts[0];
-            let run_id = parts[2];
-            let kind = match &parts[3..] {
-                ["run.json"] => AgentRunFileKind::RunJson,
-                ["events.jsonl"] => AgentRunFileKind::EventsJsonl,
-                ["manifest.json"] => AgentRunFileKind::ManifestJson,
-                ["checkpoints", "latest.json"] => AgentRunFileKind::CheckpointLatest,
-                ["input", "prompt_snapshot.json"] => AgentRunFileKind::InputPrompt,
-                ["input", "resolved_profile.json"] => AgentRunFileKind::InputProfile,
-                ["input", "persist_snapshot.json"] => AgentRunFileKind::InputPersist,
-                ["invocations", file] => {
-                    let inv_id = file.strip_suffix(".json")?;
-                    AgentRunFileKind::Invocation(inv_id)
-                }
-                ["tasks", file] => {
-                    let task_id = file.strip_suffix(".json")?;
-                    AgentRunFileKind::Task(task_id)
-                }
-                _ => return None,
-            };
-            return Some(SyncTarget::AgentRunFile {
-                workspace_key,
-                run_id,
-                kind,
-            });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_MCP) {
+        let [id] = decode_record_key::<1>(rest)?;
+        if id.is_empty() {
+            return None;
         }
+        return Some(SyncTarget::McpServer { id });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_EXTENSION_KV) {
+        let [namespace, table_name, entry_key] = decode_record_key::<3>(rest)?;
+        if namespace.is_empty() || table_name.is_empty() || entry_key.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::ExtensionKv {
+            namespace,
+            table_name,
+            entry_key,
+        });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_CHAT_BACKUPS) {
+        let [file_name] = decode_record_key::<1>(rest)?;
+        if file_name.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::ChatBackup { file_name });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_SETTINGS_SNAPSHOTS) {
+        let [id] = decode_record_key::<1>(rest)?;
+        if id.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::SettingsSnapshot { id });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_AGENT_PERSISTENT_STATES) {
+        let [workspace_key, state_id] = decode_record_key::<2>(rest)?;
+        if workspace_key.is_empty() || state_id.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::AgentPersistentState {
+            workspace_key,
+            state_id,
+        });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_AGENT_RUNS_JOURNAL) {
+        let [workspace_key, run_id] = decode_record_key::<2>(rest)?;
+        if workspace_key.is_empty() || run_id.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::AgentRunJournal {
+            workspace_key,
+            run_id,
+        });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_AGENT_RUNS_CONTEXT) {
+        let [workspace_key, run_id] = decode_record_key::<2>(rest)?;
+        if workspace_key.is_empty() || run_id.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::AgentRunContext {
+            workspace_key,
+            run_id,
+        });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_AGENT_RUNS_TASKS) {
+        let [workspace_key, run_id] = decode_record_key::<2>(rest)?;
+        if workspace_key.is_empty() || run_id.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::AgentRunTasks {
+            workspace_key,
+            run_id,
+        });
+    }
+
+    if let Some(rest) = strip_domain(relative_path, PREFIX_AGENT_RUNS_CHECKPOINTS) {
+        let [workspace_key, run_id] = decode_record_key::<2>(rest)?;
+        if workspace_key.is_empty() || run_id.is_empty() {
+            return None;
+        }
+        return Some(SyncTarget::AgentRunCheckpoint {
+            workspace_key,
+            run_id,
+        });
     }
 
     None
 }
 
-fn logical_mutation_key(relative_path: &str) -> String {
-    match parse_sync_target(relative_path) {
-        Some(SyncTarget::Character { stem }) => format!("character:{stem}"),
-        Some(SyncTarget::ChatBackup { file_name }) => {
-            let logical = file_name.strip_suffix(".zst").unwrap_or(file_name);
-            format!("chat_backup:{logical}")
-        }
-        Some(SyncTarget::McpRegistration { id }) => format!("mcp_registration:{id}"),
-        Some(SyncTarget::McpCatalog { id }) => format!("mcp_catalog:{id}"),
-        _ => format!("path:{relative_path}"),
-    }
-}
-
-fn is_canonical_variant_path(path: &str) -> bool {
-    path.ends_with(".zst")
-        || path.starts_with(MCP_ZERO_FORK_SYNC_PREFIX)
-        || (path.starts_with("default-user/characters/") && path.ends_with(".png"))
-}
-
-/// Coalesces mutations targeting the same logical SQLite record (notably `.jsonl`
-/// and `.jsonl.zst` physical variants of the same `chat_backups` row, or legacy
-/// `_tauritavern/mcp/...` and canonical zero-fork MCP paths during Mirror sync)
-/// so an alternate-path delete never wipes out a freshly received upsert.
+/// Coalesces duplicate mutations targeting the same canonical path
+/// (last mutation wins per path) and orders execution:
+/// - Priority 0: parent upserts (`Character`, `WorldBook`, `McpServer`, `SecretsApiKeys`, `AgentRunJournal`, `SettingsCore`, etc.)
+/// - Priority 1: dependent upserts (`CharacterAvatarPng`, `WorldCompilerIr`, `McpServerHeaders`, `AgentRunContext`, `AgentRunTasks`, `AgentRunCheckpoint`)
+/// - Priority 2: dependent deletes (`CharacterAvatarPng`, `WorldCompilerIr`, `McpServerHeaders`, `SecretsApiKeys`, `AgentRunContext`, `AgentRunTasks`, `AgentRunCheckpoint`)
+/// - Priority 3: parent/general deletes (`Character`, `WorldBook`, `McpServer`, `AgentRunJournal`, etc.)
 pub(super) fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Vec<usize> {
-    #[derive(Default)]
-    struct LogicalState<'a> {
-        // Maps exact physical relative_path -> (batch_idx, modified_ms)
-        active_upserts: BTreeMap<&'a str, (usize, u64)>,
-        // Last delete index seen for this logical key
-        last_delete_idx: Option<usize>,
-    }
-
-    let mut by_key = BTreeMap::<String, LogicalState<'_>>::new();
+    let mut latest_by_path = BTreeMap::<&str, usize>::new();
     for (idx, mutation) in mutations.iter().enumerate() {
-        match mutation {
-            SyncProjectedMutation::Upsert {
-                relative_path,
-                modified_ms,
-                ..
-            }
-            | SyncProjectedMutation::UpsertStaged {
-                relative_path,
-                modified_ms,
-                ..
-            } => {
-                let key = logical_mutation_key(relative_path);
-                let state = by_key.entry(key).or_default();
-                state
-                    .active_upserts
-                    .insert(relative_path.as_str(), (idx, *modified_ms));
-            }
-            SyncProjectedMutation::Delete { relative_path } => {
-                let key = logical_mutation_key(relative_path);
-                let state = by_key.entry(key).or_default();
-                // Deleting the exact same physical path cancels an earlier upsert of that exact path,
-                // while leaving any upsert of an alternate physical variant (e.g. .jsonl vs .jsonl.zst) intact.
-                state.active_upserts.remove(relative_path.as_str());
-                state.last_delete_idx = Some(idx);
-            }
-        }
+        latest_by_path.insert(mutation.relative_path(), idx);
     }
 
-    let mut selected = Vec::<usize>::with_capacity(by_key.len());
-    for state in by_key.into_values() {
-        if !state.active_upserts.is_empty() {
-            // Pick final authoritative source: newest modified_ms, preferring canonical physical
-            // variants (`.zst` for backups, zero-fork prefix for MCP), then later batch idx.
-            let winner_idx = state
-                .active_upserts
-                .into_iter()
-                .max_by_key(|(path, (idx, modified_ms))| {
-                    (*modified_ms, is_canonical_variant_path(path), *idx)
-                })
-                .map(|(_, (idx, _))| idx)
-                .expect("non-empty active_upserts");
-            selected.push(winner_idx);
-        } else if let Some(del_idx) = state.last_delete_idx {
-            selected.push(del_idx);
-        }
-    }
-
-    // Apply parent rows (`characters`, `agent_runs/run.json`, `world_books`, `mcp_servers`
-    // registrations) before child/overlay rows, then deletes.
+    let mut selected: Vec<usize> = latest_by_path.into_values().collect();
     selected.sort_by_key(|&idx| {
         let priority = match &mutations[idx] {
             SyncProjectedMutation::Upsert { relative_path, .. }
             | SyncProjectedMutation::UpsertStaged { relative_path, .. } => {
                 match parse_sync_target(relative_path) {
                     Some(
-                        SyncTarget::Character { .. }
-                        | SyncTarget::AgentRunFile {
-                            kind: AgentRunFileKind::RunJson,
-                            ..
-                        }
-                        | SyncTarget::WorldInfo { .. }
-                        | SyncTarget::McpRegistration { .. },
-                    ) => 0u8,
-                    _ => 1u8,
+                        SyncTarget::CharacterAvatarPng { .. }
+                        | SyncTarget::WorldCompilerIr { .. }
+                        | SyncTarget::McpServerHeaders { .. }
+                        | SyncTarget::AgentRunContext { .. }
+                        | SyncTarget::AgentRunTasks { .. }
+                        | SyncTarget::AgentRunCheckpoint { .. },
+                    ) => 1u8,
+                    _ => 0u8,
                 }
             }
-            SyncProjectedMutation::Delete { .. } => 2u8,
+            SyncProjectedMutation::Delete { relative_path } => {
+                match parse_sync_target(relative_path) {
+                    Some(
+                        SyncTarget::CharacterAvatarPng { .. }
+                        | SyncTarget::WorldCompilerIr { .. }
+                        | SyncTarget::McpServerHeaders { .. }
+                        | SyncTarget::SecretsApiKeys
+                        | SyncTarget::AgentRunContext { .. }
+                        | SyncTarget::AgentRunTasks { .. }
+                        | SyncTarget::AgentRunCheckpoint { .. },
+                    ) => 2u8,
+                    _ => 3u8,
+                }
+            }
         };
         (priority, idx)
     });

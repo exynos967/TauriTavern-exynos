@@ -104,7 +104,7 @@ export function automationTargetOptions(
         const canMirror = Boolean(target.permissions.mirror_delete);
         return {
             value: automationTargetValue(target),
-            label: `TT-Sync · ${targetDisplayName(target)}`,
+            label: `LT-Sync · ${targetDisplayName(target)}`,
             disabled: !canWrite || (automationMirror && !canMirror),
         };
     });

@@ -834,6 +834,30 @@ impl SqliteMcpServerRepository {
             .map_err(|e| DomainError::InvalidData(format!("Invalid MCP registration JSON: {e}")))?;
         stored.into_domain(expected_id)
     }
+
+    fn extract_endpoint_and_headers(raw_json: &str) -> (Option<String>, BTreeMap<String, String>) {
+        let Ok(parsed) = serde_json::from_str::<Value>(raw_json) else {
+            return (None, BTreeMap::new());
+        };
+        let Some(obj) = parsed.as_object() else {
+            return (None, BTreeMap::new());
+        };
+        let endpoint = obj
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut headers = BTreeMap::new();
+        if let Some(headers_obj) = obj.get("headers").and_then(Value::as_object) {
+            for (k, v) in headers_obj {
+                if let Some(s) = v.as_str() {
+                    headers.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        (endpoint, headers)
+    }
 }
 
 #[async_trait]
@@ -897,18 +921,57 @@ impl McpServerRepository for SqliteMcpServerRepository {
 
     async fn save(&self, registration: &McpServerRegistration) -> Result<(), DomainError> {
         let id_str = registration.id().to_string();
+        let new_endpoint = registration.endpoint().as_str().trim().to_owned();
+        let new_headers = registration.request_headers().as_map().clone();
         let raw_json =
             serde_json::to_string_pretty(&StoredMcpRegistrationV1::from_domain(registration))
                 .map_err(|e| {
                     DomainError::InvalidData(format!("Serialize MCP registration: {e}"))
                 })?;
+        let now = now_epoch_ms();
         self.library
-            .upsert_raw_json_async(
-                "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
-                     VALUES (?1, ?2, NULL, ?3)
-                     ON CONFLICT(id) DO UPDATE SET raw_json = excluded.raw_json, updated_at_ms = excluded.updated_at_ms",
-                id_str, raw_json, "Save mcp_server",
-            )
+            .tx_async(move |tx| {
+                let existing: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT raw_json, headers_updated_at_ms FROM mcp_servers WHERE id = ?1",
+                        [&id_str],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Read existing mcp_server for headers clock", e))?;
+
+                let next_headers_updated_at_ms = if new_headers.is_empty() {
+                    0
+                } else {
+                    match existing {
+                        None => now,
+                        Some((existing_raw, existing_headers_updated_at_ms)) => {
+                            let (existing_endpoint, existing_headers) =
+                                Self::extract_endpoint_and_headers(&existing_raw);
+                            if existing_headers != new_headers
+                                || existing_endpoint.as_deref() != Some(new_endpoint.as_str())
+                                || existing_headers_updated_at_ms <= 0
+                            {
+                                now
+                            } else {
+                                existing_headers_updated_at_ms
+                            }
+                        }
+                    }
+                };
+
+                tx.execute(
+                    "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms, headers_updated_at_ms)
+                     VALUES (?1, ?2, NULL, ?3, ?4)
+                     ON CONFLICT(id) DO UPDATE SET
+                        raw_json = excluded.raw_json,
+                        updated_at_ms = excluded.updated_at_ms,
+                        headers_updated_at_ms = excluded.headers_updated_at_ms",
+                    params![id_str, raw_json, now, next_headers_updated_at_ms],
+                )
+                .map_err(|e| map_sqlite_error("Save mcp_server", e))?;
+                Ok(())
+            })
             .await
     }
 

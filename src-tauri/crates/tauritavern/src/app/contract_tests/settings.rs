@@ -540,17 +540,44 @@ async fn decoupled_global_variables_do_not_change_core_hash_and_project_into_set
         999
     );
 
-    // Sync projection for `default-user/settings.json` ALSO includes updated `variables.global`!
+    // Sync projection for `_lumen/records/settings/core.lrec.zst` ALSO carries updated
+    // `variables.global` (while legacy `default-user/settings.json` is no longer projected).
     let projection = SqliteSyncProjection::new(Arc::clone(&library));
-    let synced_core = projection
-        .read_projected_file("default-user/settings.json", true)
-        .unwrap()
-        .expect("settings.json projected");
-    let synced_json: Value = serde_json::from_slice(&synced_core.bytes).unwrap();
-    assert_eq!(
-        synced_json["extension_settings"]["variables"]["global"]["gold"],
-        999
+    assert!(
+        projection
+            .read_projected_file("default-user/settings.json", true)
+            .unwrap()
+            .is_none(),
+        "legacy default-user/settings.json must not be projected under Policy v2"
     );
+    let synced_core = projection
+        .read_projected_file("_lumen/records/settings/core.lrec.zst", true)
+        .unwrap()
+        .expect("_lumen/records/settings/core.lrec.zst projected");
+    let dst_temp = tempfile::tempdir().expect("create sync dst temp dir");
+    let dst_library = SqliteLibrary::open(dst_temp.path()).expect("open dst sqlite library");
+    SqliteSyncProjection::new(Arc::clone(&dst_library))
+        .apply_mutations(
+            &[tt_ports::sync::SyncProjectedMutation::Upsert {
+                relative_path: synced_core.relative_path,
+                bytes: synced_core.bytes,
+                modified_ms: synced_core.modified_ms,
+            }],
+            true,
+        )
+        .expect("apply projected settings core LREC to destination library");
+    let synced_globals_raw: String = dst_library
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT raw_json FROM native_settings WHERE key = ?1",
+                [SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY],
+                |row| row.get(0),
+            )
+            .map_err(|e| tt_domain::errors::DomainError::InternalError(e.to_string()))
+        })
+        .unwrap();
+    let synced_globals: Value = serde_json::from_str(&synced_globals_raw).unwrap();
+    assert_eq!(synced_globals["gold"], 999);
 
     // Concurrent frontend `core` section commit using pre-write `rev0` succeeds with ZERO 409
     // AND strips any stale `variables.global` without clobbering `gold = 999`!

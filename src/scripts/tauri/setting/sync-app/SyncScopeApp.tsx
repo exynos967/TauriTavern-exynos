@@ -21,6 +21,7 @@ type DatasetTone = 'sensitive' | 'large';
 
 type DatasetMeta = {
     label: string;
+    description?: string;
     tone?: DatasetTone;
 };
 
@@ -58,13 +59,14 @@ const DATASET_META: Record<string, DatasetMeta> = {
     'settings.appearance': { label: 'Appearance & theme state' },
     'settings.presets': { label: 'Current presets & prompts' },
     'settings.layout': { label: 'Current layout' },
-    'secrets.api_keys': { label: 'API keys', tone: 'sensitive' },
+    'secrets.api_keys': { label: 'API keys', description: 'API keys and MCP server auth headers.', tone: 'sensitive' },
     'chat.character.history': { label: 'Character chats' },
     'chat.group.metadata': { label: 'Group metadata' },
     'chat.group.history': { label: 'Group chats' },
     'character.cards': { label: 'Character cards' },
     'character.avatars': { label: 'Personas' },
     'world.info': { label: 'World info' },
+    'world.compiler_ir': { label: 'World Info compiled index (IR)', description: 'Compiled world-info IR, alias graph, and summaries for reuse across devices.' },
     'preset.openai': { label: 'OpenAI presets' },
     'prompt.reasoning': { label: 'Reasoning prompts' },
     'quick.replies': { label: 'Quick replies' },
@@ -83,6 +85,7 @@ const DATASET_META: Record<string, DatasetMeta> = {
     'extensions.sources': { label: 'Extension sources' },
     'extensions.store': { label: 'Extension store' },
     'extensions.databases': { label: 'TriviumDB databases', tone: 'large' },
+    'mcp': { label: 'MCP servers', description: 'MCP server registrations (excluding auth headers) and cached tool catalogs.' },
     'agent.profiles': { label: 'Agent profiles' },
     'agent.llm_connections': { label: 'Agent LLM connections' },
     'agent.skills': { label: 'Agent skills' },
@@ -114,6 +117,7 @@ const DATASET_GROUPS: DatasetGroup[] = [
             'character.cards',
             'character.avatars',
             'world.info',
+            'world.compiler_ir',
             'quick.replies',
         ],
     },
@@ -150,6 +154,7 @@ const DATASET_GROUPS: DatasetGroup[] = [
             'extensions.sources',
             'extensions.store',
             'extensions.databases',
+            'mcp',
         ],
     },
     {
@@ -192,6 +197,7 @@ const CHAT_ONLY_DATASETS = [
     'character.cards',
     'character.avatars',
     'world.info',
+    'world.compiler_ir',
 ];
 
 const AGENT_CORE_DATASETS = [
@@ -361,7 +367,7 @@ function SyncScopeView({
                             {group.datasetIds.map((id) => {
                                 const meta = DATASET_META[id];
                                 return (
-                                    <label key={id} className="tt-sync-scope-item">
+                                    <label key={id} className="tt-sync-scope-item" title={meta?.description ? tr(meta.description) : undefined}>
                                         <input
                                             type="checkbox"
                                             checked={selectedSet.has(id)}

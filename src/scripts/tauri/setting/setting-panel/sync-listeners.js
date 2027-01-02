@@ -201,7 +201,7 @@ export async function showTtSyncCompleted(payload, {
         const direction = payload.direction === 'Push' ? translate('Push') : translate('Pull');
 
         const message = [
-            t`TT-Sync ${direction} completed.`,
+            t`LT-Sync ${direction} completed.`,
             t`Files: ${files}`,
             typeof deleted === 'number' && deleted > 0 ? t`Deleted: ${deleted}` : null,
             t`Bytes: ${formatBytes(bytes)}`,

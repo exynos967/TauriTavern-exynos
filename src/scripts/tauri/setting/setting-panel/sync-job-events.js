@@ -37,6 +37,6 @@ function syncJobOrigin(payload) {
 
 function syncJobProgressTitle(payload) {
     return payload?.job?.endpoint?.type === 'remote_server'
-        ? 'TT-Sync progress'
+        ? 'LT-Sync progress'
         : 'LAN Sync progress';
 }

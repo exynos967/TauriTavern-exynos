@@ -1,8 +1,9 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use tt_adapter_storage_core::sqlite::migration::{
-    import_chat_backup_bytes_in_tx, parse_chat_jsonl_records, sha256_hex, upsert_parsed_chat_in_tx,
-};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use tt_adapter_storage_core::sqlite::migration::sha256_hex;
 use tt_adapter_storage_core::sqlite::rusqlite::{Transaction, params};
 use tt_adapter_storage_core::sqlite::{
     PRESETS_REVISION_WATERMARK_KEY, exec, map_sqlite_error, next_monotonic_revision_in_tx,
@@ -10,20 +11,29 @@ use tt_adapter_storage_core::sqlite::{
 };
 use tt_adapter_storage_core::{SqliteSettingsRepository, validate_preset_name};
 use tt_domain::errors::DomainError;
-use tt_domain::json_document::JsonDocument;
 
 use super::agent::{
-    apply_agent_chat_state_version_delete_in_tx, apply_agent_chat_state_version_upsert_in_tx,
-    apply_agent_persistent_state_manifest_delete_in_tx,
-    apply_agent_persistent_state_manifest_upsert_in_tx, apply_agent_run_delete_in_tx,
-    apply_agent_run_upsert_in_tx,
+    apply_agent_persistent_state_delete_in_tx, apply_agent_persistent_state_upsert_in_tx,
+    apply_agent_run_checkpoint_delete_in_tx, apply_agent_run_checkpoint_upsert_in_tx,
+    apply_agent_run_context_delete_in_tx, apply_agent_run_context_upsert_in_tx,
+    apply_agent_run_journal_delete_in_tx, apply_agent_run_journal_upsert_in_tx,
+    apply_agent_run_tasks_delete_in_tx, apply_agent_run_tasks_upsert_in_tx,
 };
-use super::characters::{apply_character_delete_in_tx, apply_character_upsert_in_tx};
-use super::targets::{SyncTarget, parse_sync_target};
-use super::validate_utf8_json;
+use super::characters::{
+    apply_character_avatar_png_delete_in_tx, apply_character_avatar_png_upsert_in_tx,
+    apply_character_delete_in_tx, apply_character_upsert_in_tx,
+};
+use super::envelope::{ChatMessageRecord, LumenRecordPayload, decode_record, validate_json_str};
+use super::project::{
+    extract_mcp_endpoint, extract_mcp_headers, has_non_empty_mcp_headers, normalize_mcp_endpoint,
+    set_mcp_headers_in_raw_json,
+};
+use super::targets::{
+    NamedJsonKind, SyncTarget, is_reserved_lumen_records_path, parse_sync_target,
+};
 use super::world_info::{
-    apply_world_info_delete_in_tx, apply_world_info_l1_overlay_delete_in_tx,
-    apply_world_info_l1_overlay_upsert_in_tx, apply_world_info_upsert_in_tx,
+    apply_world_book_delete_in_tx, apply_world_book_upsert_in_tx,
+    apply_world_compiler_ir_delete_in_tx, apply_world_compiler_ir_upsert_in_tx,
 };
 
 fn max_preset_revision_in_tx(
@@ -47,141 +57,475 @@ fn max_preset_revision_in_tx(
     Ok(max_revision)
 }
 
+/// Applies a single upsert mutation inside the active SQLite transaction.
+/// Returns `Ok(true)` when a `pending_character_avatar_ops` entry was enqueued.
 pub(super) fn apply_upsert_in_tx(
     tx: &Transaction<'_>,
     characters_dir: Option<&Path>,
     relative_path: &str,
     bytes: &[u8],
     mtime_ms: i64,
-) -> Result<(), DomainError> {
+) -> Result<bool, DomainError> {
     let Some(target) = parse_sync_target(relative_path) else {
+        if is_reserved_lumen_records_path(relative_path) {
+            return Err(DomainError::InvalidData(format!(
+                "Invalid virtual record path: {relative_path}"
+            )));
+        }
         return Err(DomainError::InvalidData(format!(
             "Unsupported SQLite sync upsert path: {relative_path}"
         )));
     };
-    match target {
-        SyncTarget::SettingsSection("core") => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            let mut doc = JsonDocument::parse(raw.as_bytes()).map_err(|e| {
-                DomainError::InvalidData(format!(
-                    "Invalid JSON in sync payload {relative_path}: {e}"
-                ))
-            })?;
-            let had_global_key = doc
-                .get_raw("extension_settings")
-                .is_some_and(|r| r.get().contains("\"variables\""))
-                && doc
-                    .object_mut(&["extension_settings", "variables"])
+    if let SyncTarget::CharacterAvatarPng { avatar, .. } = target {
+        if characters_dir.is_none() {
+            return Err(DomainError::InvalidData(format!(
+                "Cannot apply character avatar PNG sync path {relative_path} without characters_dir"
+            )));
+        }
+        apply_character_avatar_png_upsert_in_tx(tx, &avatar, bytes, mtime_ms)?;
+        return Ok(true);
+    }
+    let payload = decode_record(bytes)?;
+
+    match (target, payload) {
+        (
+            SyncTarget::SettingsCore,
+            LumenRecordPayload::SettingsCore {
+                core_raw_json,
+                global_variables_raw_json,
+                tauritavern_raw_json,
+                ..
+            },
+        ) => {
+            if let Some(ref raw) = core_raw_json {
+                validate_json_str("settings.core", raw)?;
+            }
+            if let Some(ref raw) = global_variables_raw_json {
+                let _: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw)
                     .map_err(|e| {
-                        DomainError::InvalidData(format!("Invalid variable settings: {e}"))
-                    })?
-                    .is_some_and(|vars| vars.get_raw("global").is_some());
-            let extracted_globals =
-                SqliteSettingsRepository::strip_global_variables_from_doc(&mut doc)?;
-            let stored_raw = if had_global_key {
-                String::from_utf8(doc.to_vec()).map_err(|e| {
-                    DomainError::InvalidData(format!(
-                        "Sync payload {relative_path} invalid UTF-8: {e}"
-                    ))
-                })?
+                        DomainError::InvalidData(format!(
+                            "Invalid JSON object in settings.core global_variables_raw_json: {e}"
+                        ))
+                    })?;
+            }
+            if let Some(ref raw) = tauritavern_raw_json {
+                validate_json_str("settings.core.tauritavern", raw)?;
+            }
+
+            if let Some(raw) = core_raw_json {
+                let hex = sha256_hex(raw.as_bytes());
+                exec(
+                    tx,
+                    "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                     VALUES ('core', ?1, ?2, ?3)",
+                    params![raw, hex, mtime_ms],
+                    "Apply LREC sync settings_sections core",
+                )?;
             } else {
-                raw
-            };
-            // Full-document sync semantics: whether remote `settings.json` carries a non-empty
-            // global map, an explicit `{}`, or omits `extension_settings.variables.global`,
-            // overwrite `global_variables_v1` authoritatively (and retire legacy
-            // `template_global_vars`) so stale local globals never linger or resurrect.
-            let synced_globals = extracted_globals.unwrap_or_default();
-            SqliteSettingsRepository::write_global_variables_raw_in_tx(
+                exec(
+                    tx,
+                    "DELETE FROM settings_sections WHERE section = 'core'",
+                    [],
+                    "Clear LREC sync settings_sections core",
+                )?;
+            }
+
+            if let Some(raw) = global_variables_raw_json {
+                exec(
+                    tx,
+                    "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![
+                        SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY,
+                        raw,
+                        mtime_ms
+                    ],
+                    "Apply LREC sync global_variables_v1",
+                )?;
+                SqliteSettingsRepository::clear_legacy_globals(tx)?;
+            } else {
+                exec(
+                    tx,
+                    "DELETE FROM native_settings WHERE key = ?1",
+                    [SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY],
+                    "Clear LREC sync global_variables_v1",
+                )?;
+                SqliteSettingsRepository::clear_legacy_globals(tx)?;
+            }
+
+            if let Some(raw) = tauritavern_raw_json {
+                exec(
+                    tx,
+                    "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                     VALUES ('tauritavern', ?1, ?2)",
+                    params![raw, mtime_ms],
+                    "Apply LREC sync native_settings tauritavern",
+                )?;
+            } else {
+                exec(
+                    tx,
+                    "DELETE FROM native_settings WHERE key = 'tauritavern'",
+                    [],
+                    "Clear LREC sync native_settings tauritavern",
+                )?;
+            }
+        }
+        (
+            SyncTarget::SettingsAppearance,
+            LumenRecordPayload::SettingsAppearance {
+                appearance_raw_json,
+                dynamic_theme_raw_json,
+                ..
+            },
+        ) => {
+            if let Some(ref raw) = appearance_raw_json {
+                validate_json_str("settings.appearance", raw)?;
+            }
+            if let Some(ref raw) = dynamic_theme_raw_json {
+                validate_json_str("settings.appearance.dynamic_theme", raw)?;
+            }
+
+            if let Some(raw) = appearance_raw_json {
+                let hex = sha256_hex(raw.as_bytes());
+                exec(
+                    tx,
+                    "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                     VALUES ('appearance', ?1, ?2, ?3)",
+                    params![raw, hex, mtime_ms],
+                    "Apply LREC sync settings_sections appearance",
+                )?;
+            } else {
+                exec(
+                    tx,
+                    "DELETE FROM settings_sections WHERE section = 'appearance'",
+                    [],
+                    "Clear LREC sync settings_sections appearance",
+                )?;
+            }
+
+            if let Some(raw) = dynamic_theme_raw_json {
+                exec(
+                    tx,
+                    "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                     VALUES ('dynamic_theme', ?1, ?2)",
+                    params![raw, mtime_ms],
+                    "Apply LREC sync native_settings dynamic_theme",
+                )?;
+            } else {
+                exec(
+                    tx,
+                    "DELETE FROM native_settings WHERE key = 'dynamic_theme'",
+                    [],
+                    "Clear LREC sync native_settings dynamic_theme",
+                )?;
+            }
+        }
+        (
+            SyncTarget::SettingsSection(target_section),
+            LumenRecordPayload::SettingsSection {
+                section, raw_json, ..
+            },
+        ) => {
+            if section != target_section {
+                return Err(DomainError::InvalidData(format!(
+                    "SettingsSection sync payload key mismatch: path expects '{target_section}', payload has '{section}'"
+                )));
+            }
+            validate_json_str("settings_section.raw_json", &raw_json)?;
+            let hex = sha256_hex(raw_json.as_bytes());
+            exec(
                 tx,
-                &synced_globals,
-                mtime_ms,
+                "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![section, raw_json, hex, mtime_ms],
+                "Apply LREC sync settings_section",
             )?;
-            let hex = sha256_hex(stored_raw.as_bytes());
-            tx.execute(
-                "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params!["core", stored_raw, hex, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync settings_section", e))?;
         }
-        SyncTarget::SettingsSection(section) => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            let hex = sha256_hex(raw.as_bytes());
-            tx.execute(
-                "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![section, raw, hex, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync settings_section", e))?;
-        }
-        SyncTarget::NativeSetting(key) => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-                 VALUES (?1, ?2, ?3)",
-                params![key, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync native_settings", e))?;
-        }
-        SyncTarget::Secrets => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
+        (SyncTarget::SecretsApiKeys, LumenRecordPayload::SecretsApiKeys { raw_json, .. }) => {
+            validate_json_str("secrets.raw_json", &raw_json)?;
+            exec(
+                tx,
                 "INSERT OR REPLACE INTO secrets (id, raw_json, updated_at_ms)
                  VALUES (1, ?1, ?2)",
-                params![raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync secrets", e))?;
+                params![raw_json, mtime_ms],
+                "Apply LREC sync secrets",
+            )?;
         }
-        SyncTarget::Character { stem } => {
-            apply_character_upsert_in_tx(tx, characters_dir, stem, bytes, mtime_ms)?;
+        (
+            SyncTarget::McpServerHeaders { id: target_id },
+            LumenRecordPayload::McpServerHeaders {
+                id,
+                endpoint,
+                headers,
+                ..
+            },
+        ) => {
+            if id != target_id {
+                return Err(DomainError::InvalidData(format!(
+                    "McpServerHeaders sync payload key mismatch: path expects '{target_id}', payload has '{id}'"
+                )));
+            }
+            if headers.is_empty() {
+                return Err(DomainError::InvalidData(format!(
+                    "McpServerHeaders sync payload for '{id}' must not carry empty headers"
+                )));
+            }
+            let Some(normalized_endpoint) = normalize_mcp_endpoint(&endpoint) else {
+                return Err(DomainError::InvalidData(format!(
+                    "McpServerHeaders sync payload for '{id}' must carry a non-empty endpoint"
+                )));
+            };
+            let Some(existing_raw) = query_optional(
+                tx,
+                "SELECT raw_json FROM mcp_servers WHERE id = ?1",
+                [&id],
+                |r| r.get::<_, String>(0),
+                "Load existing mcp_server for opt-in secrets header merge",
+            )?
+            else {
+                tracing::warn!(
+                    mcp_id = %id,
+                    endpoint = %normalized_endpoint,
+                    "Skipping opt-in MCP auth headers because local mcp_server registration does not exist"
+                );
+                return Ok(false);
+            };
+            let local_endpoint = extract_mcp_endpoint(&existing_raw);
+            if local_endpoint.as_deref() == Some(normalized_endpoint) {
+                let merged = set_mcp_headers_in_raw_json(&existing_raw, &headers)?;
+                exec(
+                    tx,
+                    "UPDATE mcp_servers SET raw_json = ?1, headers_updated_at_ms = ?2 WHERE id = ?3",
+                    params![merged, mtime_ms.max(0), id],
+                    "Apply LREC sync mcp_server_headers",
+                )?;
+            } else {
+                tracing::warn!(
+                    mcp_id = %id,
+                    local_endpoint = ?local_endpoint,
+                    payload_endpoint = %normalized_endpoint,
+                    "Skipping opt-in MCP auth headers due to endpoint mismatch"
+                );
+                if has_non_empty_mcp_headers(&existing_raw) {
+                    let cleared = set_mcp_headers_in_raw_json(&existing_raw, &BTreeMap::new())?;
+                    exec(
+                        tx,
+                        "UPDATE mcp_servers SET raw_json = ?1, headers_updated_at_ms = 0 WHERE id = ?2",
+                        params![cleared, id],
+                        "Clear mismatched local mcp_server headers during secrets sync",
+                    )?;
+                }
+            }
         }
-        SyncTarget::Chat {
-            kind,
-            owner_key,
-            stem,
-        } => {
-            let parsed = parse_chat_jsonl_records(bytes)?;
-            upsert_parsed_chat_in_tx(tx, kind, owner_key, stem, &parsed, mtime_ms)?;
+        (
+            SyncTarget::Character {
+                avatar: target_avatar,
+            },
+            LumenRecordPayload::Character {
+                avatar,
+                name,
+                chat_stem,
+                shallow_json,
+                full_card_json,
+                png_ctime_ms,
+                updated_at_ms,
+                ..
+            },
+        ) => {
+            apply_character_upsert_in_tx(
+                tx,
+                characters_dir,
+                &target_avatar,
+                avatar,
+                name,
+                chat_stem,
+                shallow_json,
+                full_card_json,
+                png_ctime_ms,
+                updated_at_ms,
+                mtime_ms,
+            )?;
         }
-        SyncTarget::ChatStore {
-            scope_kind,
-            owner_key,
-            owner_identity,
-            namespace,
-            entry_key,
-        } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
+        (
+            SyncTarget::Chat {
+                kind: target_kind,
+                owner_key: target_owner_key,
+                file_name: target_file_name,
+            },
+            LumenRecordPayload::Chat {
+                chat_kind: kind,
+                owner_key,
+                file_name,
+                integrity,
+                chat_id_hash,
+                header_raw,
+                chat_metadata_raw,
+                last_message_preview,
+                last_message_full,
+                last_message_date,
+                last_message_epoch_ms,
+                byte_size,
+                created_at_ms,
+                updated_at_ms,
+                messages,
+                ..
+            },
+        ) => {
+            apply_chat_upsert_in_tx(
+                tx,
+                target_kind,
+                &target_owner_key,
+                &target_file_name,
+                kind,
+                owner_key,
+                file_name,
+                integrity,
+                chat_id_hash,
+                header_raw,
+                chat_metadata_raw,
+                last_message_preview,
+                last_message_full,
+                last_message_date,
+                last_message_epoch_ms,
+                byte_size,
+                created_at_ms,
+                updated_at_ms,
+                messages,
+                mtime_ms,
+            )?;
+        }
+        (
+            SyncTarget::ChatStore {
+                scope_kind: target_scope_kind,
+                owner_key: target_owner_key,
+                owner_identity: target_owner_identity,
+                namespace: target_namespace,
+                entry_key: target_entry_key,
+            },
+            LumenRecordPayload::ChatStoreKv {
+                scope_kind,
+                owner_key,
+                owner_identity,
+                namespace,
+                entry_key,
+                raw_json,
+                updated_at_ms,
+                ..
+            },
+        ) => {
+            if scope_kind != target_scope_kind
+                || owner_key != target_owner_key
+                || owner_identity != target_owner_identity
+                || namespace != target_namespace
+                || entry_key != target_entry_key
+            {
+                return Err(DomainError::InvalidData(format!(
+                    "ChatStoreKv sync payload key mismatch for path {relative_path}"
+                )));
+            }
+            validate_json_str("chat_store_kv.raw_json", &raw_json)?;
+            let effective_mtime = if updated_at_ms > 0 {
+                updated_at_ms
+            } else {
+                mtime_ms
+            };
             exec(
                 tx,
                 "INSERT OR REPLACE INTO chat_store_kv
                     (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![scope_kind, owner_key, owner_identity, namespace, entry_key, raw, mtime_ms],
-                &format!("Apply sync {scope_kind} chat_store_kv"),
+                params![
+                    scope_kind,
+                    owner_key,
+                    owner_identity,
+                    namespace,
+                    entry_key,
+                    raw_json,
+                    effective_mtime
+                ],
+                "Apply LREC sync chat_store_kv",
             )?;
         }
-        SyncTarget::WorldInfo { name } => {
-            apply_world_info_upsert_in_tx(tx, name, bytes, mtime_ms)?;
-        }
-        SyncTarget::WorldInfoL1Overlay { name } => {
-            apply_world_info_l1_overlay_upsert_in_tx(
-                tx,
-                relative_path,
+        (
+            SyncTarget::WorldBook { book_name },
+            LumenRecordPayload::WorldBook {
                 name,
-                bytes,
+                display_name,
+                book_meta_raw,
+                entry_key_order_json,
+                updated_at_ms,
+                entries,
+                ..
+            },
+        ) => {
+            apply_world_book_upsert_in_tx(
+                tx,
+                &book_name,
+                name,
+                display_name,
+                book_meta_raw,
+                entry_key_order_json,
+                updated_at_ms,
+                entries,
                 mtime_ms,
-                true,
             )?;
         }
-        SyncTarget::Preset { bucket, name } => {
-            let name = validate_preset_name(name)?;
-            let raw = String::from_utf8(bytes.to_vec()).map_err(|e| {
-                DomainError::InvalidData(format!("Sync payload {relative_path} is not UTF-8: {e}"))
-            })?;
-            let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        (
+            SyncTarget::WorldCompilerIr {
+                book_name: target_book_name,
+            },
+            LumenRecordPayload::WorldCompilerIr {
+                book_name,
+                book_content_sha256,
+                manifest,
+                entries,
+                units,
+                triples,
+                entity_aliases,
+                dependencies,
+                graph_state,
+                scope_views,
+                ..
+            },
+        ) => {
+            apply_world_compiler_ir_upsert_in_tx(
+                tx,
+                &target_book_name,
+                book_name,
+                book_content_sha256,
+                manifest,
+                entries,
+                units,
+                triples,
+                entity_aliases,
+                dependencies,
+                graph_state,
+                scope_views,
+            )?;
+        }
+        (
+            SyncTarget::Preset {
+                slug: target_slug,
+                bucket,
+                name: target_name,
+            },
+            LumenRecordPayload::Preset {
+                preset_type,
+                name,
+                raw_json,
+                updated_at_ms,
+                ..
+            },
+        ) => {
+            if preset_type != target_slug || name != target_name {
+                return Err(DomainError::InvalidData(format!(
+                    "Preset sync payload key mismatch: path expects '{target_slug}/{target_name}', payload has '{preset_type}/{name}'"
+                )));
+            }
+            let validated_name = validate_preset_name(&name)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw_json).map_err(|e| {
                 DomainError::InvalidData(format!(
-                    "Invalid JSON in sync payload {relative_path}: {e}"
+                    "Invalid JSON in preset sync payload {relative_path}: {e}"
                 ))
             })?;
             let Some(map) = parsed.as_object() else {
@@ -191,19 +535,19 @@ pub(super) fn apply_upsert_in_tx(
             };
             if let Some(body_name) = map.get("name").and_then(serde_json::Value::as_str)
                 && !body_name.trim().is_empty()
-                && body_name != name
+                && body_name != validated_name
             {
                 return Err(DomainError::InvalidData(format!(
-                    "Preset sync payload {relative_path} declares conflicting name '{body_name}' (expected '{name}')"
+                    "Preset sync payload {relative_path} declares conflicting name '{body_name}' (expected '{validated_name}')"
                 )));
             }
-            let digest = sha256_hex(raw.as_bytes());
+            let digest = sha256_hex(raw_json.as_bytes());
             let type_key = bucket.db_type;
             let all_keys: Vec<&'static str> = bucket.all_db_keys().collect();
             let max_existing = max_preset_revision_in_tx(
                 tx,
                 &all_keys,
-                name,
+                validated_name,
                 "Read existing sync preset revision",
             )?;
             let next_revision = next_monotonic_revision_in_tx(
@@ -216,11 +560,16 @@ pub(super) fn apply_upsert_in_tx(
                     exec(
                         tx,
                         "DELETE FROM presets WHERE preset_type = ?1 AND name = ?2",
-                        params![legacy_key, name],
+                        params![legacy_key, validated_name],
                         "Delete legacy preset alias before canonical sync upsert",
                     )?;
                 }
             }
+            let effective_mtime = if updated_at_ms > 0 {
+                updated_at_ms
+            } else {
+                mtime_ms
+            };
             exec(
                 tx,
                 "INSERT INTO presets
@@ -231,160 +580,727 @@ pub(super) fn apply_upsert_in_tx(
                     sha256 = excluded.sha256,
                     revision = excluded.revision,
                     updated_at_ms = excluded.updated_at_ms",
-                params![type_key, name, raw, digest, next_revision, mtime_ms],
-                "Apply sync preset",
+                params![
+                    type_key,
+                    validated_name,
+                    raw_json,
+                    digest,
+                    next_revision,
+                    effective_mtime
+                ],
+                "Apply LREC sync preset",
             )?;
         }
-        SyncTarget::NamedJson(table, key) => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
+        (
+            SyncTarget::NamedJson {
+                domain,
+                key: target_key,
+            },
+            payload,
+        ) => {
+            let (payload_key, raw_json, updated_at_ms) = match (domain.kind, payload) {
+                (
+                    NamedJsonKind::Group,
+                    LumenRecordPayload::Group {
+                        id,
+                        raw_json,
+                        updated_at_ms,
+                        ..
+                    },
+                ) => (id, raw_json, updated_at_ms),
+                (
+                    NamedJsonKind::QuickReply,
+                    LumenRecordPayload::QuickReply {
+                        name,
+                        raw_json,
+                        updated_at_ms,
+                        ..
+                    },
+                ) => (name, raw_json, updated_at_ms),
+                (
+                    NamedJsonKind::Theme,
+                    LumenRecordPayload::Theme {
+                        name,
+                        raw_json,
+                        updated_at_ms,
+                        ..
+                    },
+                ) => (name, raw_json, updated_at_ms),
+                (
+                    NamedJsonKind::MovingUi,
+                    LumenRecordPayload::MovingUi {
+                        name,
+                        raw_json,
+                        updated_at_ms,
+                        ..
+                    },
+                ) => (name, raw_json, updated_at_ms),
+                (
+                    NamedJsonKind::AgentProfile,
+                    LumenRecordPayload::AgentProfile {
+                        id,
+                        raw_json,
+                        updated_at_ms,
+                        ..
+                    },
+                ) => (id, raw_json, updated_at_ms),
+                (
+                    NamedJsonKind::LlmConnection,
+                    LumenRecordPayload::LlmConnection {
+                        id,
+                        raw_json,
+                        updated_at_ms,
+                        ..
+                    },
+                ) => (id, raw_json, updated_at_ms),
+                _ => {
+                    return Err(DomainError::InvalidData(format!(
+                        "LREC payload kind mismatch for {} path {relative_path}",
+                        domain.label
+                    )));
+                }
+            };
+            if payload_key != target_key {
+                return Err(DomainError::InvalidData(format!(
+                    "{} sync payload key mismatch: path expects '{target_key}', payload has '{payload_key}'",
+                    domain.label
+                )));
+            }
+            validate_json_str(domain.label, &raw_json)?;
+            let effective_mtime = if updated_at_ms > 0 {
+                updated_at_ms
+            } else {
+                mtime_ms
+            };
             let sql = format!(
                 "INSERT OR REPLACE INTO {} ({}, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                table.table, table.key_col
+                domain.table, domain.key_col
             );
             exec(
                 tx,
                 &sql,
-                params![key, raw, mtime_ms],
-                &format!("Apply sync {}", table.label),
+                params![payload_key, raw_json, effective_mtime],
+                &format!("Apply LREC sync {}", domain.label),
             )?;
         }
-        SyncTarget::ChatBackup { file_name } => {
-            let _ = import_chat_backup_bytes_in_tx(tx, file_name, bytes, mtime_ms)?;
+        (
+            SyncTarget::McpServer { id: target_id },
+            LumenRecordPayload::McpServer {
+                id,
+                raw_json,
+                catalog_json,
+                updated_at_ms,
+                ..
+            },
+        ) => {
+            if id != target_id {
+                return Err(DomainError::InvalidData(format!(
+                    "McpServer sync payload key mismatch: path expects '{target_id}', payload has '{id}'"
+                )));
+            }
+            validate_json_str("mcp_servers.raw_json", &raw_json)?;
+            if let Some(ref cat) = catalog_json {
+                validate_json_str("mcp_servers.catalog_json", cat)?;
+            }
+            if has_non_empty_mcp_headers(&raw_json) {
+                return Err(DomainError::InvalidData(
+                    "MCP sync payload must not carry auth headers; use secrets.api_keys".to_owned(),
+                ));
+            }
+            let incoming_endpoint = extract_mcp_endpoint(&raw_json);
+            let existing_raw = query_optional(
+                tx,
+                "SELECT raw_json FROM mcp_servers WHERE id = ?1",
+                [&id],
+                |r| r.get::<_, String>(0),
+                "Load existing mcp_server to preserve endpoint-bound local auth headers",
+            )?;
+            let effective_mtime = if updated_at_ms > 0 {
+                updated_at_ms
+            } else {
+                mtime_ms
+            };
+            match existing_raw {
+                Some(existing_raw) => {
+                    let existing_endpoint = extract_mcp_endpoint(&existing_raw);
+                    let existing_local_headers = extract_mcp_headers(&existing_raw);
+                    let same_endpoint =
+                        incoming_endpoint.is_some() && existing_endpoint == incoming_endpoint;
+                    if same_endpoint && !existing_local_headers.is_empty() {
+                        let preserved =
+                            set_mcp_headers_in_raw_json(&raw_json, &existing_local_headers)?;
+                        exec(
+                            tx,
+                            "UPDATE mcp_servers
+                             SET raw_json = ?1, catalog_json = ?2, updated_at_ms = ?3
+                             WHERE id = ?4",
+                            params![preserved, catalog_json, effective_mtime, id],
+                            "Apply LREC sync mcp_server preserving local headers clock",
+                        )?;
+                    } else {
+                        exec(
+                            tx,
+                            "UPDATE mcp_servers
+                             SET raw_json = ?1, catalog_json = ?2, updated_at_ms = ?3, headers_updated_at_ms = 0
+                             WHERE id = ?4",
+                            params![raw_json, catalog_json, effective_mtime, id],
+                            "Apply LREC sync mcp_server clearing local headers clock",
+                        )?;
+                    }
+                }
+                None => {
+                    exec(
+                        tx,
+                        "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms, headers_updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, 0)",
+                        params![id, raw_json, catalog_json, effective_mtime],
+                        "Insert LREC sync mcp_server",
+                    )?;
+                }
+            }
         }
-        SyncTarget::SettingsSnapshot { id } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
+        (
+            SyncTarget::ExtensionKv {
+                namespace: target_ns,
+                table_name: target_tbl,
+                entry_key: target_key,
+            },
+            LumenRecordPayload::ExtensionKv {
+                namespace,
+                table_name,
+                entry_key,
+                raw_json,
+                updated_at_ms,
+                ..
+            },
+        ) => {
+            if namespace != target_ns || table_name != target_tbl || entry_key != target_key {
+                return Err(DomainError::InvalidData(format!(
+                    "ExtensionKv sync payload key mismatch for path {relative_path}"
+                )));
+            }
+            validate_json_str("extension_kv.raw_json", &raw_json)?;
+            let effective_mtime = if updated_at_ms > 0 {
+                updated_at_ms
+            } else {
+                mtime_ms
+            };
+            exec(
+                tx,
+                "INSERT OR REPLACE INTO extension_kv
+                    (namespace, table_name, entry_key, raw_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![namespace, table_name, entry_key, raw_json, effective_mtime],
+                "Apply LREC sync extension_kv",
+            )?;
+        }
+        (
+            SyncTarget::ChatBackup {
+                file_name: target_file_name,
+            },
+            LumenRecordPayload::ChatBackup {
+                file_name,
+                backup_kind,
+                prefix,
+                source_name,
+                content_sig,
+                format,
+                byte_size,
+                compressed_size,
+                message_count,
+                last_message_preview,
+                last_message_date,
+                created_at_ms,
+                payload_base64,
+                ..
+            },
+        ) => {
+            if file_name != target_file_name {
+                return Err(DomainError::InvalidData(format!(
+                    "ChatBackup sync payload key mismatch: path expects '{target_file_name}', payload has '{file_name}'"
+                )));
+            }
+            let payload_bytes = URL_SAFE_NO_PAD
+                .decode(payload_base64.as_bytes())
+                .map_err(|e| {
+                    DomainError::InvalidData(format!(
+                        "Invalid base64 payload in ChatBackup sync record {relative_path}: {e}"
+                    ))
+                })?;
+            let effective_created = if created_at_ms > 0 {
+                created_at_ms
+            } else {
+                mtime_ms
+            };
+            exec(
+                tx,
+                "INSERT OR REPLACE INTO chat_backups (
+                    file_name, backup_kind, prefix, source_name, content_sig, format,
+                    byte_size, compressed_size, message_count, last_message_preview,
+                    last_message_date, created_at_ms, payload
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    file_name,
+                    backup_kind,
+                    prefix,
+                    source_name,
+                    content_sig,
+                    format,
+                    byte_size,
+                    compressed_size,
+                    message_count,
+                    last_message_preview,
+                    last_message_date,
+                    effective_created,
+                    payload_bytes,
+                ],
+                "Apply LREC sync chat_backup",
+            )?;
+        }
+        (
+            SyncTarget::SettingsSnapshot { id: target_id },
+            LumenRecordPayload::SettingsSnapshot {
+                id,
+                created_at_ms,
+                raw_json,
+                ..
+            },
+        ) => {
+            if id != target_id {
+                return Err(DomainError::InvalidData(format!(
+                    "SettingsSnapshot sync payload key mismatch: path expects '{target_id}', payload has '{id}'"
+                )));
+            }
+            validate_json_str("settings_snapshots.raw_json", &raw_json)?;
+            let effective_created = if created_at_ms > 0 {
+                created_at_ms
+            } else {
+                mtime_ms
+            };
             exec(
                 tx,
                 "INSERT OR REPLACE INTO settings_snapshots (id, created_at_ms, raw_json)
                  VALUES (?1, ?2, ?3)",
-                params![id, mtime_ms, raw],
-                "Apply sync settings_snapshot",
+                params![id, effective_created, raw_json],
+                "Apply LREC sync settings_snapshot",
             )?;
         }
-        SyncTarget::McpRegistration { id } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
-                 VALUES (?1, ?2, NULL, ?3)
-                 ON CONFLICT(id) DO UPDATE SET raw_json = excluded.raw_json, updated_at_ms = excluded.updated_at_ms",
-                params![id, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync mcp registration", e))?;
+        (
+            SyncTarget::AgentPersistentState {
+                workspace_key: target_ws,
+                state_id: target_state_id,
+            },
+            LumenRecordPayload::AgentPersistentState {
+                workspace_key,
+                state_id,
+                parent_state_id,
+                run_id,
+                variables_json,
+                scene_working_set_json,
+                persist_manifest_json,
+                content_digest,
+                created_at_ms,
+                ..
+            },
+        ) => {
+            apply_agent_persistent_state_upsert_in_tx(
+                tx,
+                &target_ws,
+                &target_state_id,
+                workspace_key,
+                state_id,
+                parent_state_id,
+                run_id,
+                variables_json,
+                scene_working_set_json,
+                persist_manifest_json,
+                content_digest,
+                created_at_ms,
+                mtime_ms,
+            )?;
         }
-        SyncTarget::McpCatalog { id } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "UPDATE mcp_servers SET catalog_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                params![raw, mtime_ms, id],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync mcp catalog", e))?;
+        (
+            SyncTarget::AgentRunJournal {
+                workspace_key: target_ws,
+                run_id: target_run_id,
+            },
+            LumenRecordPayload::AgentRunJournal {
+                workspace_key,
+                run_id,
+                status,
+                created_at_ms,
+                updated_at_ms,
+                raw_json,
+                summary_json,
+                events,
+                ..
+            },
+        ) => {
+            apply_agent_run_journal_upsert_in_tx(
+                tx,
+                &target_ws,
+                &target_run_id,
+                workspace_key,
+                run_id,
+                status,
+                created_at_ms,
+                updated_at_ms,
+                raw_json,
+                summary_json,
+                events,
+                mtime_ms,
+            )?;
         }
-        SyncTarget::ExtensionKv {
-            namespace,
-            table_name,
-            entry_key,
-        } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO extension_kv
-                    (namespace, table_name, entry_key, raw_json, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![namespace, table_name, entry_key, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync extension_kv", e))?;
+        (
+            SyncTarget::AgentRunContext {
+                workspace_key: target_ws,
+                run_id: target_run_id,
+            },
+            LumenRecordPayload::AgentRunContext {
+                workspace_key,
+                run_id,
+                manifest_json,
+                input_prompt_json,
+                input_profile_json,
+                input_persist_json,
+                invocations,
+                ..
+            },
+        ) => {
+            apply_agent_run_context_upsert_in_tx(
+                tx,
+                &target_ws,
+                &target_run_id,
+                workspace_key,
+                run_id,
+                manifest_json,
+                input_prompt_json,
+                input_profile_json,
+                input_persist_json,
+                invocations,
+                mtime_ms,
+            )?;
         }
-        SyncTarget::AgentRunIndex { .. } => {
-            // `index/runs/{run_id}.json` is a projected copy of `run.json` (not `summary_json`).
-            // Keep `run.json` as the single authoritative record in SQLite so incoming index
-            // files never overwrite the derived `summary_json` cache.
-            let _ = validate_utf8_json(relative_path, bytes)?;
+        (
+            SyncTarget::AgentRunTasks {
+                workspace_key: target_ws,
+                run_id: target_run_id,
+            },
+            LumenRecordPayload::AgentRunTasks {
+                workspace_key,
+                run_id,
+                tasks,
+                ..
+            },
+        ) => {
+            apply_agent_run_tasks_upsert_in_tx(
+                tx,
+                &target_ws,
+                &target_run_id,
+                workspace_key,
+                run_id,
+                tasks,
+                mtime_ms,
+            )?;
         }
-        SyncTarget::AgentRunFile {
-            workspace_key,
-            run_id,
-            kind,
-        } => apply_agent_run_upsert_in_tx(
+        (
+            SyncTarget::AgentRunCheckpoint {
+                workspace_key: target_ws,
+                run_id: target_run_id,
+            },
+            LumenRecordPayload::AgentRunCheckpoint {
+                workspace_key,
+                run_id,
+                checkpoint_json,
+                ..
+            },
+        ) => {
+            apply_agent_run_checkpoint_upsert_in_tx(
+                tx,
+                &target_ws,
+                &target_run_id,
+                workspace_key,
+                run_id,
+                checkpoint_json,
+                mtime_ms,
+            )?;
+        }
+        _ => {
+            return Err(DomainError::InvalidData(format!(
+                "LREC payload kind does not match sync path {relative_path}"
+            )));
+        }
+    }
+
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_chat_upsert_in_tx(
+    tx: &Transaction<'_>,
+    target_kind: &str,
+    target_owner_key: &str,
+    target_file_name: &str,
+    kind: String,
+    owner_key: String,
+    file_name: String,
+    integrity: Option<String>,
+    chat_id_hash: Option<String>,
+    header_raw: String,
+    chat_metadata_raw: Option<String>,
+    last_message_preview: String,
+    last_message_full: String,
+    last_message_date: String,
+    last_message_epoch_ms: i64,
+    byte_size: i64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    messages: Vec<ChatMessageRecord>,
+    mtime_ms: i64,
+) -> Result<(), DomainError> {
+    if kind != target_kind || owner_key != target_owner_key || file_name != target_file_name {
+        return Err(DomainError::InvalidData(format!(
+            "Chat sync payload key mismatch: path expects '{target_kind}/{target_owner_key}/{target_file_name}', payload has '{kind}/{owner_key}/{file_name}'"
+        )));
+    }
+    validate_json_str("chats.header_raw", &header_raw)?;
+    if let Some(ref meta) = chat_metadata_raw {
+        validate_json_str("chats.chat_metadata_raw", meta)?;
+    }
+    let mut seen_indices = HashSet::<i64>::with_capacity(messages.len());
+    for msg in &messages {
+        if !seen_indices.insert(msg.msg_idx) {
+            return Err(DomainError::InvalidData(format!(
+                "Duplicate msg_idx {} in Chat sync payload '{kind}/{owner_key}/{file_name}'",
+                msg.msg_idx
+            )));
+        }
+        validate_json_str("chat_messages.raw_json", &msg.raw_json)?;
+    }
+
+    let effective_updated = if updated_at_ms > 0 {
+        updated_at_ms
+    } else {
+        mtime_ms
+    };
+    let effective_created = if created_at_ms > 0 {
+        created_at_ms
+    } else {
+        effective_updated
+    };
+    let message_count = messages.len() as i64;
+
+    let existing: Option<(i64, i64)> = query_optional(
+        tx,
+        "SELECT id, revision FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+        params![kind, owner_key, file_name],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+        "Check existing chat row for LREC sync upsert",
+    )?;
+    let next_revision = existing.map(|(_, r)| r).unwrap_or(0) + 1;
+
+    let chat_id = if let Some((existing_id, _)) = existing {
+        exec(
             tx,
-            relative_path,
-            workspace_key,
-            run_id,
-            kind,
-            bytes,
-            mtime_ms,
-        )?,
-        SyncTarget::AgentPersistentStateManifest {
-            workspace_key,
-            state_id,
-        } => apply_agent_persistent_state_manifest_upsert_in_tx(
+            "UPDATE chats
+             SET integrity = ?1,
+                 chat_id_hash = ?2,
+                 header_raw = ?3,
+                 chat_metadata_raw = ?4,
+                 message_count = ?5,
+                 last_message_preview = ?6,
+                 last_message_full = ?7,
+                 last_message_date = ?8,
+                 last_message_epoch_ms = ?9,
+                 byte_size = ?10,
+                 revision = ?11,
+                 created_at_ms = ?12,
+                 updated_at_ms = ?13
+             WHERE id = ?14",
+            params![
+                integrity,
+                chat_id_hash,
+                header_raw,
+                chat_metadata_raw,
+                message_count,
+                last_message_preview,
+                last_message_full,
+                last_message_date,
+                last_message_epoch_ms,
+                byte_size,
+                next_revision,
+                effective_created,
+                effective_updated,
+                existing_id,
+            ],
+            "Update LREC sync chat row",
+        )?;
+        exec(
             tx,
-            relative_path,
-            workspace_key,
-            state_id,
-            bytes,
-            mtime_ms,
-        )?,
-        SyncTarget::AgentChatStateVersion {
-            workspace_key,
-            state_id,
-        } => apply_agent_chat_state_version_upsert_in_tx(
+            "DELETE FROM chat_messages WHERE chat_id = ?1",
+            [existing_id],
+            "Clear chat_messages before LREC sync replace",
+        )?;
+        existing_id
+    } else {
+        exec(
             tx,
-            relative_path,
-            workspace_key,
-            state_id,
-            bytes,
-            mtime_ms,
-        )?,
+            "INSERT INTO chats (
+                kind, owner_key, file_name, integrity, chat_id_hash,
+                header_raw, chat_metadata_raw, message_count,
+                last_message_preview, last_message_full, last_message_date,
+                last_message_epoch_ms, byte_size, revision, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                kind,
+                owner_key,
+                file_name,
+                integrity,
+                chat_id_hash,
+                header_raw,
+                chat_metadata_raw,
+                message_count,
+                last_message_preview,
+                last_message_full,
+                last_message_date,
+                last_message_epoch_ms,
+                byte_size,
+                next_revision,
+                effective_created,
+                effective_updated,
+            ],
+            "Insert LREC sync chat row",
+        )?;
+        tx.last_insert_rowid()
+    };
+
+    if !messages.is_empty() {
+        let mut insert_stmt = tx
+            .prepare_cached(
+                "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|e| map_sqlite_error("Prepare insert LREC sync chat_messages", e))?;
+        for msg in messages {
+            insert_stmt
+                .execute(params![
+                    chat_id,
+                    msg.msg_idx,
+                    msg.role,
+                    msg.name,
+                    msg.send_date,
+                    msg.mes,
+                    msg.raw_json,
+                ])
+                .map_err(|e| map_sqlite_error("Insert LREC sync chat_message", e))?;
+        }
     }
     Ok(())
 }
 
+/// Applies a single delete mutation inside the active SQLite transaction.
+/// Returns `Ok(true)` when a `pending_character_avatar_ops` entry was enqueued.
 pub(super) fn apply_delete_in_tx(
     tx: &Transaction<'_>,
     characters_dir: Option<&Path>,
     relative_path: &str,
-) -> Result<(), DomainError> {
+) -> Result<bool, DomainError> {
     let Some(target) = parse_sync_target(relative_path) else {
+        if is_reserved_lumen_records_path(relative_path) {
+            return Err(DomainError::InvalidData(format!(
+                "Invalid virtual record path: {relative_path}"
+            )));
+        }
         return Err(DomainError::InvalidData(format!(
             "Unsupported SQLite sync delete path: {relative_path}"
         )));
     };
     match target {
+        SyncTarget::SettingsCore => {
+            exec(
+                tx,
+                "DELETE FROM settings_sections WHERE section = 'core'",
+                [],
+                "Delete LREC sync settings_sections core",
+            )?;
+            exec(
+                tx,
+                "DELETE FROM native_settings WHERE key IN (?1, 'tauritavern')",
+                [SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY],
+                "Delete LREC sync core native_settings",
+            )?;
+            SqliteSettingsRepository::clear_legacy_globals(tx)?;
+        }
+        SyncTarget::SettingsAppearance => {
+            exec(
+                tx,
+                "DELETE FROM settings_sections WHERE section = 'appearance'",
+                [],
+                "Delete LREC sync settings_sections appearance",
+            )?;
+            exec(
+                tx,
+                "DELETE FROM native_settings WHERE key = 'dynamic_theme'",
+                [],
+                "Delete LREC sync dynamic_theme",
+            )?;
+        }
         SyncTarget::SettingsSection(section) => {
-            tx.execute(
+            exec(
+                tx,
                 "DELETE FROM settings_sections WHERE section = ?1",
                 [section],
-            )
-            .map_err(|e| map_sqlite_error("Delete sync settings_section", e))?;
-            if section == "core" {
-                tx.execute(
-                    "DELETE FROM native_settings WHERE key = ?1",
-                    [SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY],
-                )
-                .map_err(|e| map_sqlite_error("Delete sync decoupled global variables", e))?;
-                SqliteSettingsRepository::clear_legacy_globals(tx)?;
+                "Delete LREC sync settings_section",
+            )?;
+        }
+        SyncTarget::SecretsApiKeys => {
+            exec(
+                tx,
+                "DELETE FROM secrets WHERE id = 1",
+                [],
+                "Delete LREC sync secrets",
+            )?;
+        }
+        SyncTarget::McpServerHeaders { id } => {
+            if let Some(existing_raw) = query_optional(
+                tx,
+                "SELECT raw_json FROM mcp_servers WHERE id = ?1",
+                [&id],
+                |r| r.get::<_, String>(0),
+                "Load existing mcp_server for secrets header delete",
+            )? && has_non_empty_mcp_headers(&existing_raw)
+            {
+                let cleared = set_mcp_headers_in_raw_json(&existing_raw, &BTreeMap::new())?;
+                exec(
+                    tx,
+                    "UPDATE mcp_servers SET raw_json = ?1, headers_updated_at_ms = 0 WHERE id = ?2",
+                    params![cleared, id],
+                    "Delete LREC sync mcp_server_headers",
+                )?;
             }
         }
-        SyncTarget::NativeSetting(key) => {
-            tx.execute("DELETE FROM native_settings WHERE key = ?1", [key])
-                .map_err(|e| map_sqlite_error("Delete sync native_settings", e))?;
+        SyncTarget::Character { avatar } => {
+            apply_character_delete_in_tx(tx, &avatar)?;
         }
-        SyncTarget::Secrets => {
-            tx.execute("DELETE FROM secrets WHERE id = 1", [])
-                .map_err(|e| map_sqlite_error("Delete sync secrets", e))?;
-        }
-        SyncTarget::Character { stem } => {
-            apply_character_delete_in_tx(tx, characters_dir, stem)?;
+        SyncTarget::CharacterAvatarPng { avatar, .. } => {
+            if characters_dir.is_none() {
+                return Err(DomainError::InvalidData(format!(
+                    "Cannot apply character avatar PNG delete path {relative_path} without characters_dir"
+                )));
+            }
+            apply_character_avatar_png_delete_in_tx(tx, &avatar)?;
+            return Ok(true);
         }
         SyncTarget::Chat {
             kind,
             owner_key,
-            stem,
+            file_name,
         } => {
             exec(
                 tx,
                 "DELETE FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                params![kind, owner_key, stem],
-                &format!("Delete sync {kind} chat"),
+                params![kind, owner_key, file_name],
+                "Delete LREC sync chat",
             )?;
         }
         SyncTarget::ChatStore {
@@ -400,22 +1316,22 @@ pub(super) fn apply_delete_in_tx(
                  WHERE scope_kind = ?1 AND owner_key = ?2 AND owner_identity = ?3
                    AND namespace = ?4 AND entry_key = ?5",
                 params![scope_kind, owner_key, owner_identity, namespace, entry_key],
-                &format!("Delete sync {scope_kind} chat_store_kv"),
+                "Delete LREC sync chat_store_kv",
             )?;
         }
-        SyncTarget::WorldInfo { name } => {
-            apply_world_info_delete_in_tx(tx, name)?;
+        SyncTarget::WorldBook { book_name } => {
+            apply_world_book_delete_in_tx(tx, &book_name)?;
         }
-        SyncTarget::WorldInfoL1Overlay { name } => {
-            apply_world_info_l1_overlay_delete_in_tx(tx, name)?;
+        SyncTarget::WorldCompilerIr { book_name } => {
+            apply_world_compiler_ir_delete_in_tx(tx, &book_name)?;
         }
-        SyncTarget::Preset { bucket, name } => {
-            let name = validate_preset_name(name)?;
+        SyncTarget::Preset { bucket, name, .. } => {
+            let validated_name = validate_preset_name(&name)?;
             let all_keys: Vec<&'static str> = bucket.all_db_keys().collect();
             if let Some(max_revision) = max_preset_revision_in_tx(
                 tx,
                 &all_keys,
-                name,
+                validated_name,
                 "Read sync preset revision before delete",
             )? {
                 raise_revision_watermark_in_tx(tx, PRESETS_REVISION_WATERMARK_KEY, max_revision)?;
@@ -424,26 +1340,45 @@ pub(super) fn apply_delete_in_tx(
                 exec(
                     tx,
                     "DELETE FROM presets WHERE preset_type = ?1 AND name = ?2",
-                    params![key, name],
-                    "Delete sync preset",
+                    params![key, validated_name],
+                    "Delete LREC sync preset",
                 )?;
             }
         }
-        SyncTarget::NamedJson(table, key) => {
+        SyncTarget::NamedJson { domain, key } => {
             exec(
                 tx,
-                &format!("DELETE FROM {} WHERE {} = ?1", table.table, table.key_col),
+                &format!("DELETE FROM {} WHERE {} = ?1", domain.table, domain.key_col),
                 [key],
-                &format!("Delete sync {}", table.label),
+                &format!("Delete LREC sync {}", domain.label),
+            )?;
+        }
+        SyncTarget::McpServer { id } => {
+            exec(
+                tx,
+                "DELETE FROM mcp_servers WHERE id = ?1",
+                [id],
+                "Delete LREC sync mcp_server",
+            )?;
+        }
+        SyncTarget::ExtensionKv {
+            namespace,
+            table_name,
+            entry_key,
+        } => {
+            exec(
+                tx,
+                "DELETE FROM extension_kv WHERE namespace = ?1 AND table_name = ?2 AND entry_key = ?3",
+                params![namespace, table_name, entry_key],
+                "Delete LREC sync extension_kv",
             )?;
         }
         SyncTarget::ChatBackup { file_name } => {
-            let logical = file_name.strip_suffix(".zst").unwrap_or(file_name);
             exec(
                 tx,
                 "DELETE FROM chat_backups WHERE file_name = ?1",
-                [logical],
-                "Delete sync chat_backup",
+                [file_name],
+                "Delete LREC sync chat_backup",
             )?;
         }
         SyncTarget::SettingsSnapshot { id } => {
@@ -451,43 +1386,37 @@ pub(super) fn apply_delete_in_tx(
                 tx,
                 "DELETE FROM settings_snapshots WHERE id = ?1",
                 [id],
-                "Delete sync settings_snapshot",
+                "Delete LREC sync settings_snapshot",
             )?;
         }
-        SyncTarget::McpRegistration { id } => {
-            tx.execute("DELETE FROM mcp_servers WHERE id = ?1", [id])
-                .map_err(|e| map_sqlite_error("Delete sync mcp_server", e))?;
-        }
-        SyncTarget::McpCatalog { id } => {
-            tx.execute(
-                "UPDATE mcp_servers SET catalog_json = NULL WHERE id = ?1",
-                [id],
-            )
-            .map_err(|e| map_sqlite_error("Delete sync mcp catalog", e))?;
-        }
-        SyncTarget::ExtensionKv {
-            namespace,
-            table_name,
-            entry_key,
+        SyncTarget::AgentPersistentState {
+            workspace_key,
+            state_id,
+        } => apply_agent_persistent_state_delete_in_tx(tx, &workspace_key, &state_id)?,
+        SyncTarget::AgentRunJournal {
+            workspace_key,
+            run_id,
         } => {
-            tx.execute(
-                "DELETE FROM extension_kv WHERE namespace = ?1 AND table_name = ?2 AND entry_key = ?3",
-                params![namespace, table_name, entry_key],
-            )
-            .map_err(|e| map_sqlite_error("Delete sync extension_kv", e))?;
+            apply_agent_run_journal_delete_in_tx(tx, &workspace_key, &run_id)?;
         }
-        SyncTarget::AgentRunIndex { .. } => {}
-        SyncTarget::AgentRunFile { run_id, kind, .. } => {
-            apply_agent_run_delete_in_tx(tx, run_id, kind)?;
+        SyncTarget::AgentRunContext {
+            workspace_key,
+            run_id,
+        } => {
+            apply_agent_run_context_delete_in_tx(tx, &workspace_key, &run_id)?;
         }
-        SyncTarget::AgentPersistentStateManifest {
+        SyncTarget::AgentRunTasks {
             workspace_key,
-            state_id,
-        } => apply_agent_persistent_state_manifest_delete_in_tx(tx, workspace_key, state_id)?,
-        SyncTarget::AgentChatStateVersion {
+            run_id,
+        } => {
+            apply_agent_run_tasks_delete_in_tx(tx, &workspace_key, &run_id)?;
+        }
+        SyncTarget::AgentRunCheckpoint {
             workspace_key,
-            state_id,
-        } => apply_agent_chat_state_version_delete_in_tx(tx, workspace_key, state_id)?,
+            run_id,
+        } => {
+            apply_agent_run_checkpoint_delete_in_tx(tx, &workspace_key, &run_id)?;
+        }
     }
-    Ok(())
+    Ok(false)
 }

@@ -15,6 +15,8 @@ use ttsync_contract::peer::{DeviceId, PeerGrant};
 use ttsync_core::error::SyncError;
 use ttsync_core::ports::PeerStore;
 use ttsync_core::session::{SessionManager, SessionManagerConfig};
+use ttsync_fs::layout::{LayoutMode, WorkspaceMounts};
+use ttsync_fs::manifest_store::FsManifestStore;
 use ttsync_http::server::{ServerState, build_transfer_router, default_status_response};
 use ttsync_http::tls::{SelfManagedTls, TlsProvider};
 
@@ -126,6 +128,45 @@ pub async fn spawn_lan_sync_server_with_projection(
         .route("/v2/lan/pull-request", post(handle_pull_request))
         .with_state(lan_state)
         .fallback_service(build_transfer_router(shared_state));
+
+    spawn_router(addr, Arc::new(tls), spki_sha256, app, events).await
+}
+
+/// Spawns a disk-backed upstream LT-Sync Policy v2 transfer server (`FsManifestStore` with
+/// `LayoutMode::LumenTavern`) over SPKI-pinned HTTPS for contract tests and remote server simulation.
+pub async fn spawn_lt_sync_fs_server(
+    addr: SocketAddr,
+    sync_root: PathBuf,
+    store: LanPeerStore,
+    events: Arc<dyn SyncHostEvents>,
+) -> Result<LanSyncServerHandle, DomainError> {
+    install_rustls_crypto_provider();
+    let identity = store.load_or_create_identity().await?;
+    let tls = SelfManagedTls::load_or_create(&store.state_dir()).map_err(sync_error_to_domain)?;
+    let spki_sha256 = tls.spki_sha256().to_string();
+
+    let mounts = WorkspaceMounts::derive(LayoutMode::LumenTavern, &sync_root)
+        .map_err(sync_error_to_domain)?;
+    let manifest_store = Arc::new(FsManifestStore::new(mounts));
+    let peer_store = Arc::new(LanServerPeerStore::new(store));
+    let session_manager = Arc::new(SessionManager::new(SessionManagerConfig::default()));
+
+    let mut status = default_status_response();
+    status.device_id = Some(identity.device_id.clone());
+    status.device_name = Some(identity.device_name.clone());
+    status.spki_sha256 = Some(spki_sha256.clone());
+
+    let shared_state = Arc::new(
+        ServerState::new(
+            identity.device_id,
+            identity.device_name,
+            manifest_store,
+            peer_store,
+            session_manager,
+        )
+        .with_status(status),
+    );
+    let app = build_transfer_router(shared_state);
 
     spawn_router(addr, Arc::new(tls), spki_sha256, app, events).await
 }
@@ -425,7 +466,7 @@ mod tests {
     use ttsync_contract::peer::Permissions;
     use ttsync_contract::sync::SyncMode;
     use ttsync_core::bundle::{FEATURE_BUNDLE_V1, FEATURE_ZSTD_V1};
-    use ttsync_core::dataset::{tauri_tavern_default_selection, tauri_tavern_full_selection};
+    use ttsync_core::dataset::{lumen_tavern_default_selection, lumen_tavern_full_selection};
 
     use crate::sync::http_client::{bearer_auth_value, ensure_dataset_scope_v1, new_sync_client};
     use crate::sync::lan::client::{HttpLanPairingClient, LanSyncClient};
@@ -880,11 +921,11 @@ mod tests {
     async fn pull_plan_and_file_download_use_session_and_dataset_scope() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let sync_root = temp.path().join("source");
-        tokio::fs::create_dir_all(sync_root.join("default-user/chats"))
+        tokio::fs::create_dir_all(sync_root.join("default-user/user/files"))
             .await
             .expect("create sync scope");
         tokio::fs::write(
-            sync_root.join("default-user/chats/hello.json"),
+            sync_root.join("default-user/user/files/hello.json"),
             br#"{"hello":true}"#,
         )
         .await
@@ -976,7 +1017,7 @@ mod tests {
                 &session.session_token,
                 SyncMode::Incremental,
                 ttsync_contract::sync::OverwritePolicy::Exact,
-                tauri_tavern_default_selection(),
+                lumen_tavern_default_selection(),
                 ManifestV2 { entries: vec![] },
             )
             .await
@@ -986,7 +1027,7 @@ mod tests {
         assert_eq!(plan.transfer.len(), 1);
         assert_eq!(
             plan.transfer[0].path.as_str(),
-            "default-user/chats/hello.json"
+            "default-user/user/files/hello.json"
         );
 
         let response = api
@@ -1011,22 +1052,22 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(content_encoding, "zstd");
 
-        // Run records are opaque sync files, including incomplete or invalid history.
+        // Workspace run artifacts under Policy v2 are opaque disk files scoped by component.
         let agent_files: [(&str, &[u8]); 4] = [
             (
-                "_tauritavern/agent-workspaces/index/runs/run-history.json",
-                b"{invalid json",
+                "_tauritavern/agent-workspaces/chats/workspace/runs/run-history/plan/steps.md",
+                b"- step 1",
             ),
             (
-                "_tauritavern/agent-workspaces/chats/workspace/runs/run-history/run.json",
-                br#"{"status":"calling_model"}"#,
+                "_tauritavern/agent-workspaces/chats/workspace/runs/run-history/tool-args/call-1.json",
+                br#"{"tool":"search"}"#,
             ),
             (
                 "_tauritavern/agent-workspaces/chats/workspace/runs/run-history/output/main.md",
                 b"Agent output.",
             ),
             (
-                "_tauritavern/agent-workspaces/chats/workspace/runs/run-orphan/events.jsonl",
+                "_tauritavern/agent-workspaces/chats/workspace/runs/run-orphan/model-responses/r1.json",
                 b"{}\n",
             ),
         ];
@@ -1072,11 +1113,13 @@ mod tests {
         assert_eq!(report.local_applied.files_written, 1);
         assert!(
             !target_root
-                .join("_tauritavern/agent-workspaces/chats/workspace/runs/run-history/run.json")
+                .join(
+                    "_tauritavern/agent-workspaces/chats/workspace/runs/run-history/tool-args/call-1.json"
+                )
                 .exists()
         );
 
-        options.selection = tauri_tavern_full_selection();
+        options.selection = lumen_tavern_full_selection();
         options.mode = SyncMode::Mirror;
         let report = engine
             .pull(options, &NoopSyncObserver)
@@ -1087,7 +1130,7 @@ mod tests {
         assert_eq!(report.local_applied.files_written, agent_files.len());
         assert_eq!(report.summary.files_deleted, 0);
 
-        let bundle_bytes = tokio::fs::read(target_root.join("default-user/chats/hello.json"))
+        let bundle_bytes = tokio::fs::read(target_root.join("default-user/user/files/hello.json"))
             .await
             .expect("read bundle file");
         assert_eq!(&bundle_bytes, br#"{"hello":true}"#);

@@ -45,6 +45,8 @@ test('sync main renders the initial snapshot and loads exactly once', async () =
         .toMatch(/^Off · Last success: /);
     expect(view.getByText('My Phone')).toBeTruthy();
     expect(view.getByText('Relay')).toBeTruthy();
+    expect(view.getByText('LT-Sync')).toBeTruthy();
+    expect(view.getByRole('option', { name: 'LT-Sync · Relay' })).toBeTruthy();
 
     // Nothing has been edited yet, so there is nothing to save.
     expect(view.getByRole<HTMLButtonElement>('button', { name: 'Save' }).disabled).toBe(true);

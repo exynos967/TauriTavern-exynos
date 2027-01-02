@@ -168,7 +168,7 @@ impl InfrastructureSyncJobExecutor {
                 device_id: identity.device_id,
                 ed25519_seed_b64url: identity.ed25519_seed,
             },
-            "TT-Sync server",
+            "LT-Sync server",
         );
         let observer = SyncJobProgressObserver::new(self.events.clone(), job.context());
         let started = Instant::now();
@@ -190,7 +190,7 @@ impl InfrastructureSyncJobExecutor {
                     files_total = report.summary.files_total,
                     bytes_total = report.summary.bytes_total,
                     files_deleted = report.summary.files_deleted,
-                    "TT-Sync pull completed"
+                    "LT-Sync pull completed"
                 );
                 let local_applied = execution_local_applied(&report);
                 server.permissions = report.granted_permissions;
@@ -240,7 +240,7 @@ impl InfrastructureSyncJobExecutor {
                 device_id: identity.device_id,
                 ed25519_seed_b64url: identity.ed25519_seed,
             },
-            "TT-Sync server",
+            "LT-Sync server",
         );
         let observer = SyncJobProgressObserver::new(self.events.clone(), job.context());
         let started = Instant::now();
@@ -266,7 +266,7 @@ impl InfrastructureSyncJobExecutor {
                     read_file_sqlite_calls = metrics.read_file_sqlite_calls,
                     read_file_bytes = metrics.read_file_bytes,
                     read_file_cpu_ms = metrics.read_file_cpu_ms,
-                    "TT-Sync push completed"
+                    "LT-Sync push completed"
                 );
                 let local_applied = execution_local_applied(&report);
                 server.permissions = report.granted_permissions;

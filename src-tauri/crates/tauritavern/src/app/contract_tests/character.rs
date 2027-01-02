@@ -1101,7 +1101,7 @@ async fn character_service_png_export_never_mixes_stale_card_json_with_newer_syn
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tt_adapter_storage_userdata::SqliteSyncProjection;
     use tt_adapter_storage_userdata::png_card_metadata::{
-        read_character_data_from_png, strip_character_data_from_png, write_character_data_to_png,
+        read_character_data_from_png, strip_character_data_from_png,
     };
     use tt_domain::models::character::Character;
     use tt_ports::repositories::character_repository::{
@@ -1303,22 +1303,67 @@ async fn character_service_png_export_never_mixes_stale_card_json_with_newer_syn
     card_b["fav"] = json!(true);
     card_b["chat"] = json!("private-chat-session");
 
-    let png_a =
-        write_character_data_to_png(&avatar_a, &serde_json::to_string(&card_a).unwrap()).unwrap();
-    let png_b =
-        write_character_data_to_png(&avatar_b, &serde_json::to_string(&card_b).unwrap()).unwrap();
+    fn encode_character_lrec_mutation(
+        avatar: &str,
+        name: &str,
+        card_json: &str,
+        modified_ms: u64,
+    ) -> SyncProjectedMutation {
+        let scratch = tempfile::tempdir().expect("create scratch tempdir");
+        let scratch_lib = SqliteLibrary::open(scratch.path()).expect("open scratch sqlite");
+        let shallow_json = json!({ "name": name }).to_string();
+        scratch_lib
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO characters (
+                        avatar, name, chat_stem, shallow_json, full_card_json,
+                        png_size, png_mtime_ms, png_ctime_ms, updated_at_ms, revision
+                     ) VALUES (?1, ?2, NULL, ?3, ?4, 0, ?5, ?5, ?5, 1)",
+                    tt_adapter_storage_core::sqlite::rusqlite::params![
+                        avatar,
+                        name,
+                        shallow_json,
+                        card_json,
+                        modified_ms as i64
+                    ],
+                )
+                .map_err(|e| DomainError::InternalError(e.to_string()))?;
+                Ok(())
+            })
+            .expect("seed scratch character row");
+        let files = SqliteSyncProjection::new(scratch_lib)
+            .project_selected(&|rel| rel.starts_with("_lumen/records/characters/"), true)
+            .expect("project character LREC");
+        assert_eq!(files.len(), 1);
+        let file = files.into_iter().next().unwrap();
+        SyncProjectedMutation::Upsert {
+            relative_path: file.relative_path,
+            bytes: file.bytes,
+            modified_ms,
+        }
+    }
+
+    let pure_avatar_a = strip_character_data_from_png(&avatar_a).unwrap();
+    let pure_avatar_b = strip_character_data_from_png(&avatar_b).unwrap();
+    let mutation_a = encode_character_lrec_mutation(
+        "ExportRace.png",
+        "ExportRace",
+        &serde_json::to_string(&card_a).unwrap(),
+        5_000,
+    );
+    let mutation_b = encode_character_lrec_mutation(
+        "ExportRace.png",
+        "ExportRace",
+        &serde_json::to_string(&card_b).unwrap(),
+        6_000,
+    );
 
     let proj =
         SqliteSyncProjection::new(Arc::clone(&library)).with_characters_dir(characters_dir.clone());
-    proj.apply_mutations(
-        &[SyncProjectedMutation::Upsert {
-            relative_path: "default-user/characters/ExportRace.png".to_string(),
-            bytes: png_a,
-            modified_ms: 5_000,
-        }],
-        true,
-    )
-    .expect("seed Version A via Sync");
+    std::fs::write(characters_dir.join("ExportRace.png"), &pure_avatar_a)
+        .expect("seed pure disk avatar A");
+    proj.apply_mutations(&[mutation_a], true)
+        .expect("seed Version A via Policy v2 LREC Sync");
     sqlite_character_repository
         .migrate_legacy_disk_characters()
         .await
@@ -1326,23 +1371,20 @@ async fn character_service_png_export_never_mixes_stale_card_json_with_newer_syn
 
     let attempts = Arc::new(AtomicUsize::new(0));
     let proj_hook =
-        SqliteSyncProjection::new(Arc::clone(&library)).with_characters_dir(characters_dir);
-    let png_b_hook = png_b.clone();
+        SqliteSyncProjection::new(Arc::clone(&library)).with_characters_dir(characters_dir.clone());
+    let chars_dir_hook = characters_dir;
 
     let race_repo = Arc::new(ExportRaceCharacterRepo {
         inner: sqlite_character_repository,
         attempts: Arc::clone(&attempts),
         on_first_export_encode: Arc::new(move || {
+            std::fs::write(chars_dir_hook.join("ExportRace.png"), &pure_avatar_b)
+                .expect("concurrent LT-Sync writes pure disk avatar B");
             proj_hook
-                .apply_mutations(
-                    &[SyncProjectedMutation::Upsert {
-                        relative_path: "default-user/characters/ExportRace.png".to_string(),
-                        bytes: png_b_hook.clone(),
-                        modified_ms: 6_000,
-                    }],
-                    true,
-                )
-                .expect("concurrent Sync replaces ExportRace A -> B after build_export_card");
+                .apply_mutations(std::slice::from_ref(&mutation_b), true)
+                .expect(
+                    "concurrent Policy v2 LREC replaces ExportRace A -> B after build_export_card",
+                );
         }),
     });
 

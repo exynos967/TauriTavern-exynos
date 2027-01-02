@@ -10,6 +10,11 @@ const SYNC_PULL_STAGING_PREFIX: &str = "sync-pull-";
 const SYNC_PULL_PRESERVED_PREFIX: &str = "preserved-sync-pull-";
 const SYNC_PULL_PRESERVE_MARKER_PREFIX: &str = ".preserve-";
 
+/// Maximum compressed byte size accepted for a single staged SQLite-owned pull payload (257 MiB).
+/// Matches LREC's `MAX_RECORD_COMPRESSED_BYTES` envelope cap while preventing hostile multi-GB
+/// streams from exhausting local disk or RAM before decode.
+pub(crate) const MAX_STAGED_RECORD_BYTES: u64 = 257 * 1024 * 1024;
+
 pub(super) fn staging_dir_uuid_suffix(name: &str) -> Option<&str> {
     name.strip_prefix(SYNC_PULL_STAGING_PREFIX)
         .filter(|suffix| Uuid::parse_str(suffix).is_ok())
@@ -57,6 +62,8 @@ mod imp {
     use ttsync_core::error::SyncError;
     use uuid::Uuid;
 
+    #[cfg(test)]
+    use super::MAX_STAGED_RECORD_BYTES;
     use super::{
         OpenedStagedFile, SYNC_PULL_STAGING_PREFIX, SYNC_PULL_STAGING_ROOT_SEGMENTS,
         is_valid_sync_pull_staging_dir_name, preserve_marker_file_name,
@@ -519,6 +526,7 @@ mod imp {
         sync_root: PathBuf,
         staging_dir_name: String,
         staging_dir: PathBuf,
+        max_staged_bytes: u64,
         lifecycle: Mutex<StagingLifecycle>,
         next_seq: AtomicU64,
     }
@@ -546,7 +554,12 @@ mod imp {
     }
 
     impl StagedPullWorkspace {
+        #[cfg(test)]
         pub(crate) fn new(sync_root: PathBuf) -> Self {
+            Self::new_with_max_bytes(sync_root, MAX_STAGED_RECORD_BYTES)
+        }
+
+        pub(crate) fn new_with_max_bytes(sync_root: PathBuf, max_staged_bytes: u64) -> Self {
             let staging_dir_name = format!("{SYNC_PULL_STAGING_PREFIX}{}", Uuid::new_v4());
             let staging_dir = sync_root
                 .join(SYNC_PULL_STAGING_ROOT_SEGMENTS[0])
@@ -556,6 +569,7 @@ mod imp {
                 sync_root,
                 staging_dir_name,
                 staging_dir,
+                max_staged_bytes,
                 lifecycle: Mutex::new(StagingLifecycle::default()),
                 next_seq: AtomicU64::new(1),
             }
@@ -749,7 +763,7 @@ mod imp {
             file_name: &str,
             expected_identity: FileIdentity,
         ) -> Result<Vec<u8>, DomainError> {
-            let mut file = {
+            let file = {
                 let guard = self.lifecycle.lock().map_err(|_| {
                     DomainError::InternalError("Sync pull staging lifecycle lock poisoned".into())
                 })?;
@@ -811,12 +825,35 @@ mod imp {
                 file
             };
 
+            let file_len = file
+                .metadata()
+                .map_err(|err| {
+                    DomainError::InternalError(format!(
+                        "Failed to inspect size of bound staged sync payload `{file_name}`: {err}"
+                    ))
+                })?
+                .len();
+            if file_len > self.max_staged_bytes {
+                return Err(DomainError::InvalidData(format!(
+                    "Staged sync payload `{file_name}` exceeds maximum allowed size ({file_len} > {} bytes)",
+                    self.max_staged_bytes
+                )));
+            }
+
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).map_err(|err| {
-                DomainError::InternalError(format!(
-                    "Failed to read bound staged sync payload `{file_name}`: {err}"
-                ))
-            })?;
+            file.take(self.max_staged_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|err| {
+                    DomainError::InternalError(format!(
+                        "Failed to read bound staged sync payload `{file_name}`: {err}"
+                    ))
+                })?;
+            if bytes.len() as u64 > self.max_staged_bytes {
+                return Err(DomainError::InvalidData(format!(
+                    "Staged sync payload `{file_name}` exceeds maximum allowed size ({} bytes)",
+                    self.max_staged_bytes
+                )));
+            }
             Ok(bytes)
         }
 
@@ -939,6 +976,8 @@ mod imp {
     use ttsync_core::error::SyncError;
     use uuid::Uuid;
 
+    #[cfg(test)]
+    use super::MAX_STAGED_RECORD_BYTES;
     use super::{
         OpenedStagedFile, SYNC_PULL_STAGING_PREFIX, SYNC_PULL_STAGING_ROOT_SEGMENTS,
         is_valid_sync_pull_staging_dir_name, preserve_marker_file_name, preserved_staging_dir_name,
@@ -1252,6 +1291,7 @@ mod imp {
         sync_root: PathBuf,
         staging_dir_name: String,
         staging_dir: PathBuf,
+        max_staged_bytes: u64,
         lifecycle: Mutex<StagingLifecycle>,
         next_seq: AtomicU64,
     }
@@ -1265,7 +1305,12 @@ mod imp {
     }
 
     impl StagedPullWorkspace {
+        #[cfg(test)]
         pub(crate) fn new(sync_root: PathBuf) -> Self {
+            Self::new_with_max_bytes(sync_root, MAX_STAGED_RECORD_BYTES)
+        }
+
+        pub(crate) fn new_with_max_bytes(sync_root: PathBuf, max_staged_bytes: u64) -> Self {
             let staging_dir_name = format!("{SYNC_PULL_STAGING_PREFIX}{}", Uuid::new_v4());
             let staging_dir = sync_root
                 .join(SYNC_PULL_STAGING_ROOT_SEGMENTS[0])
@@ -1275,6 +1320,7 @@ mod imp {
                 sync_root,
                 staging_dir_name,
                 staging_dir,
+                max_staged_bytes,
                 lifecycle: Mutex::new(StagingLifecycle::default()),
                 next_seq: AtomicU64::new(1),
             }
@@ -1486,7 +1532,7 @@ mod imp {
             file_name: &str,
             expected_identity: WinFileIdentity,
         ) -> Result<Vec<u8>, DomainError> {
-            let mut file = {
+            let file = {
                 let guard = self.lifecycle.lock().map_err(|_| {
                     DomainError::InternalError("Sync pull staging lifecycle lock poisoned".into())
                 })?;
@@ -1536,12 +1582,35 @@ mod imp {
                 file
             };
 
+            let file_len = file
+                .metadata()
+                .map_err(|err| {
+                    DomainError::InternalError(format!(
+                        "Failed to inspect size of bound staged sync payload `{file_name}`: {err}"
+                    ))
+                })?
+                .len();
+            if file_len > self.max_staged_bytes {
+                return Err(DomainError::InvalidData(format!(
+                    "Staged sync payload `{file_name}` exceeds maximum allowed size ({file_len} > {} bytes)",
+                    self.max_staged_bytes
+                )));
+            }
+
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).map_err(|err| {
-                DomainError::InternalError(format!(
-                    "Failed to read bound staged sync payload `{file_name}`: {err}"
-                ))
-            })?;
+            file.take(self.max_staged_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|err| {
+                    DomainError::InternalError(format!(
+                        "Failed to read bound staged sync payload `{file_name}`: {err}"
+                    ))
+                })?;
+            if bytes.len() as u64 > self.max_staged_bytes {
+                return Err(DomainError::InvalidData(format!(
+                    "Staged sync payload `{file_name}` exceeds maximum allowed size ({} bytes)",
+                    self.max_staged_bytes
+                )));
+            }
             Ok(bytes)
         }
 
@@ -1755,6 +1824,8 @@ mod imp {
     use ttsync_core::error::SyncError;
     use uuid::Uuid;
 
+    #[cfg(test)]
+    use super::MAX_STAGED_RECORD_BYTES;
     use super::{
         OpenedStagedFile, SYNC_PULL_STAGING_PREFIX, SYNC_PULL_STAGING_ROOT_SEGMENTS,
         is_valid_sync_pull_staging_dir_name, preserve_marker_file_name,
@@ -1898,6 +1969,7 @@ mod imp {
         sync_root: PathBuf,
         staging_dir_name: String,
         staging_dir: PathBuf,
+        max_staged_bytes: u64,
         lifecycle: Mutex<StagingLifecycle>,
         next_seq: AtomicU64,
     }
@@ -1911,7 +1983,12 @@ mod imp {
     }
 
     impl StagedPullWorkspace {
+        #[cfg(test)]
         pub(crate) fn new(sync_root: PathBuf) -> Self {
+            Self::new_with_max_bytes(sync_root, MAX_STAGED_RECORD_BYTES)
+        }
+
+        pub(crate) fn new_with_max_bytes(sync_root: PathBuf, max_staged_bytes: u64) -> Self {
             let staging_dir_name = format!("{SYNC_PULL_STAGING_PREFIX}{}", Uuid::new_v4());
             let staging_dir = sync_root
                 .join(SYNC_PULL_STAGING_ROOT_SEGMENTS[0])
@@ -1921,6 +1998,7 @@ mod imp {
                 sync_root,
                 staging_dir_name,
                 staging_dir,
+                max_staged_bytes,
                 lifecycle: Mutex::new(StagingLifecycle::default()),
                 next_seq: AtomicU64::new(1),
             }
@@ -2091,7 +2169,7 @@ mod imp {
                     path.display()
                 )));
             }
-            let mut file = std::fs::File::open(&path).map_err(|err| {
+            let file = std::fs::File::open(&path).map_err(|err| {
                 DomainError::InternalError(format!(
                     "Failed to open staged sync payload {}: {err}",
                     path.display()
@@ -2109,13 +2187,28 @@ mod imp {
                     path.display()
                 )));
             }
+            let file_len = handle_meta.len();
+            if file_len > self.max_staged_bytes {
+                return Err(DomainError::InvalidData(format!(
+                    "Staged sync payload `{file_name}` exceeds maximum allowed size ({file_len} > {} bytes)",
+                    self.max_staged_bytes
+                )));
+            }
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).map_err(|err| {
-                DomainError::InternalError(format!(
-                    "Failed to read staged sync payload {}: {err}",
-                    path.display()
-                ))
-            })?;
+            file.take(self.max_staged_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|err| {
+                    DomainError::InternalError(format!(
+                        "Failed to read staged sync payload {}: {err}",
+                        path.display()
+                    ))
+                })?;
+            if bytes.len() as u64 > self.max_staged_bytes {
+                return Err(DomainError::InvalidData(format!(
+                    "Staged sync payload `{file_name}` exceeds maximum allowed size ({} bytes)",
+                    self.max_staged_bytes
+                )));
+            }
             Ok(bytes)
         }
 
@@ -2248,7 +2341,7 @@ mod tests {
         struct RecordingProjection(Mutex<Vec<(String, Vec<u8>)>>);
         impl SyncPrimaryStorageProjection for RecordingProjection {
             fn owns_sync_path(&self, relative_path: &str) -> bool {
-                relative_path.starts_with("default-user/chats/")
+                relative_path.starts_with("_lumen/records/chats/character/")
             }
             fn project_selected(
                 &self,
@@ -2351,7 +2444,9 @@ mod tests {
             vec!["chat.character.history".to_string()],
         ))
         .unwrap();
-        let chat_path = SyncPath::new("default-user/chats/Alice/swap.jsonl".to_string()).unwrap();
+        let chat_path =
+            SyncPath::new("_lumen/records/chats/character/alice__swap.lrec.zst".to_string())
+                .unwrap();
         let staging_parent = temp.path().join("_tauritavern").join(".staging");
 
         for replace_with_symlink in [true, false] {
@@ -2493,5 +2588,50 @@ mod tests {
             matches!(uninit_err, SyncError::InvalidData(_)),
             "expected SyncError::InvalidData on closed fresh workspace, got {uninit_err:?}"
         );
+    }
+
+    #[test]
+    fn staged_reader_enforces_max_staged_record_bytes_before_reading_into_ram() {
+        use std::io::Write as _;
+        use std::sync::Arc;
+
+        use tt_domain::errors::DomainError;
+
+        use super::{MAX_STAGED_RECORD_BYTES, StagedPullWorkspace};
+
+        assert_eq!(MAX_STAGED_RECORD_BYTES, 257 * 1024 * 1024);
+
+        let temp = tempfile::tempdir().expect("create sync root");
+        let workspace = Arc::new(StagedPullWorkspace::new_with_max_bytes(
+            temp.path().to_path_buf(),
+            512,
+        ));
+
+        let mut ok_file = workspace
+            .open_new_staged_file_blocking()
+            .expect("open staged file at cap");
+        let exact_payload = vec![b'x'; 512];
+        ok_file.file.write_all(&exact_payload).unwrap();
+        drop(ok_file.file);
+        assert_eq!(
+            ok_file.reader.read_bytes().expect("exact cap must succeed"),
+            exact_payload
+        );
+
+        let mut over_file = workspace
+            .open_new_staged_file_blocking()
+            .expect("open oversized staged file");
+        over_file.file.write_all(&vec![b'y'; 513]).unwrap();
+        drop(over_file.file);
+        let err = over_file
+            .reader
+            .read_bytes()
+            .expect_err("staged file exceeding max_staged_bytes must fail before read_to_end");
+        assert!(
+            matches!(err, DomainError::InvalidData(ref msg) if msg.contains("exceeds maximum allowed size")),
+            "expected InvalidData size rejection, got {err:?}"
+        );
+
+        workspace.cleanup();
     }
 }

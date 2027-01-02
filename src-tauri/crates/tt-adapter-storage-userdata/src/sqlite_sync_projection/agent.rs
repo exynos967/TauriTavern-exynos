@@ -1,301 +1,146 @@
-use std::collections::HashMap;
-
-use serde::{Deserialize, Serialize};
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Transaction, params};
 use tt_adapter_storage_core::sqlite::{exec, map_sqlite_error, query_optional};
 use tt_domain::errors::DomainError;
-use tt_domain::models::chat_state::{SceneWorkingSet, compute_chat_state_digest};
+use tt_domain::models::chat_state::compute_chat_state_digest;
 use tt_ports::sync::{SyncProjectedEntry, SyncProjectedFile};
 
-use crate::sqlite_migration::{insert_agent_run_events_jsonl_in_tx, parse_agent_run_header_meta};
-
+use super::envelope::{
+    AgentRunEventRecord, AgentRunInvocationRecord, AgentRunTaskRecord, LumenRecordPayload,
+    RECORD_SCHEMA_VERSION, encode_record, validate_json_str,
+};
+use super::key_codec::encode_record_path;
 use super::meta_cache::{DOMAIN_CHAT_STATE, ProjectionScanCache};
-use super::project::push_if_included;
-use super::targets::AgentRunFileKind;
-use super::{non_negative_ms, validate_utf8_json};
+use super::non_negative_ms;
+use super::targets::{
+    PREFIX_AGENT_PERSISTENT_STATES, PREFIX_AGENT_RUNS_CHECKPOINTS, PREFIX_AGENT_RUNS_CONTEXT,
+    PREFIX_AGENT_RUNS_JOURNAL, PREFIX_AGENT_RUNS_TASKS,
+};
 
-const TERMINAL_RUN_STATUS_SQL: &str = "('completed', 'partial_success', 'cancelled', 'failed')";
+const DETACHED_STUB_STATUS: &str = "detached_stub";
+const PROJECTABLE_RUN_STATUS_SQL: &str =
+    "('completed', 'partial_success', 'cancelled', 'failed', 'detached_stub')";
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncChatStateVersionDoc {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+// =========================================================================
+// Agent Persistent States (`chat_state_versions`)
+// =========================================================================
+
+struct ChatStateRow {
+    workspace_key: String,
+    state_id: String,
     parent_state_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
-    #[serde(default)]
-    variables: serde_json::Map<String, serde_json::Value>,
-    #[serde(default)]
-    scene_working_set: SceneWorkingSet,
-    #[serde(default)]
+    variables_json: String,
+    scene_working_set_json: String,
+    persist_manifest_json: Option<String>,
+    content_digest: String,
     created_at_ms: i64,
 }
 
-fn has_non_empty_chat_state_payload(vars_json: &str, scene_json: &str) -> bool {
-    let vars_non_empty =
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(vars_json)
-            .map(|m| !m.is_empty())
-            .unwrap_or_else(|_| vars_json.trim() != "{}");
-    if vars_non_empty {
-        return true;
-    }
-    serde_json::from_str::<SceneWorkingSet>(scene_json)
-        .map(|s| s != SceneWorkingSet::default())
-        .unwrap_or_else(|_| scene_json.trim() != "{}")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_chat_state_version_bytes(
+fn load_chat_state_row(
+    conn: &Connection,
     workspace_key: &str,
     state_id: &str,
-    parent_state_id: Option<String>,
-    run_id: Option<String>,
-    variables_json: &str,
-    scene_working_set_json: &str,
-    has_persist_manifest: bool,
-    created_at_ms: i64,
-) -> Result<Option<Vec<u8>>, DomainError> {
-    let variables: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(variables_json).map_err(|e| {
-            DomainError::InvalidData(format!(
-                "Invalid variables_json in chat_state_versions ({workspace_key}/{state_id}): {e}"
-            ))
-        })?;
-    let scene_working_set: SceneWorkingSet =
-        serde_json::from_str(scene_working_set_json).map_err(|e| {
-            DomainError::InvalidData(format!(
-                "Invalid scene_working_set_json in chat_state_versions ({workspace_key}/{state_id}): {e}"
-            ))
-        })?;
-    if has_persist_manifest
-        && variables.is_empty()
-        && scene_working_set == SceneWorkingSet::default()
-    {
-        return Ok(None);
-    }
-    let doc = SyncChatStateVersionDoc {
-        parent_state_id,
-        run_id,
-        variables,
-        scene_working_set,
-        created_at_ms,
+) -> Result<Option<ChatStateRow>, DomainError> {
+    query_optional(
+        conn,
+        "SELECT workspace_key, state_id, parent_state_id, run_id,
+                variables_json, scene_working_set_json, persist_manifest_json,
+                content_digest, created_at_ms
+         FROM chat_state_versions
+         WHERE workspace_key = ?1 AND state_id = ?2",
+        params![workspace_key, state_id],
+        |r| {
+            Ok(ChatStateRow {
+                workspace_key: r.get(0)?,
+                state_id: r.get(1)?,
+                parent_state_id: r.get(2)?,
+                run_id: r.get(3)?,
+                variables_json: r.get(4)?,
+                scene_working_set_json: r.get(5)?,
+                persist_manifest_json: r.get(6)?,
+                content_digest: r.get(7)?,
+                created_at_ms: r.get(8)?,
+            })
+        },
+        "Read chat_state_versions row for LREC projection",
+    )
+}
+
+fn encode_chat_state_row(row: ChatStateRow) -> Result<(Vec<u8>, u64), DomainError> {
+    let modified_ms = non_negative_ms(row.created_at_ms);
+    let payload = LumenRecordPayload::AgentPersistentState {
+        schema_version: RECORD_SCHEMA_VERSION,
+        workspace_key: row.workspace_key,
+        state_id: row.state_id,
+        parent_state_id: row.parent_state_id,
+        run_id: row.run_id,
+        variables_json: row.variables_json,
+        scene_working_set_json: row.scene_working_set_json,
+        persist_manifest_json: row.persist_manifest_json,
+        content_digest: row.content_digest,
+        created_at_ms: row.created_at_ms,
     };
-    let bytes = serde_json::to_vec(&doc).map_err(|e| {
-        DomainError::InternalError(format!(
-            "Serialize chat_state_version {workspace_key}/{state_id}: {e}"
-        ))
-    })?;
-    Ok(Some(bytes))
+    let bytes = encode_record(&payload)?;
+    Ok((bytes, modified_ms))
 }
 
-pub(super) fn project_chat_agent_runs(
+pub(super) fn project_agent_persistent_states(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
     files: &mut Vec<SyncProjectedFile>,
 ) -> Result<(), DomainError> {
-    let sql = format!(
-        "SELECT run_id, scope_id, updated_at_ms, raw_json,
-                checkpoint_json, manifest_json, input_prompt_json,
-                input_profile_json, input_persist_json
-         FROM agent_runs
-         WHERE scope_kind = 'chat'
-           AND status IN {TERMINAL_RUN_STATUS_SQL}
-         ORDER BY scope_id ASC, run_id ASC"
-    );
     let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| map_sqlite_error("Prepare project agent_runs", e))?;
-    let mut events_stmt = conn
-        .prepare("SELECT raw_json FROM agent_run_events WHERE run_id = ?1 ORDER BY seq ASC")
-        .map_err(|e| map_sqlite_error("Prepare project agent_run_events", e))?;
-    let mut inv_stmt = conn
         .prepare(
-            "SELECT invocation_id, raw_json FROM agent_run_invocations WHERE run_id = ?1 ORDER BY invocation_id ASC",
+            "SELECT workspace_key, state_id
+             FROM chat_state_versions
+             ORDER BY workspace_key ASC, state_id ASC",
         )
-        .map_err(|e| map_sqlite_error("Prepare project agent_run_invocations", e))?;
-    let mut task_stmt = conn
-        .prepare(
-            "SELECT task_id, raw_json FROM agent_run_tasks WHERE run_id = ?1 ORDER BY task_id ASC",
-        )
-        .map_err(|e| map_sqlite_error("Prepare project agent_run_tasks", e))?;
+        .map_err(|e| map_sqlite_error("Prepare project chat_state_versions keys", e))?;
+    let keys: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| map_sqlite_error("Query project chat_state_versions keys", e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| map_sqlite_error("Read project chat_state_version key", e))?;
 
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-            ))
-        })
-        .map_err(|e| map_sqlite_error("Query project agent_runs", e))?;
-
-    for row in rows {
-        let (
-            run_id,
-            ws,
-            updated_at_ms,
-            raw_json,
-            checkpoint_json,
-            manifest_json,
-            input_prompt_json,
-            input_profile_json,
-            input_persist_json,
-        ) = row.map_err(|e| map_sqlite_error("Read project agent_run", e))?;
-        let mtime = non_negative_ms(updated_at_ms);
-        let run_prefix = format!("_tauritavern/agent-workspaces/chats/{ws}/runs/{run_id}");
-        let run_path = format!("{run_prefix}/run.json");
-        let index_path = format!("_tauritavern/agent-workspaces/index/runs/{run_id}.json");
-        // Skip synthetic child-only placeholder rows (`{}`); otherwise project the canonical
-        // `AgentRun` JSON to both `run.json` and `index/runs/{run_id}.json` (not `summary_json`).
-        let (run_opt, index_opt) = if raw_json == "{}" {
-            (None, None)
-        } else {
-            match (include_path(&run_path), include_path(&index_path)) {
-                (true, true) => (Some(raw_json.clone()), Some(raw_json)),
-                (true, false) => (Some(raw_json), None),
-                (false, true) => (None, Some(raw_json)),
-                (false, false) => (None, None),
-            }
+    for (workspace_key, state_id) in keys {
+        if workspace_key.is_empty() || state_id.is_empty() {
+            continue;
+        }
+        let rel_path =
+            encode_record_path(PREFIX_AGENT_PERSISTENT_STATES, &[&workspace_key, &state_id]);
+        if !include_path(&rel_path) {
+            continue;
+        }
+        let Some(row) = load_chat_state_row(conn, &workspace_key, &state_id)? else {
+            continue;
         };
-
-        for (rel_path, opt_raw) in [
-            (run_path, run_opt),
-            (index_path, index_opt),
-            (
-                format!("{run_prefix}/checkpoints/latest.json"),
-                checkpoint_json,
-            ),
-            (format!("{run_prefix}/manifest.json"), manifest_json),
-            (
-                format!("{run_prefix}/input/prompt_snapshot.json"),
-                input_prompt_json,
-            ),
-            (
-                format!("{run_prefix}/input/resolved_profile.json"),
-                input_profile_json,
-            ),
-            (
-                format!("{run_prefix}/input/persist_snapshot.json"),
-                input_persist_json,
-            ),
-        ] {
-            if let Some(raw) = opt_raw {
-                push_if_included(
-                    files,
-                    include_path,
-                    rel_path,
-                    raw.into_bytes(),
-                    updated_at_ms,
-                );
-            }
-        }
-
-        let events_path = format!("{run_prefix}/events.jsonl");
-        if include_path(&events_path) {
-            let mut out = String::new();
-            let ev_rows = events_stmt
-                .query_map([&run_id], |r| r.get::<_, String>(0))
-                .map_err(|e| map_sqlite_error("Query project agent_run_events", e))?;
-            for ev in ev_rows {
-                let line = ev.map_err(|e| map_sqlite_error("Read project agent_run_event", e))?;
-                out.push_str(&line);
-                out.push('\n');
-            }
-            if !out.is_empty() {
-                files.push(SyncProjectedFile {
-                    relative_path: events_path,
-                    bytes: out.into_bytes(),
-                    modified_ms: mtime,
-                });
-            }
-        }
-
-        for (sub_dir, child_stmt, label) in [
-            ("invocations", &mut inv_stmt, "agent_run_invocation"),
-            ("tasks", &mut task_stmt, "agent_run_task"),
-        ] {
-            if !include_path(&format!("{run_prefix}/{sub_dir}/_probe.json")) {
-                continue;
-            }
-            let child_rows = child_stmt
-                .query_map([&run_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(|e| map_sqlite_error(&format!("Query project {label}s"), e))?;
-            for child in child_rows {
-                let (child_id, raw) =
-                    child.map_err(|e| map_sqlite_error(&format!("Read project {label}"), e))?;
-                push_if_included(
-                    files,
-                    include_path,
-                    format!("{run_prefix}/{sub_dir}/{child_id}.json"),
-                    raw.into_bytes(),
-                    updated_at_ms,
-                );
-            }
-        }
+        let (bytes, modified_ms) = encode_chat_state_row(row)?;
+        files.push(SyncProjectedFile {
+            relative_path: rel_path,
+            bytes,
+            modified_ms,
+        });
     }
     Ok(())
 }
 
-pub(super) fn project_agent_persistent_state_manifests(
+pub(super) fn scan_agent_persistent_states_metadata(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
-    files: &mut Vec<SyncProjectedFile>,
+    cache: &mut ProjectionScanCache,
+    entries_out: &mut Vec<SyncProjectedEntry>,
 ) -> Result<(), DomainError> {
     let mut stmt = conn
         .prepare(
-            "SELECT workspace_key, state_id, persist_manifest_json, created_at_ms
-             FROM chat_state_versions
-             WHERE persist_manifest_json IS NOT NULL
-             ORDER BY workspace_key ASC, state_id ASC",
-        )
-        .map_err(|e| map_sqlite_error("Prepare project chat_state_versions manifests", e))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|e| map_sqlite_error("Query project chat_state_versions manifests", e))?;
-    for row in rows {
-        let (workspace_key, state_id, raw_json, created_at_ms) =
-            row.map_err(|e| map_sqlite_error("Read project chat_state_version manifest", e))?;
-        push_if_included(
-            files,
-            include_path,
-            format!(
-                "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/manifest.json"
-            ),
-            raw_json.into_bytes(),
-            created_at_ms,
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn project_chat_state_versions(
-    conn: &Connection,
-    include_path: &(dyn Fn(&str) -> bool + Sync),
-    files: &mut Vec<SyncProjectedFile>,
-) -> Result<(), DomainError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT workspace_key, state_id, parent_state_id, run_id,
-                    variables_json, scene_working_set_json, persist_manifest_json, created_at_ms
+            "SELECT workspace_key, state_id, parent_state_id, run_id, content_digest,
+                    created_at_ms,
+                    LENGTH(CAST(variables_json AS BLOB)),
+                    LENGTH(CAST(scene_working_set_json AS BLOB)),
+                    LENGTH(CAST(persist_manifest_json AS BLOB))
              FROM chat_state_versions
              ORDER BY workspace_key ASC, state_id ASC",
         )
-        .map_err(|e| map_sqlite_error("Prepare project chat_state_versions state", e))?;
+        .map_err(|e| map_sqlite_error("Prepare scan chat_state_versions metadata", e))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -304,14 +149,144 @@ pub(super) fn project_chat_state_versions(
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, Option<i64>>(8)?,
             ))
         })
-        .map_err(|e| map_sqlite_error("Query project chat_state_versions state", e))?;
+        .map_err(|e| map_sqlite_error("Query scan chat_state_versions metadata", e))?;
+
     for row in rows {
         let (
+            workspace_key,
+            state_id,
+            parent_state_id,
+            run_id,
+            content_digest,
+            created_at_ms,
+            vars_len,
+            scene_len,
+            manifest_len,
+        ) = row.map_err(|e| map_sqlite_error("Read scan chat_state_version metadata", e))?;
+        if workspace_key.is_empty() || state_id.is_empty() {
+            continue;
+        }
+        let rel_path =
+            encode_record_path(PREFIX_AGENT_PERSISTENT_STATES, &[&workspace_key, &state_id]);
+        if !include_path(&rel_path) {
+            continue;
+        }
+        let fingerprint = format!(
+            "lrec:v1:cs:{}:{}:{content_digest}:{created_at_ms}:{vars_len}:{scene_len}:{}",
+            parent_state_id.as_deref().unwrap_or(""),
+            run_id.as_deref().unwrap_or(""),
+            manifest_len.unwrap_or(-1),
+        );
+        let modified_ms = non_negative_ms(created_at_ms);
+        let size_bytes = if let Some(hit) = cache.lookup(&rel_path, &fingerprint) {
+            hit.projected_size
+        } else {
+            let Some(full_row) = load_chat_state_row(conn, &workspace_key, &state_id)? else {
+                continue;
+            };
+            let (bytes, computed_ms) = encode_chat_state_row(full_row)?;
+            let len = bytes.len() as u64;
+            let scope_key = format!("{workspace_key}/{state_id}");
+            cache.record_computed_with_handoff(
+                rel_path.clone(),
+                DOMAIN_CHAT_STATE,
+                scope_key,
+                fingerprint,
+                bytes,
+                computed_ms,
+            );
+            len
+        };
+        entries_out.push(SyncProjectedEntry {
+            relative_path: rel_path,
+            size_bytes,
+            modified_ms,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn read_agent_persistent_state_file(
+    conn: &Connection,
+    workspace_key: &str,
+    state_id: &str,
+) -> Result<Option<SyncProjectedFile>, DomainError> {
+    if workspace_key.is_empty() || state_id.is_empty() {
+        return Ok(None);
+    }
+    let Some(row) = load_chat_state_row(conn, workspace_key, state_id)? else {
+        return Ok(None);
+    };
+    let (bytes, modified_ms) = encode_chat_state_row(row)?;
+    Ok(Some(SyncProjectedFile {
+        relative_path: encode_record_path(
+            PREFIX_AGENT_PERSISTENT_STATES,
+            &[workspace_key, state_id],
+        ),
+        bytes,
+        modified_ms,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_agent_persistent_state_upsert_in_tx(
+    tx: &Transaction<'_>,
+    target_workspace_key: &str,
+    target_state_id: &str,
+    workspace_key: String,
+    state_id: String,
+    parent_state_id: Option<String>,
+    run_id: Option<String>,
+    variables_json: String,
+    scene_working_set_json: String,
+    persist_manifest_json: Option<String>,
+    content_digest: String,
+    payload_created_at_ms: i64,
+    mtime_ms: i64,
+) -> Result<(), DomainError> {
+    if workspace_key != target_workspace_key || state_id != target_state_id {
+        return Err(DomainError::InvalidData(format!(
+            "AgentPersistentState sync payload key mismatch: path expects '{target_workspace_key}/{target_state_id}', payload has '{workspace_key}/{state_id}'"
+        )));
+    }
+    validate_json_str("chat_state_versions.variables_json", &variables_json)?;
+    validate_json_str(
+        "chat_state_versions.scene_working_set_json",
+        &scene_working_set_json,
+    )?;
+    if let Some(ref manifest) = persist_manifest_json {
+        validate_json_str("chat_state_versions.persist_manifest_json", manifest)?;
+    }
+
+    let created_at_ms = if payload_created_at_ms > 0 {
+        payload_created_at_ms
+    } else {
+        mtime_ms
+    };
+    let digest = if content_digest.is_empty() {
+        compute_chat_state_digest(
+            &variables_json,
+            &scene_working_set_json,
+            persist_manifest_json.as_deref(),
+        )
+    } else {
+        content_digest
+    };
+
+    exec(
+        tx,
+        "INSERT OR REPLACE INTO chat_state_versions (
+            workspace_key, state_id, parent_state_id, run_id,
+            variables_json, scene_working_set_json, persist_manifest_json,
+            content_digest, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
             workspace_key,
             state_id,
             parent_state_id,
@@ -319,28 +294,334 @@ pub(super) fn project_chat_state_versions(
             variables_json,
             scene_working_set_json,
             persist_manifest_json,
+            digest,
             created_at_ms,
-        ) = row.map_err(|e| map_sqlite_error("Read project chat_state_version state", e))?;
-        let rel_path = format!(
-            "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/state.json"
-        );
-        if !include_path(&rel_path) {
+        ],
+        "Apply LREC sync chat_state_version",
+    )?;
+    Ok(())
+}
+
+pub(super) fn apply_agent_persistent_state_delete_in_tx(
+    tx: &Transaction<'_>,
+    workspace_key: &str,
+    state_id: &str,
+) -> Result<(), DomainError> {
+    exec(
+        tx,
+        "DELETE FROM chat_state_versions WHERE workspace_key = ?1 AND state_id = ?2",
+        params![workspace_key, state_id],
+        "Delete LREC sync chat_state_version",
+    )?;
+    Ok(())
+}
+
+// =========================================================================
+// Chat-scoped Terminal Agent Runs (journal, context, tasks, checkpoints)
+// =========================================================================
+
+struct TerminalRunHeader {
+    run_id: String,
+    workspace_key: String,
+    status: String,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    raw_json: String,
+    summary_json: Option<String>,
+    checkpoint_json: Option<String>,
+    manifest_json: Option<String>,
+    input_prompt_json: Option<String>,
+    input_profile_json: Option<String>,
+    input_persist_json: Option<String>,
+}
+
+fn load_projectable_run_headers(conn: &Connection) -> Result<Vec<TerminalRunHeader>, DomainError> {
+    let sql = format!(
+        "SELECT run_id, scope_id, status, created_at_ms, updated_at_ms,
+                raw_json, summary_json, checkpoint_json, manifest_json,
+                input_prompt_json, input_profile_json, input_persist_json
+         FROM agent_runs
+         WHERE scope_kind = 'chat'
+           AND status IN {PROJECTABLE_RUN_STATUS_SQL}
+         ORDER BY scope_id ASC, run_id ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| map_sqlite_error("Prepare load projectable agent_runs", e))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(TerminalRunHeader {
+                run_id: r.get(0)?,
+                workspace_key: r.get(1)?,
+                status: r.get(2)?,
+                created_at_ms: r.get(3)?,
+                updated_at_ms: r.get(4)?,
+                raw_json: r.get(5)?,
+                summary_json: r.get(6)?,
+                checkpoint_json: r.get(7)?,
+                manifest_json: r.get(8)?,
+                input_prompt_json: r.get(9)?,
+                input_profile_json: r.get(10)?,
+                input_persist_json: r.get(11)?,
+            })
+        })
+        .map_err(|e| map_sqlite_error("Query load projectable agent_runs", e))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|e| map_sqlite_error("Read projectable agent_run row", e))
+}
+
+fn load_single_projectable_run_header(
+    conn: &Connection,
+    workspace_key: &str,
+    run_id: &str,
+) -> Result<Option<TerminalRunHeader>, DomainError> {
+    let sql = format!(
+        "SELECT run_id, scope_id, status, created_at_ms, updated_at_ms,
+                raw_json, summary_json, checkpoint_json, manifest_json,
+                input_prompt_json, input_profile_json, input_persist_json
+         FROM agent_runs
+         WHERE run_id = ?1
+           AND scope_kind = 'chat'
+           AND scope_id = ?2
+           AND status IN {PROJECTABLE_RUN_STATUS_SQL}"
+    );
+    query_optional(
+        conn,
+        &sql,
+        params![run_id, workspace_key],
+        |r| {
+            Ok(TerminalRunHeader {
+                run_id: r.get(0)?,
+                workspace_key: r.get(1)?,
+                status: r.get(2)?,
+                created_at_ms: r.get(3)?,
+                updated_at_ms: r.get(4)?,
+                raw_json: r.get(5)?,
+                summary_json: r.get(6)?,
+                checkpoint_json: r.get(7)?,
+                manifest_json: r.get(8)?,
+                input_prompt_json: r.get(9)?,
+                input_profile_json: r.get(10)?,
+                input_persist_json: r.get(11)?,
+            })
+        },
+        "Read single projectable agent_run header",
+    )
+}
+
+fn load_run_events(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<AgentRunEventRecord>, DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, invocation_id, raw_json
+             FROM agent_run_events
+             WHERE run_id = ?1
+             ORDER BY seq ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare load agent_run_events", e))?;
+    let rows = stmt
+        .query_map([run_id], |r| {
+            Ok(AgentRunEventRecord {
+                seq: r.get(0)?,
+                invocation_id: r.get(1)?,
+                raw_json: r.get(2)?,
+            })
+        })
+        .map_err(|e| map_sqlite_error("Query load agent_run_events", e))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|e| map_sqlite_error("Read agent_run_event row", e))
+}
+
+fn load_run_invocations(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<AgentRunInvocationRecord>, DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT invocation_id, raw_json
+             FROM agent_run_invocations
+             WHERE run_id = ?1
+             ORDER BY invocation_id ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare load agent_run_invocations", e))?;
+    let rows = stmt
+        .query_map([run_id], |r| {
+            Ok(AgentRunInvocationRecord {
+                invocation_id: r.get(0)?,
+                raw_json: r.get(1)?,
+            })
+        })
+        .map_err(|e| map_sqlite_error("Query load agent_run_invocations", e))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|e| map_sqlite_error("Read agent_run_invocation row", e))
+}
+
+fn load_run_tasks(conn: &Connection, run_id: &str) -> Result<Vec<AgentRunTaskRecord>, DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT task_id, raw_json
+             FROM agent_run_tasks
+             WHERE run_id = ?1
+             ORDER BY task_id ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare load agent_run_tasks", e))?;
+    let rows = stmt
+        .query_map([run_id], |r| {
+            Ok(AgentRunTaskRecord {
+                task_id: r.get(0)?,
+                raw_json: r.get(1)?,
+            })
+        })
+        .map_err(|e| map_sqlite_error("Query load agent_run_tasks", e))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|e| map_sqlite_error("Read agent_run_task row", e))
+}
+
+fn build_journal_bytes(
+    conn: &Connection,
+    run: &TerminalRunHeader,
+) -> Result<Option<Vec<u8>>, DomainError> {
+    if run.status == DETACHED_STUB_STATUS {
+        return Ok(None);
+    }
+    let events = load_run_events(conn, &run.run_id)?;
+    if run.raw_json == "{}" && events.is_empty() {
+        return Ok(None);
+    }
+    let payload = LumenRecordPayload::AgentRunJournal {
+        schema_version: RECORD_SCHEMA_VERSION,
+        workspace_key: run.workspace_key.clone(),
+        run_id: run.run_id.clone(),
+        status: run.status.clone(),
+        created_at_ms: run.created_at_ms,
+        updated_at_ms: run.updated_at_ms,
+        raw_json: run.raw_json.clone(),
+        summary_json: run.summary_json.clone(),
+        events,
+    };
+    Ok(Some(encode_record(&payload)?))
+}
+
+fn build_context_bytes(
+    conn: &Connection,
+    run: &TerminalRunHeader,
+) -> Result<Option<Vec<u8>>, DomainError> {
+    let invocations = load_run_invocations(conn, &run.run_id)?;
+    let has_context = run.manifest_json.is_some()
+        || run.input_prompt_json.is_some()
+        || run.input_profile_json.is_some()
+        || run.input_persist_json.is_some()
+        || !invocations.is_empty();
+    if !has_context {
+        return Ok(None);
+    }
+    let payload = LumenRecordPayload::AgentRunContext {
+        schema_version: RECORD_SCHEMA_VERSION,
+        workspace_key: run.workspace_key.clone(),
+        run_id: run.run_id.clone(),
+        manifest_json: run.manifest_json.clone(),
+        input_prompt_json: run.input_prompt_json.clone(),
+        input_profile_json: run.input_profile_json.clone(),
+        input_persist_json: run.input_persist_json.clone(),
+        invocations,
+    };
+    Ok(Some(encode_record(&payload)?))
+}
+
+fn build_tasks_bytes(
+    conn: &Connection,
+    run: &TerminalRunHeader,
+) -> Result<Option<Vec<u8>>, DomainError> {
+    let tasks = load_run_tasks(conn, &run.run_id)?;
+    if tasks.is_empty() {
+        return Ok(None);
+    }
+    let payload = LumenRecordPayload::AgentRunTasks {
+        schema_version: RECORD_SCHEMA_VERSION,
+        workspace_key: run.workspace_key.clone(),
+        run_id: run.run_id.clone(),
+        tasks,
+    };
+    Ok(Some(encode_record(&payload)?))
+}
+
+fn build_checkpoint_bytes(run: &TerminalRunHeader) -> Result<Option<Vec<u8>>, DomainError> {
+    let Some(ref checkpoint_json) = run.checkpoint_json else {
+        return Ok(None);
+    };
+    let payload = LumenRecordPayload::AgentRunCheckpoint {
+        schema_version: RECORD_SCHEMA_VERSION,
+        workspace_key: run.workspace_key.clone(),
+        run_id: run.run_id.clone(),
+        checkpoint_json: checkpoint_json.clone(),
+    };
+    Ok(Some(encode_record(&payload)?))
+}
+
+pub(super) fn project_chat_agent_runs(
+    conn: &Connection,
+    include_path: &(dyn Fn(&str) -> bool + Sync),
+    files: &mut Vec<SyncProjectedFile>,
+) -> Result<(), DomainError> {
+    for run in load_projectable_run_headers(conn)? {
+        if run.workspace_key.is_empty() || run.run_id.is_empty() {
             continue;
         }
-        if let Some(bytes) = build_chat_state_version_bytes(
-            &workspace_key,
-            &state_id,
-            parent_state_id,
-            run_id,
-            &variables_json,
-            &scene_working_set_json,
-            persist_manifest_json.is_some(),
-            created_at_ms,
-        )? {
+        let modified_ms = non_negative_ms(run.updated_at_ms);
+
+        let journal_path = encode_record_path(
+            PREFIX_AGENT_RUNS_JOURNAL,
+            &[&run.workspace_key, &run.run_id],
+        );
+        if include_path(&journal_path)
+            && let Some(bytes) = build_journal_bytes(conn, &run)?
+        {
             files.push(SyncProjectedFile {
-                relative_path: rel_path,
+                relative_path: journal_path,
                 bytes,
-                modified_ms: non_negative_ms(created_at_ms),
+                modified_ms,
+            });
+        }
+
+        let context_path = encode_record_path(
+            PREFIX_AGENT_RUNS_CONTEXT,
+            &[&run.workspace_key, &run.run_id],
+        );
+        if include_path(&context_path)
+            && let Some(bytes) = build_context_bytes(conn, &run)?
+        {
+            files.push(SyncProjectedFile {
+                relative_path: context_path,
+                bytes,
+                modified_ms,
+            });
+        }
+
+        let tasks_path =
+            encode_record_path(PREFIX_AGENT_RUNS_TASKS, &[&run.workspace_key, &run.run_id]);
+        if include_path(&tasks_path)
+            && let Some(bytes) = build_tasks_bytes(conn, &run)?
+        {
+            files.push(SyncProjectedFile {
+                relative_path: tasks_path,
+                bytes,
+                modified_ms,
+            });
+        }
+
+        let checkpoint_path = encode_record_path(
+            PREFIX_AGENT_RUNS_CHECKPOINTS,
+            &[&run.workspace_key, &run.run_id],
+        );
+        if include_path(&checkpoint_path)
+            && let Some(bytes) = build_checkpoint_bytes(&run)?
+        {
+            files.push(SyncProjectedFile {
+                relative_path: checkpoint_path,
+                bytes,
+                modified_ms,
             });
         }
     }
@@ -350,525 +631,163 @@ pub(super) fn project_chat_state_versions(
 pub(super) fn scan_chat_agent_runs_metadata(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
-    entries_out: &mut Vec<SyncProjectedEntry>,
-) -> Result<(), DomainError> {
-    let sql = format!(
-        "SELECT run_id, scope_id, updated_at_ms,
-                CASE WHEN raw_json = '{{}}' THEN NULL ELSE LENGTH(CAST(raw_json AS BLOB)) END,
-                LENGTH(CAST(checkpoint_json AS BLOB)),
-                LENGTH(CAST(manifest_json AS BLOB)),
-                LENGTH(CAST(input_prompt_json AS BLOB)),
-                LENGTH(CAST(input_profile_json AS BLOB)),
-                LENGTH(CAST(input_persist_json AS BLOB))
-         FROM agent_runs
-         WHERE scope_kind = 'chat'
-           AND status IN {TERMINAL_RUN_STATUS_SQL}
-         ORDER BY scope_id ASC, run_id ASC"
-    );
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| map_sqlite_error("Prepare scan agent_runs metadata", e))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-                r.get::<_, Option<i64>>(8)?,
-            ))
-        })
-        .map_err(|e| map_sqlite_error("Query scan agent_runs metadata", e))?;
-
-    let mut terminal_runs = HashMap::<String, (String, u64)>::new();
-    let mut push_meta = |rel_path: String, size_opt: Option<i64>, mtime: u64| {
-        if let Some(size) = size_opt
-            && include_path(&rel_path)
-        {
-            entries_out.push(SyncProjectedEntry {
-                relative_path: rel_path,
-                size_bytes: size.max(0) as u64,
-                modified_ms: mtime,
-            });
-        }
-    };
-
-    for row in rows {
-        let (
-            run_id,
-            ws,
-            updated_at_ms,
-            raw_len,
-            checkpoint_len,
-            manifest_len,
-            prompt_len,
-            profile_len,
-            persist_len,
-        ) = row.map_err(|e| map_sqlite_error("Read scan agent_run metadata", e))?;
-        let mtime = non_negative_ms(updated_at_ms);
-        let run_prefix = format!("_tauritavern/agent-workspaces/chats/{ws}/runs/{run_id}");
-        push_meta(format!("{run_prefix}/run.json"), raw_len, mtime);
-        push_meta(
-            format!("_tauritavern/agent-workspaces/index/runs/{run_id}.json"),
-            raw_len,
-            mtime,
-        );
-        push_meta(
-            format!("{run_prefix}/checkpoints/latest.json"),
-            checkpoint_len,
-            mtime,
-        );
-        push_meta(format!("{run_prefix}/manifest.json"), manifest_len, mtime);
-        push_meta(
-            format!("{run_prefix}/input/prompt_snapshot.json"),
-            prompt_len,
-            mtime,
-        );
-        push_meta(
-            format!("{run_prefix}/input/resolved_profile.json"),
-            profile_len,
-            mtime,
-        );
-        push_meta(
-            format!("{run_prefix}/input/persist_snapshot.json"),
-            persist_len,
-            mtime,
-        );
-        terminal_runs.insert(run_id, (run_prefix, mtime));
-    }
-
-    if terminal_runs.is_empty() {
-        return Ok(());
-    }
-
-    if include_path("_tauritavern/agent-workspaces/chats/_w/runs/_r/events.jsonl") {
-        let mut ev_stmt = conn
-            .prepare(
-                "SELECT run_id, SUM(LENGTH(CAST(raw_json AS BLOB)) + 1)
-                 FROM agent_run_events
-                 GROUP BY run_id",
-            )
-            .map_err(|e| map_sqlite_error("Prepare scan agent_run_events metadata", e))?;
-        let ev_rows = ev_stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| map_sqlite_error("Query scan agent_run_events metadata", e))?;
-        for row in ev_rows {
-            let (run_id, total_bytes) =
-                row.map_err(|e| map_sqlite_error("Read scan agent_run_events metadata", e))?;
-            if total_bytes > 0
-                && let Some((run_prefix, mtime)) = terminal_runs.get(&run_id)
-            {
-                let rel_path = format!("{run_prefix}/events.jsonl");
-                if include_path(&rel_path) {
-                    entries_out.push(SyncProjectedEntry {
-                        relative_path: rel_path,
-                        size_bytes: total_bytes as u64,
-                        modified_ms: *mtime,
-                    });
-                }
-            }
-        }
-    }
-
-    for (sub_dir, table, id_col) in [
-        ("invocations", "agent_run_invocations", "invocation_id"),
-        ("tasks", "agent_run_tasks", "task_id"),
-    ] {
-        if !include_path(&format!(
-            "_tauritavern/agent-workspaces/chats/_w/runs/_r/{sub_dir}/_id.json"
-        )) {
-            continue;
-        }
-        let child_sql = format!(
-            "SELECT run_id, {id_col}, LENGTH(CAST(raw_json AS BLOB))
-             FROM {table}
-             ORDER BY run_id ASC, {id_col} ASC"
-        );
-        let mut child_stmt = conn
-            .prepare(&child_sql)
-            .map_err(|e| map_sqlite_error(&format!("Prepare scan {table} metadata"), e))?;
-        let child_rows = child_stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(|e| map_sqlite_error(&format!("Query scan {table} metadata"), e))?;
-        for row in child_rows {
-            let (run_id, child_id, size_bytes) =
-                row.map_err(|e| map_sqlite_error(&format!("Read scan {table} metadata"), e))?;
-            if let Some((run_prefix, mtime)) = terminal_runs.get(&run_id) {
-                let rel_path = format!("{run_prefix}/{sub_dir}/{child_id}.json");
-                if include_path(&rel_path) {
-                    entries_out.push(SyncProjectedEntry {
-                        relative_path: rel_path,
-                        size_bytes: size_bytes.max(0) as u64,
-                        modified_ms: *mtime,
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-pub(super) fn read_agent_run_index_file(
-    conn: &Connection,
-    run_id: &str,
-) -> Result<Option<SyncProjectedFile>, DomainError> {
-    let sql = format!(
-        "SELECT raw_json, updated_at_ms
-         FROM agent_runs
-         WHERE run_id = ?1
-           AND scope_kind = 'chat'
-           AND status IN {TERMINAL_RUN_STATUS_SQL}
-           AND raw_json != '{{}}'"
-    );
-    Ok(query_optional(
-        conn,
-        &sql,
-        [run_id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        "Read projected agent_run index",
-    )?
-    .map(|(raw, mtime)| SyncProjectedFile {
-        relative_path: format!("_tauritavern/agent-workspaces/index/runs/{run_id}.json"),
-        bytes: raw.into_bytes(),
-        modified_ms: non_negative_ms(mtime),
-    }))
-}
-
-pub(super) fn read_agent_run_file(
-    conn: &Connection,
-    relative_path: &str,
-    workspace_key: &str,
-    run_id: &str,
-    kind: &AgentRunFileKind<'_>,
-) -> Result<Option<SyncProjectedFile>, DomainError> {
-    let exists_sql = format!(
-        "SELECT updated_at_ms, raw_json
-         FROM agent_runs
-         WHERE run_id = ?1
-           AND scope_kind = 'chat'
-           AND scope_id = ?2
-           AND status IN {TERMINAL_RUN_STATUS_SQL}"
-    );
-    let Some((updated_at_ms, raw_json)) = query_optional(
-        conn,
-        &exists_sql,
-        params![run_id, workspace_key],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        "Read projected agent_run parent",
-    )?
-    else {
-        return Ok(None);
-    };
-    let modified_ms = non_negative_ms(updated_at_ms);
-
-    match kind {
-        AgentRunFileKind::RunJson => {
-            if raw_json == "{}" {
-                return Ok(None);
-            }
-            Ok(Some(SyncProjectedFile {
-                relative_path: relative_path.to_owned(),
-                bytes: raw_json.into_bytes(),
-                modified_ms,
-            }))
-        }
-        AgentRunFileKind::EventsJsonl => {
-            let mut stmt = conn
-                .prepare("SELECT raw_json FROM agent_run_events WHERE run_id = ?1 ORDER BY seq ASC")
-                .map_err(|e| map_sqlite_error("Prepare read projected agent_run_events", e))?;
-            let rows = stmt
-                .query_map([run_id], |r| r.get::<_, String>(0))
-                .map_err(|e| map_sqlite_error("Query read projected agent_run_events", e))?;
-            let mut out = String::new();
-            for row in rows {
-                let line =
-                    row.map_err(|e| map_sqlite_error("Read projected agent_run_event", e))?;
-                out.push_str(&line);
-                out.push('\n');
-            }
-            if out.is_empty() {
-                return Ok(None);
-            }
-            Ok(Some(SyncProjectedFile {
-                relative_path: relative_path.to_owned(),
-                bytes: out.into_bytes(),
-                modified_ms,
-            }))
-        }
-        _ => {
-            if let Some((col, label)) = kind.column() {
-                let sql = format!("SELECT {col} FROM agent_runs WHERE run_id = ?1");
-                let raw: Option<String> = query_optional(
-                    conn,
-                    &sql,
-                    [run_id],
-                    |r| r.get::<_, Option<String>>(0),
-                    &format!("Read projected agent_run {label}"),
-                )?
-                .flatten();
-                return Ok(raw.map(|text| SyncProjectedFile {
-                    relative_path: relative_path.to_owned(),
-                    bytes: text.into_bytes(),
-                    modified_ms,
-                }));
-            }
-            if let Some((table, id_col, child_id, label)) = kind.child_table() {
-                let sql =
-                    format!("SELECT raw_json FROM {table} WHERE run_id = ?1 AND {id_col} = ?2");
-                let raw = query_optional(
-                    conn,
-                    &sql,
-                    params![run_id, child_id],
-                    |r| r.get::<_, String>(0),
-                    &format!("Read projected {label}"),
-                )?;
-                return Ok(raw.map(|text| SyncProjectedFile {
-                    relative_path: relative_path.to_owned(),
-                    bytes: text.into_bytes(),
-                    modified_ms,
-                }));
-            }
-            Ok(None)
-        }
-    }
-}
-
-pub(super) fn scan_agent_persistent_state_manifests_metadata(
-    conn: &Connection,
-    include_path: &(dyn Fn(&str) -> bool + Sync),
-    entries_out: &mut Vec<SyncProjectedEntry>,
-) -> Result<(), DomainError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT workspace_key, state_id, LENGTH(CAST(persist_manifest_json AS BLOB)), created_at_ms
-             FROM chat_state_versions
-             WHERE persist_manifest_json IS NOT NULL
-             ORDER BY workspace_key ASC, state_id ASC",
-        )
-        .map_err(|e| map_sqlite_error("Prepare scan chat_state_versions manifests metadata", e))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|e| map_sqlite_error("Query scan chat_state_versions manifests metadata", e))?;
-    for row in rows {
-        let (workspace_key, state_id, size_bytes, created_at_ms) =
-            row.map_err(|e| map_sqlite_error("Read scan chat_state_version manifest metadata", e))?;
-        let rel_path = format!(
-            "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/manifest.json"
-        );
-        if include_path(&rel_path) {
-            entries_out.push(SyncProjectedEntry {
-                relative_path: rel_path,
-                size_bytes: size_bytes.max(0) as u64,
-                modified_ms: non_negative_ms(created_at_ms),
-            });
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn read_agent_persistent_state_manifest_file(
-    conn: &Connection,
-    workspace_key: &str,
-    state_id: &str,
-) -> Result<Option<SyncProjectedFile>, DomainError> {
-    Ok(query_optional(
-        conn,
-        "SELECT persist_manifest_json, created_at_ms
-         FROM chat_state_versions
-         WHERE workspace_key = ?1 AND state_id = ?2 AND persist_manifest_json IS NOT NULL",
-        params![workspace_key, state_id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        "Read projected chat_state_version manifest",
-    )?
-    .map(|(raw, created_at_ms)| SyncProjectedFile {
-        relative_path: format!(
-            "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/manifest.json"
-        ),
-        bytes: raw.into_bytes(),
-        modified_ms: non_negative_ms(created_at_ms),
-    }))
-}
-
-pub(super) fn scan_chat_state_versions_metadata(
-    conn: &Connection,
-    include_path: &(dyn Fn(&str) -> bool + Sync),
     cache: &mut ProjectionScanCache,
     entries_out: &mut Vec<SyncProjectedEntry>,
 ) -> Result<(), DomainError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT workspace_key, state_id, parent_state_id, run_id,
-                    content_digest, persist_manifest_json IS NOT NULL, created_at_ms,
-                    LENGTH(CAST(variables_json AS BLOB)),
-                    LENGTH(CAST(scene_working_set_json AS BLOB))
-             FROM chat_state_versions
-             ORDER BY workspace_key ASC, state_id ASC",
-        )
-        .map_err(|e| map_sqlite_error("Prepare scan chat_state_versions state metadata", e))?;
-    let mut payload_stmt = conn
-        .prepare(
-            "SELECT variables_json, scene_working_set_json
-             FROM chat_state_versions
-             WHERE workspace_key = ?1 AND state_id = ?2",
-        )
-        .map_err(|e| map_sqlite_error("Prepare scan chat_state_versions payload fallback", e))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, bool>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, i64>(8)?,
-            ))
-        })
-        .map_err(|e| map_sqlite_error("Query scan chat_state_versions state metadata", e))?;
-    for row in rows {
-        let (
-            workspace_key,
-            state_id,
-            parent_state_id,
-            run_id,
-            content_digest,
-            has_persist_manifest,
-            created_at_ms,
-            vars_len,
-            scene_len,
-        ) = row.map_err(|e| map_sqlite_error("Read scan chat_state_version state metadata", e))?;
-        let rel_path = format!(
-            "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/state.json"
-        );
-        if !include_path(&rel_path) {
+    for run in load_projectable_run_headers(conn)? {
+        if run.workspace_key.is_empty() || run.run_id.is_empty() {
             continue;
         }
-        let fingerprint = format!(
-            "cs:v1:{}:{}:{content_digest}:{}:{created_at_ms}:{vars_len}:{scene_len}",
-            parent_state_id.as_deref().unwrap_or(""),
-            run_id.as_deref().unwrap_or(""),
-            u8::from(has_persist_manifest),
+        let modified_ms = non_negative_ms(run.updated_at_ms);
+
+        let journal_path = encode_record_path(
+            PREFIX_AGENT_RUNS_JOURNAL,
+            &[&run.workspace_key, &run.run_id],
         );
-        if let Some(hit) = cache.lookup(&rel_path, &fingerprint) {
-            if !hit.is_omitted {
-                entries_out.push(SyncProjectedEntry {
-                    relative_path: rel_path,
-                    size_bytes: hit.projected_size,
-                    modified_ms: non_negative_ms(created_at_ms),
-                });
-            }
-            continue;
-        }
-        let (variables_json, scene_working_set_json): (String, String) = payload_stmt
-            .query_row(params![&workspace_key, &state_id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .map_err(|e| map_sqlite_error("Read chat_state_version payload on cache miss", e))?;
-        let scope_key = format!("{workspace_key}/{state_id}");
-        if let Some(bytes) = build_chat_state_version_bytes(
-            &workspace_key,
-            &state_id,
-            parent_state_id,
-            run_id,
-            &variables_json,
-            &scene_working_set_json,
-            has_persist_manifest,
-            created_at_ms,
-        )? {
+        if include_path(&journal_path)
+            && let Some(bytes) = build_journal_bytes(conn, &run)?
+        {
             let size_bytes = bytes.len() as u64;
-            cache.record_computed(
-                rel_path.clone(),
-                DOMAIN_CHAT_STATE,
-                scope_key,
-                fingerprint,
-                &bytes,
-            );
+            cache.record_handoff_only(journal_path.clone(), bytes, modified_ms);
             entries_out.push(SyncProjectedEntry {
-                relative_path: rel_path,
+                relative_path: journal_path,
                 size_bytes,
-                modified_ms: non_negative_ms(created_at_ms),
+                modified_ms,
             });
-        } else {
-            cache.record_omitted(rel_path, DOMAIN_CHAT_STATE, scope_key, fingerprint);
+        }
+
+        let context_path = encode_record_path(
+            PREFIX_AGENT_RUNS_CONTEXT,
+            &[&run.workspace_key, &run.run_id],
+        );
+        if include_path(&context_path)
+            && let Some(bytes) = build_context_bytes(conn, &run)?
+        {
+            let size_bytes = bytes.len() as u64;
+            cache.record_handoff_only(context_path.clone(), bytes, modified_ms);
+            entries_out.push(SyncProjectedEntry {
+                relative_path: context_path,
+                size_bytes,
+                modified_ms,
+            });
+        }
+
+        let tasks_path =
+            encode_record_path(PREFIX_AGENT_RUNS_TASKS, &[&run.workspace_key, &run.run_id]);
+        if include_path(&tasks_path)
+            && let Some(bytes) = build_tasks_bytes(conn, &run)?
+        {
+            let size_bytes = bytes.len() as u64;
+            cache.record_handoff_only(tasks_path.clone(), bytes, modified_ms);
+            entries_out.push(SyncProjectedEntry {
+                relative_path: tasks_path,
+                size_bytes,
+                modified_ms,
+            });
+        }
+
+        let checkpoint_path = encode_record_path(
+            PREFIX_AGENT_RUNS_CHECKPOINTS,
+            &[&run.workspace_key, &run.run_id],
+        );
+        if include_path(&checkpoint_path)
+            && let Some(bytes) = build_checkpoint_bytes(&run)?
+        {
+            let size_bytes = bytes.len() as u64;
+            cache.record_handoff_only(checkpoint_path.clone(), bytes, modified_ms);
+            entries_out.push(SyncProjectedEntry {
+                relative_path: checkpoint_path,
+                size_bytes,
+                modified_ms,
+            });
         }
     }
     Ok(())
 }
 
-pub(super) fn read_chat_state_version_file(
+pub(super) fn read_agent_run_journal_file(
     conn: &Connection,
     workspace_key: &str,
-    state_id: &str,
+    run_id: &str,
 ) -> Result<Option<SyncProjectedFile>, DomainError> {
-    let Some((
-        parent_state_id,
-        run_id,
-        variables_json,
-        scene_working_set_json,
-        has_persist_manifest,
-        created_at_ms,
-    )) = query_optional(
-        conn,
-        "SELECT parent_state_id, run_id, variables_json, scene_working_set_json,
-                persist_manifest_json IS NOT NULL, created_at_ms
-         FROM chat_state_versions
-         WHERE workspace_key = ?1 AND state_id = ?2",
-        params![workspace_key, state_id],
-        |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, bool>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        },
-        "Read projected chat_state_version state",
-    )?
-    else {
+    let Some(run) = load_single_projectable_run_header(conn, workspace_key, run_id)? else {
         return Ok(None);
     };
-    let Some(bytes) = build_chat_state_version_bytes(
-        workspace_key,
-        state_id,
-        parent_state_id,
-        run_id,
-        &variables_json,
-        &scene_working_set_json,
-        has_persist_manifest,
-        created_at_ms,
-    )?
-    else {
+    let Some(bytes) = build_journal_bytes(conn, &run)? else {
         return Ok(None);
     };
     Ok(Some(SyncProjectedFile {
-        relative_path: format!(
-            "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/state.json"
-        ),
+        relative_path: encode_record_path(PREFIX_AGENT_RUNS_JOURNAL, &[workspace_key, run_id]),
         bytes,
-        modified_ms: non_negative_ms(created_at_ms),
+        modified_ms: non_negative_ms(run.updated_at_ms),
     }))
+}
+
+pub(super) fn read_agent_run_context_file(
+    conn: &Connection,
+    workspace_key: &str,
+    run_id: &str,
+) -> Result<Option<SyncProjectedFile>, DomainError> {
+    let Some(run) = load_single_projectable_run_header(conn, workspace_key, run_id)? else {
+        return Ok(None);
+    };
+    let Some(bytes) = build_context_bytes(conn, &run)? else {
+        return Ok(None);
+    };
+    Ok(Some(SyncProjectedFile {
+        relative_path: encode_record_path(PREFIX_AGENT_RUNS_CONTEXT, &[workspace_key, run_id]),
+        bytes,
+        modified_ms: non_negative_ms(run.updated_at_ms),
+    }))
+}
+
+pub(super) fn read_agent_run_tasks_file(
+    conn: &Connection,
+    workspace_key: &str,
+    run_id: &str,
+) -> Result<Option<SyncProjectedFile>, DomainError> {
+    let Some(run) = load_single_projectable_run_header(conn, workspace_key, run_id)? else {
+        return Ok(None);
+    };
+    let Some(bytes) = build_tasks_bytes(conn, &run)? else {
+        return Ok(None);
+    };
+    Ok(Some(SyncProjectedFile {
+        relative_path: encode_record_path(PREFIX_AGENT_RUNS_TASKS, &[workspace_key, run_id]),
+        bytes,
+        modified_ms: non_negative_ms(run.updated_at_ms),
+    }))
+}
+
+pub(super) fn read_agent_run_checkpoint_file(
+    conn: &Connection,
+    workspace_key: &str,
+    run_id: &str,
+) -> Result<Option<SyncProjectedFile>, DomainError> {
+    let Some(run) = load_single_projectable_run_header(conn, workspace_key, run_id)? else {
+        return Ok(None);
+    };
+    let Some(bytes) = build_checkpoint_bytes(&run)? else {
+        return Ok(None);
+    };
+    Ok(Some(SyncProjectedFile {
+        relative_path: encode_record_path(PREFIX_AGENT_RUNS_CHECKPOINTS, &[workspace_key, run_id]),
+        bytes,
+        modified_ms: non_negative_ms(run.updated_at_ms),
+    }))
+}
+
+fn load_existing_run_scope_in_tx(
+    tx: &Transaction<'_>,
+    run_id: &str,
+) -> Result<Option<(String, String, String)>, DomainError> {
+    query_optional(
+        tx,
+        "SELECT scope_kind, scope_id, status FROM agent_runs WHERE run_id = ?1",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        "Read existing agent_run scope for LREC sync",
+    )
 }
 
 fn ensure_agent_run_placeholder_in_tx(
@@ -877,379 +796,445 @@ fn ensure_agent_run_placeholder_in_tx(
     run_id: &str,
     mtime_ms: i64,
 ) -> Result<(), DomainError> {
-    tx.execute(
-        "INSERT OR IGNORE INTO agent_runs (
-            run_id, scope_kind, scope_id, session_id, status,
-            created_at_ms, updated_at_ms, raw_json
-         ) VALUES (?1, 'chat', ?2, NULL, 'unknown', ?3, ?3, '{}')",
-        params![run_id, workspace_key, mtime_ms],
-    )
-    .map_err(|e| map_sqlite_error("Ensure agent_run placeholder", e))?;
-    Ok(())
-}
-
-pub(super) fn apply_agent_run_upsert_in_tx(
-    tx: &Transaction<'_>,
-    relative_path: &str,
-    workspace_key: &str,
-    run_id: &str,
-    kind: AgentRunFileKind<'_>,
-    bytes: &[u8],
-    mtime_ms: i64,
-) -> Result<(), DomainError> {
-    match kind {
-        AgentRunFileKind::RunJson => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            let (status, created_at_ms, updated_at_ms) =
-                parse_agent_run_header_meta(&raw, mtime_ms, relative_path)?;
+    if let Some((existing_scope_kind, existing_scope_id, existing_status)) =
+        load_existing_run_scope_in_tx(tx, run_id)?
+    {
+        if existing_scope_kind != "chat" || existing_scope_id != workspace_key {
+            return Err(DomainError::InvalidData(format!(
+                "Agent run '{run_id}' belongs to scope '{existing_scope_kind}/{existing_scope_id}', refusing mutation for chat workspace '{workspace_key}'"
+            )));
+        }
+        if existing_status == DETACHED_STUB_STATUS && mtime_ms > 0 {
             exec(
                 tx,
-                "INSERT INTO agent_runs (
-                    run_id, scope_kind, scope_id, session_id, status,
-                    created_at_ms, updated_at_ms, raw_json
-                 ) VALUES (?1, 'chat', ?2, NULL, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(run_id) DO UPDATE SET
-                    scope_kind = 'chat',
-                    scope_id = excluded.scope_id,
-                    status = excluded.status,
-                    created_at_ms = CASE
-                        WHEN agent_runs.raw_json = '{}' THEN excluded.created_at_ms
-                        ELSE agent_runs.created_at_ms
-                    END,
-                    updated_at_ms = excluded.updated_at_ms,
-                    raw_json = excluded.raw_json,
-                    summary_json = NULL",
-                params![
-                    run_id,
-                    workspace_key,
-                    status,
-                    created_at_ms,
-                    updated_at_ms,
-                    raw
-                ],
-                "Apply sync agent_run",
+                "UPDATE agent_runs
+                 SET updated_at_ms = MAX(updated_at_ms, ?1)
+                 WHERE run_id = ?2 AND scope_kind = 'chat' AND scope_id = ?3",
+                params![mtime_ms, run_id, workspace_key],
+                "Touch detached_stub agent_run updated_at_ms",
             )?;
         }
-        AgentRunFileKind::EventsJsonl => {
-            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let text = std::str::from_utf8(bytes).map_err(|e| {
-                DomainError::InvalidData(format!("Sync events {relative_path} not UTF-8: {e}"))
-            })?;
-            exec(
-                tx,
-                "DELETE FROM agent_run_events WHERE run_id = ?1",
-                [run_id],
-                "Clear agent_run_events",
-            )?;
-            let _ = insert_agent_run_events_jsonl_in_tx(tx, run_id, text, relative_path)?;
-            exec(
-                tx,
-                "UPDATE agent_runs SET summary_json = NULL WHERE run_id = ?1",
-                [run_id],
-                "Clear stale agent_run summary_json",
-            )?;
-        }
-        other @ (AgentRunFileKind::ManifestJson
-        | AgentRunFileKind::CheckpointLatest
-        | AgentRunFileKind::InputPrompt
-        | AgentRunFileKind::InputProfile
-        | AgentRunFileKind::InputPersist
-        | AgentRunFileKind::Invocation(_)
-        | AgentRunFileKind::Task(_)) => {
-            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            if let Some((col, label)) = other.column() {
-                exec(
-                    tx,
-                    &format!("UPDATE agent_runs SET {col} = ?1 WHERE run_id = ?2"),
-                    params![raw, run_id],
-                    &format!("Apply sync agent_run {label}"),
-                )?;
-            } else if let Some((table, id_col, child_id, label)) = other.child_table() {
-                exec(
-                    tx,
-                    &format!(
-                        "INSERT OR REPLACE INTO {table} (run_id, {id_col}, raw_json) VALUES (?1, ?2, ?3)"
-                    ),
-                    params![run_id, child_id, raw],
-                    &format!("Apply sync {label}"),
-                )?;
-            }
-        }
+        return Ok(());
     }
-    Ok(())
-}
 
-pub(super) fn apply_agent_run_delete_in_tx(
-    tx: &Transaction<'_>,
-    run_id: &str,
-    kind: AgentRunFileKind<'_>,
-) -> Result<(), DomainError> {
-    match kind {
-        AgentRunFileKind::RunJson => {
-            tx.execute("DELETE FROM agent_runs WHERE run_id = ?1", [run_id])
-                .map_err(|e| map_sqlite_error("Delete sync agent_run", e))?;
-        }
-        AgentRunFileKind::EventsJsonl => {
-            tx.execute("DELETE FROM agent_run_events WHERE run_id = ?1", [run_id])
-                .map_err(|e| map_sqlite_error("Delete sync agent_run_events", e))?;
-            exec(
-                tx,
-                "UPDATE agent_runs SET summary_json = NULL WHERE run_id = ?1",
-                [run_id],
-                "Clear stale agent_run summary_json",
-            )?;
-        }
-        other @ (AgentRunFileKind::ManifestJson
-        | AgentRunFileKind::CheckpointLatest
-        | AgentRunFileKind::InputPrompt
-        | AgentRunFileKind::InputProfile
-        | AgentRunFileKind::InputPersist
-        | AgentRunFileKind::Invocation(_)
-        | AgentRunFileKind::Task(_)) => {
-            if let Some((col, label)) = other.column() {
-                exec(
-                    tx,
-                    &format!("UPDATE agent_runs SET {col} = NULL WHERE run_id = ?1"),
-                    [run_id],
-                    &format!("Delete sync agent_run {label}"),
-                )?;
-            } else if let Some((table, id_col, child_id, label)) = other.child_table() {
-                exec(
-                    tx,
-                    &format!("DELETE FROM {table} WHERE run_id = ?1 AND {id_col} = ?2"),
-                    params![run_id, child_id],
-                    &format!("Delete sync {label}"),
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn apply_agent_persistent_state_manifest_upsert_in_tx(
-    tx: &Transaction<'_>,
-    relative_path: &str,
-    workspace_key: &str,
-    state_id: &str,
-    bytes: &[u8],
-    mtime_ms: i64,
-) -> Result<(), DomainError> {
-    let raw = validate_utf8_json(relative_path, bytes)?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| DomainError::InvalidData(format!("Invalid sync persistent manifest: {e}")))?;
-    let manifest_parent = parsed
-        .get("baseStateId")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let manifest_run_id = parsed
-        .get("runId")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    struct ExistingChatStateRow {
-        parent_state_id: Option<String>,
-        run_id: Option<String>,
-        variables_json: String,
-        scene_working_set_json: String,
-        created_at_ms: i64,
-    }
-    let existing = query_optional(
-        tx,
-        "SELECT parent_state_id, run_id, variables_json, scene_working_set_json, created_at_ms
-         FROM chat_state_versions
-         WHERE workspace_key = ?1 AND state_id = ?2",
-        params![workspace_key, state_id],
-        |r| {
-            Ok(ExistingChatStateRow {
-                parent_state_id: r.get(0)?,
-                run_id: r.get(1)?,
-                variables_json: r.get(2)?,
-                scene_working_set_json: r.get(3)?,
-                created_at_ms: r.get(4)?,
-            })
-        },
-        "Read existing chat_state_version during sync",
-    )?;
-    let (existing_parent, existing_run, vars_json, scene_json, created_at_ms) = match existing {
-        Some(row) => (
-            row.parent_state_id,
-            row.run_id,
-            row.variables_json,
-            row.scene_working_set_json,
-            row.created_at_ms,
-        ),
-        None => (None, None, "{}".to_string(), "{}".to_string(), mtime_ms),
-    };
-    let parent_state_id = manifest_parent.or(existing_parent);
-    let run_id = manifest_run_id.or(existing_run);
-    let digest = compute_chat_state_digest(&vars_json, &scene_json, Some(&raw));
     exec(
         tx,
-        "INSERT OR REPLACE INTO chat_state_versions
-            (workspace_key, state_id, parent_state_id, run_id,
-             variables_json, scene_working_set_json, persist_manifest_json,
-             content_digest, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            workspace_key,
-            state_id,
-            parent_state_id,
-            run_id,
-            vars_json,
-            scene_json,
-            raw,
-            digest,
-            created_at_ms
-        ],
-        "Apply sync chat_state_version manifest",
+        "INSERT INTO agent_runs (
+            run_id, scope_kind, scope_id, session_id, status,
+            created_at_ms, updated_at_ms, raw_json
+         ) VALUES (?1, 'chat', ?2, NULL, ?3, ?4, ?4, '{}')",
+        params![run_id, workspace_key, DETACHED_STUB_STATUS, mtime_ms],
+        "Insert detached_stub agent_run placeholder",
     )?;
     Ok(())
 }
 
-pub(super) fn apply_agent_chat_state_version_upsert_in_tx(
+fn run_has_preserved_subdataset_data_in_tx(
     tx: &Transaction<'_>,
-    relative_path: &str,
+    run_id: &str,
+) -> Result<bool, DomainError> {
+    let has_data: i64 = tx
+        .query_row(
+            "SELECT CASE WHEN
+                EXISTS (
+                    SELECT 1 FROM agent_runs
+                    WHERE run_id = ?1
+                      AND (
+                          manifest_json IS NOT NULL
+                          OR input_prompt_json IS NOT NULL
+                          OR input_profile_json IS NOT NULL
+                          OR input_persist_json IS NOT NULL
+                          OR checkpoint_json IS NOT NULL
+                      )
+                )
+                OR EXISTS (SELECT 1 FROM agent_run_invocations WHERE run_id = ?1)
+                OR EXISTS (SELECT 1 FROM agent_run_tasks WHERE run_id = ?1)
+             THEN 1 ELSE 0 END",
+            [run_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_sqlite_error("Check agent_run preserved sub-dataset data", e))?;
+    Ok(has_data != 0)
+}
+
+fn cleanup_empty_detached_stub_in_tx(
+    tx: &Transaction<'_>,
     workspace_key: &str,
-    state_id: &str,
-    bytes: &[u8],
+    run_id: &str,
+) -> Result<(), DomainError> {
+    let Some((scope_kind, scope_id, status)) = load_existing_run_scope_in_tx(tx, run_id)? else {
+        return Ok(());
+    };
+    if scope_kind == "chat"
+        && scope_id == workspace_key
+        && status == DETACHED_STUB_STATUS
+        && !run_has_preserved_subdataset_data_in_tx(tx, run_id)?
+    {
+        exec(
+            tx,
+            "DELETE FROM agent_runs WHERE run_id = ?1 AND scope_kind = 'chat' AND scope_id = ?2",
+            params![run_id, workspace_key],
+            "Cleanup empty detached_stub agent_run",
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_agent_run_journal_upsert_in_tx(
+    tx: &Transaction<'_>,
+    target_workspace_key: &str,
+    target_run_id: &str,
+    workspace_key: String,
+    run_id: String,
+    status: String,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    raw_json: String,
+    summary_json: Option<String>,
+    events: Vec<AgentRunEventRecord>,
     mtime_ms: i64,
 ) -> Result<(), DomainError> {
-    let raw = validate_utf8_json(relative_path, bytes)?;
-    let doc: SyncChatStateVersionDoc = serde_json::from_str(&raw)
-        .map_err(|e| DomainError::InvalidData(format!("Invalid sync chat state version: {e}")))?;
-    let vars_json = serde_json::to_string(&doc.variables).map_err(|e| {
-        DomainError::InternalError(format!("Serialize sync chat state variables: {e}"))
-    })?;
-    let scene_json = serde_json::to_string(&doc.scene_working_set).map_err(|e| {
-        DomainError::InternalError(format!("Serialize sync scene working set: {e}"))
-    })?;
-    let existing: Option<(Option<String>, Option<String>, Option<String>)> = query_optional(
-        tx,
-        "SELECT parent_state_id, run_id, persist_manifest_json
-         FROM chat_state_versions
-         WHERE workspace_key = ?1 AND state_id = ?2",
-        params![workspace_key, state_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        "Read existing chat_state_version manifest during state sync",
-    )?;
-    let (existing_parent, existing_run, existing_manifest) = existing.unwrap_or((None, None, None));
-    let parent_state_id = doc
-        .parent_state_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or(existing_parent);
-    let run_id = doc
-        .run_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or(existing_run);
-    let created_at_ms = if doc.created_at_ms > 0 {
-        doc.created_at_ms
+    if workspace_key != target_workspace_key || run_id != target_run_id {
+        return Err(DomainError::InvalidData(format!(
+            "AgentRunJournal sync payload key mismatch: path expects '{target_workspace_key}/{target_run_id}', payload has '{workspace_key}/{run_id}'"
+        )));
+    }
+    if status == DETACHED_STUB_STATUS {
+        return Err(DomainError::InvalidData(format!(
+            "AgentRunJournal sync payload for '{workspace_key}/{run_id}' cannot declare internal status '{DETACHED_STUB_STATUS}'"
+        )));
+    }
+    validate_json_str("agent_runs.raw_json", &raw_json)?;
+    if let Some(ref s) = summary_json {
+        validate_json_str("agent_runs.summary_json", s)?;
+    }
+    for ev in &events {
+        validate_json_str("agent_run_events.raw_json", &ev.raw_json)?;
+    }
+
+    if let Some((existing_scope_kind, existing_scope_id, _)) =
+        load_existing_run_scope_in_tx(tx, &run_id)?
+        && (existing_scope_kind != "chat" || existing_scope_id != workspace_key)
+    {
+        return Err(DomainError::InvalidData(format!(
+            "Agent run '{run_id}' belongs to scope '{existing_scope_kind}/{existing_scope_id}', refusing journal mutation for chat workspace '{workspace_key}'"
+        )));
+    }
+
+    let effective_updated = if updated_at_ms > 0 {
+        updated_at_ms
     } else {
         mtime_ms
     };
-    let digest = compute_chat_state_digest(&vars_json, &scene_json, existing_manifest.as_deref());
+    let effective_created = if created_at_ms > 0 {
+        created_at_ms
+    } else {
+        effective_updated
+    };
+
     exec(
         tx,
-        "INSERT OR REPLACE INTO chat_state_versions
-            (workspace_key, state_id, parent_state_id, run_id,
-             variables_json, scene_working_set_json, persist_manifest_json,
-             content_digest, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO agent_runs (
+            run_id, scope_kind, scope_id, session_id, status,
+            created_at_ms, updated_at_ms, raw_json, summary_json
+         ) VALUES (?1, 'chat', ?2, NULL, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(run_id) DO UPDATE SET
+            scope_kind = 'chat',
+            scope_id = excluded.scope_id,
+            status = excluded.status,
+            created_at_ms = excluded.created_at_ms,
+            updated_at_ms = excluded.updated_at_ms,
+            raw_json = excluded.raw_json,
+            summary_json = excluded.summary_json",
         params![
-            workspace_key,
-            state_id,
-            parent_state_id,
             run_id,
-            vars_json,
-            scene_json,
-            existing_manifest,
-            digest,
-            created_at_ms
+            workspace_key,
+            status,
+            effective_created,
+            effective_updated,
+            raw_json,
+            summary_json,
         ],
-        "Apply sync chat_state_version state",
+        "Apply LREC sync agent_runs journal",
     )?;
-    Ok(())
-}
 
-pub(super) fn apply_agent_persistent_state_manifest_delete_in_tx(
-    tx: &Transaction<'_>,
-    workspace_key: &str,
-    state_id: &str,
-) -> Result<(), DomainError> {
-    let existing: Option<(String, String)> = query_optional(
+    exec(
         tx,
-        "SELECT variables_json, scene_working_set_json
-         FROM chat_state_versions
-         WHERE workspace_key = ?1 AND state_id = ?2",
-        params![workspace_key, state_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-        "Read chat_state_version before deleting manifest",
+        "DELETE FROM agent_run_events WHERE run_id = ?1",
+        [&run_id],
+        "Clear agent_run_events before LREC sync replace",
     )?;
-    if let Some((vars_json, scene_json)) = existing {
-        if has_non_empty_chat_state_payload(&vars_json, &scene_json) {
-            let digest = compute_chat_state_digest(&vars_json, &scene_json, None);
-            exec(
-                tx,
-                "UPDATE chat_state_versions
-                 SET persist_manifest_json = NULL, content_digest = ?3
-                 WHERE workspace_key = ?1 AND state_id = ?2",
-                params![workspace_key, state_id, digest],
-                "Clear sync chat_state_version manifest",
-            )?;
-        } else {
-            exec(
-                tx,
-                "DELETE FROM chat_state_versions
-                 WHERE workspace_key = ?1 AND state_id = ?2",
-                params![workspace_key, state_id],
-                "Delete sync chat_state_version",
-            )?;
+    if !events.is_empty() {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO agent_run_events (run_id, seq, invocation_id, raw_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|e| map_sqlite_error("Prepare insert LREC sync agent_run_events", e))?;
+        for ev in events {
+            stmt.execute(params![run_id, ev.seq, ev.invocation_id, ev.raw_json])
+                .map_err(|e| map_sqlite_error("Insert LREC sync agent_run_event", e))?;
         }
     }
     Ok(())
 }
 
-pub(super) fn apply_agent_chat_state_version_delete_in_tx(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_agent_run_context_upsert_in_tx(
+    tx: &Transaction<'_>,
+    target_workspace_key: &str,
+    target_run_id: &str,
+    workspace_key: String,
+    run_id: String,
+    manifest_json: Option<String>,
+    input_prompt_json: Option<String>,
+    input_profile_json: Option<String>,
+    input_persist_json: Option<String>,
+    invocations: Vec<AgentRunInvocationRecord>,
+    mtime_ms: i64,
+) -> Result<(), DomainError> {
+    if workspace_key != target_workspace_key || run_id != target_run_id {
+        return Err(DomainError::InvalidData(format!(
+            "AgentRunContext sync payload key mismatch: path expects '{target_workspace_key}/{target_run_id}', payload has '{workspace_key}/{run_id}'"
+        )));
+    }
+    if let Some(ref s) = manifest_json {
+        validate_json_str("agent_runs.manifest_json", s)?;
+    }
+    if let Some(ref s) = input_prompt_json {
+        validate_json_str("agent_runs.input_prompt_json", s)?;
+    }
+    if let Some(ref s) = input_profile_json {
+        validate_json_str("agent_runs.input_profile_json", s)?;
+    }
+    if let Some(ref s) = input_persist_json {
+        validate_json_str("agent_runs.input_persist_json", s)?;
+    }
+    for inv in &invocations {
+        validate_json_str("agent_run_invocations.raw_json", &inv.raw_json)?;
+    }
+
+    ensure_agent_run_placeholder_in_tx(tx, &workspace_key, &run_id, mtime_ms)?;
+    exec(
+        tx,
+        "UPDATE agent_runs
+         SET manifest_json = ?1,
+             input_prompt_json = ?2,
+             input_profile_json = ?3,
+             input_persist_json = ?4
+         WHERE run_id = ?5",
+        params![
+            manifest_json,
+            input_prompt_json,
+            input_profile_json,
+            input_persist_json,
+            run_id,
+        ],
+        "Apply LREC sync agent_runs context",
+    )?;
+
+    exec(
+        tx,
+        "DELETE FROM agent_run_invocations WHERE run_id = ?1",
+        [&run_id],
+        "Clear agent_run_invocations before LREC sync replace",
+    )?;
+    if !invocations.is_empty() {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO agent_run_invocations (run_id, invocation_id, raw_json)
+                 VALUES (?1, ?2, ?3)",
+            )
+            .map_err(|e| map_sqlite_error("Prepare insert LREC sync agent_run_invocations", e))?;
+        for inv in invocations {
+            stmt.execute(params![run_id, inv.invocation_id, inv.raw_json])
+                .map_err(|e| map_sqlite_error("Insert LREC sync agent_run_invocation", e))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn apply_agent_run_tasks_upsert_in_tx(
+    tx: &Transaction<'_>,
+    target_workspace_key: &str,
+    target_run_id: &str,
+    workspace_key: String,
+    run_id: String,
+    tasks: Vec<AgentRunTaskRecord>,
+    mtime_ms: i64,
+) -> Result<(), DomainError> {
+    if workspace_key != target_workspace_key || run_id != target_run_id {
+        return Err(DomainError::InvalidData(format!(
+            "AgentRunTasks sync payload key mismatch: path expects '{target_workspace_key}/{target_run_id}', payload has '{workspace_key}/{run_id}'"
+        )));
+    }
+    for task in &tasks {
+        validate_json_str("agent_run_tasks.raw_json", &task.raw_json)?;
+    }
+    ensure_agent_run_placeholder_in_tx(tx, &workspace_key, &run_id, mtime_ms)?;
+    exec(
+        tx,
+        "DELETE FROM agent_run_tasks WHERE run_id = ?1",
+        [&run_id],
+        "Clear agent_run_tasks before LREC sync replace",
+    )?;
+    if !tasks.is_empty() {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO agent_run_tasks (run_id, task_id, raw_json)
+                 VALUES (?1, ?2, ?3)",
+            )
+            .map_err(|e| map_sqlite_error("Prepare insert LREC sync agent_run_tasks", e))?;
+        for task in tasks {
+            stmt.execute(params![run_id, task.task_id, task.raw_json])
+                .map_err(|e| map_sqlite_error("Insert LREC sync agent_run_task", e))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn apply_agent_run_checkpoint_upsert_in_tx(
+    tx: &Transaction<'_>,
+    target_workspace_key: &str,
+    target_run_id: &str,
+    workspace_key: String,
+    run_id: String,
+    checkpoint_json: String,
+    mtime_ms: i64,
+) -> Result<(), DomainError> {
+    if workspace_key != target_workspace_key || run_id != target_run_id {
+        return Err(DomainError::InvalidData(format!(
+            "AgentRunCheckpoint sync payload key mismatch: path expects '{target_workspace_key}/{target_run_id}', payload has '{workspace_key}/{run_id}'"
+        )));
+    }
+    validate_json_str("agent_runs.checkpoint_json", &checkpoint_json)?;
+    ensure_agent_run_placeholder_in_tx(tx, &workspace_key, &run_id, mtime_ms)?;
+    exec(
+        tx,
+        "UPDATE agent_runs SET checkpoint_json = ?1 WHERE run_id = ?2",
+        params![checkpoint_json, run_id],
+        "Apply LREC sync agent_runs checkpoint",
+    )?;
+    Ok(())
+}
+
+pub(super) fn apply_agent_run_journal_delete_in_tx(
     tx: &Transaction<'_>,
     workspace_key: &str,
-    state_id: &str,
+    run_id: &str,
 ) -> Result<(), DomainError> {
-    let existing_manifest: Option<Option<String>> = query_optional(
+    let Some((scope_kind, scope_id, _)) = load_existing_run_scope_in_tx(tx, run_id)? else {
+        return Ok(());
+    };
+    if scope_kind != "chat" || scope_id != workspace_key {
+        return Ok(());
+    }
+
+    exec(
         tx,
-        "SELECT persist_manifest_json
-         FROM chat_state_versions
-         WHERE workspace_key = ?1 AND state_id = ?2",
-        params![workspace_key, state_id],
-        |r| r.get(0),
-        "Read chat_state_version before deleting state",
+        "DELETE FROM agent_run_events WHERE run_id = ?1",
+        [run_id],
+        "Delete LREC sync agent_run_events on journal delete",
     )?;
-    if let Some(Some(manifest)) = existing_manifest {
-        let digest = compute_chat_state_digest("{}", "{}", Some(&manifest));
+
+    if run_has_preserved_subdataset_data_in_tx(tx, run_id)? {
         exec(
             tx,
-            "UPDATE chat_state_versions
-             SET variables_json = '{}', scene_working_set_json = '{}', content_digest = ?3
-             WHERE workspace_key = ?1 AND state_id = ?2",
-            params![workspace_key, state_id, digest],
-            "Clear sync chat_state_version state payload",
+            "UPDATE agent_runs
+             SET status = ?1,
+                 raw_json = '{}',
+                 summary_json = NULL
+             WHERE run_id = ?2 AND scope_kind = 'chat' AND scope_id = ?3",
+            params![DETACHED_STUB_STATUS, run_id, workspace_key],
+            "Demote agent_run to detached_stub on journal delete",
         )?;
     } else {
         exec(
             tx,
-            "DELETE FROM chat_state_versions
-             WHERE workspace_key = ?1 AND state_id = ?2",
-            params![workspace_key, state_id],
-            "Delete sync chat_state_version",
+            "DELETE FROM agent_runs WHERE run_id = ?1 AND scope_kind = 'chat' AND scope_id = ?2",
+            params![run_id, workspace_key],
+            "Delete LREC sync agent_run journal",
         )?;
     }
+    Ok(())
+}
+
+pub(super) fn apply_agent_run_context_delete_in_tx(
+    tx: &Transaction<'_>,
+    workspace_key: &str,
+    run_id: &str,
+) -> Result<(), DomainError> {
+    let Some((scope_kind, scope_id, _)) = load_existing_run_scope_in_tx(tx, run_id)? else {
+        return Ok(());
+    };
+    if scope_kind != "chat" || scope_id != workspace_key {
+        return Ok(());
+    }
+
+    exec(
+        tx,
+        "UPDATE agent_runs
+         SET manifest_json = NULL,
+             input_prompt_json = NULL,
+             input_profile_json = NULL,
+             input_persist_json = NULL
+         WHERE run_id = ?1 AND scope_kind = 'chat' AND scope_id = ?2",
+        params![run_id, workspace_key],
+        "Delete LREC sync agent_run context columns",
+    )?;
+    exec(
+        tx,
+        "DELETE FROM agent_run_invocations WHERE run_id = ?1",
+        [run_id],
+        "Delete LREC sync agent_run_invocations",
+    )?;
+    cleanup_empty_detached_stub_in_tx(tx, workspace_key, run_id)?;
+    Ok(())
+}
+
+pub(super) fn apply_agent_run_tasks_delete_in_tx(
+    tx: &Transaction<'_>,
+    workspace_key: &str,
+    run_id: &str,
+) -> Result<(), DomainError> {
+    let Some((scope_kind, scope_id, _)) = load_existing_run_scope_in_tx(tx, run_id)? else {
+        return Ok(());
+    };
+    if scope_kind != "chat" || scope_id != workspace_key {
+        return Ok(());
+    }
+
+    exec(
+        tx,
+        "DELETE FROM agent_run_tasks WHERE run_id = ?1",
+        [run_id],
+        "Delete LREC sync agent_run_tasks",
+    )?;
+    cleanup_empty_detached_stub_in_tx(tx, workspace_key, run_id)?;
+    Ok(())
+}
+
+pub(super) fn apply_agent_run_checkpoint_delete_in_tx(
+    tx: &Transaction<'_>,
+    workspace_key: &str,
+    run_id: &str,
+) -> Result<(), DomainError> {
+    let Some((scope_kind, scope_id, _)) = load_existing_run_scope_in_tx(tx, run_id)? else {
+        return Ok(());
+    };
+    if scope_kind != "chat" || scope_id != workspace_key {
+        return Ok(());
+    }
+
+    exec(
+        tx,
+        "UPDATE agent_runs
+         SET checkpoint_json = NULL
+         WHERE run_id = ?1 AND scope_kind = 'chat' AND scope_id = ?2",
+        params![run_id, workspace_key],
+        "Delete LREC sync agent_run checkpoint",
+    )?;
+    cleanup_empty_detached_stub_in_tx(tx, workspace_key, run_id)?;
     Ok(())
 }

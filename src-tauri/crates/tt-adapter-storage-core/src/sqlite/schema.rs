@@ -12,7 +12,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
@@ -902,7 +902,8 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     id TEXT PRIMARY KEY,
     raw_json TEXT NOT NULL,
     catalog_json TEXT,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    headers_updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS extension_kv (
@@ -1028,6 +1029,7 @@ pub(super) fn apply_migrations(
         ensure_v12_world_ir_schema(conn)?;
         ensure_v13_world_ir_schema(conn)?;
         ensure_v15_world_ir_schema(conn)?;
+        ensure_v16_mcp_headers_clock(conn)?;
         return Ok(dropped_retired);
     }
 
@@ -1068,6 +1070,7 @@ pub(super) fn apply_migrations(
         ensure_v12_world_ir_schema_in_tx(&tx)?;
         ensure_v13_world_ir_schema_in_tx(&tx)?;
         ensure_v15_world_ir_schema_in_tx(&tx)?;
+        ensure_v16_mcp_headers_clock_in_tx(&tx)?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
                 map_sqlite_error("Failed to create chat_messages FTS triggers", error)
@@ -1165,6 +1168,10 @@ pub(super) fn apply_migrations(
 
     if (1..15).contains(&current_version) {
         ensure_v15_world_ir_schema_in_tx(&tx)?;
+    }
+
+    if (1..16).contains(&current_version) {
+        ensure_v16_mcp_headers_clock_in_tx(&tx)?;
     }
 
     tx.execute(
@@ -1332,6 +1339,7 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, D
         "world_ir_book_scope_views" => {
             "SELECT 1 FROM pragma_table_info('world_ir_book_scope_views') WHERE name = ?1 LIMIT 1"
         }
+        "mcp_servers" => "SELECT 1 FROM pragma_table_info('mcp_servers') WHERE name = ?1 LIMIT 1",
         _ => {
             return Err(DomainError::InternalError(format!(
                 "Unsupported table column inspection target: {table}"
@@ -2304,6 +2312,80 @@ fn ensure_v15_world_ir_schema(conn: &mut Connection) -> Result<(), DomainError> 
     Ok(())
 }
 
+/// Returns `true` when an MCP registration JSON string carries at least one string header entry.
+pub(crate) fn mcp_raw_json_has_non_empty_headers(raw_json: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return false;
+    };
+    parsed
+        .as_object()
+        .and_then(|obj| obj.get("headers"))
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|headers| headers.values().any(|v| v.as_str().is_some()))
+}
+
+fn v16_mcp_headers_clock_healthy(conn: &Connection) -> Result<bool, DomainError> {
+    Ok(sqlite_object_exists(conn, "table", "mcp_servers")?
+        && table_has_column(conn, "mcp_servers", "headers_updated_at_ms")?)
+}
+
+/// Idempotently migrates `mcp_servers` to v16 by adding the independent `headers_updated_at_ms`
+/// clock column and backfilling it from `updated_at_ms` for existing rows with non-empty headers.
+fn ensure_v16_mcp_headers_clock_in_tx(conn: &Connection) -> Result<(), DomainError> {
+    if !sqlite_object_exists(conn, "table", "mcp_servers")? {
+        return Ok(());
+    }
+    if !table_has_column(conn, "mcp_servers", "headers_updated_at_ms")? {
+        conn.execute_batch(
+            "ALTER TABLE mcp_servers ADD COLUMN headers_updated_at_ms INTEGER NOT NULL DEFAULT 0;",
+        )
+        .map_err(|error| map_sqlite_error("Add mcp_servers.headers_updated_at_ms column", error))?;
+
+        let rows: Vec<(String, String, i64)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, raw_json, updated_at_ms FROM mcp_servers")
+                .map_err(|error| {
+                    map_sqlite_error("Prepare mcp_servers v16 headers clock backfill", error)
+                })?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|error| {
+                    map_sqlite_error("Query mcp_servers v16 headers clock backfill", error)
+                })?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|error| {
+                map_sqlite_error("Read mcp_servers v16 headers clock backfill row", error)
+            })?
+        };
+
+        for (id, raw_json, updated_at_ms) in rows {
+            if mcp_raw_json_has_non_empty_headers(&raw_json) && updated_at_ms > 0 {
+                conn.execute(
+                    "UPDATE mcp_servers SET headers_updated_at_ms = ?1 WHERE id = ?2",
+                    params![updated_at_ms, id],
+                )
+                .map_err(|error| {
+                    map_sqlite_error("Backfill mcp_servers.headers_updated_at_ms", error)
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Self-heals v16 `mcp_servers.headers_updated_at_ms` with zero write locks when healthy.
+fn ensure_v16_mcp_headers_clock(conn: &mut Connection) -> Result<(), DomainError> {
+    if v16_mcp_headers_clock_healthy(conn)? {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_sqlite_error("Begin v16 mcp_servers headers clock self-heal tx", e))?;
+    ensure_v16_mcp_headers_clock_in_tx(&tx)?;
+    tx.commit()
+        .map_err(|e| map_sqlite_error("Commit v16 mcp_servers headers clock self-heal tx", e))?;
+    Ok(())
+}
+
 /// Self-heals early development v6/v7 databases created before `chat_output_side_effects`
 /// added the `pending_aux_json` column. Takes zero write locks when the schema is already healthy.
 fn ensure_v7_output_side_effects_schema(conn: &mut Connection) -> Result<(), DomainError> {
@@ -3015,7 +3097,7 @@ mod tests {
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
                 assert_eq!(version, SCHEMA_VERSION);
-                assert_eq!(SCHEMA_VERSION, 15);
+                assert_eq!(SCHEMA_VERSION, 16);
 
                 for (kind, name) in [
                     ("table", "presets"),
@@ -4847,12 +4929,12 @@ mod tests {
             .expect("seed v14 state");
         }
 
-        // 2. Opening migrates v14 -> v15 cleanly.
-        let library = SqliteLibrary::open(temp.path()).expect("upgrade v14 to v15");
-        assert_eq!(SCHEMA_VERSION, 15);
+        // 2. Opening migrates v14 -> latest cleanly.
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v14 to latest");
+        assert_eq!(SCHEMA_VERSION, 16);
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
-            Some("15".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         library
@@ -4860,7 +4942,7 @@ mod tests {
                 let version: i64 = tx
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
-                assert_eq!(version, 15);
+                assert_eq!(version, SCHEMA_VERSION);
                 assert!(v15_world_ir_schema_healthy(tx)?);
                 assert!(entity_aliases_has_v15_primary_key(tx)?);
                 assert!(entity_aliases_norm_index_has_v15_columns(tx)?);
@@ -5531,5 +5613,109 @@ mod tests {
                 Ok(())
             })
             .expect("verify final reopen idempotent");
+    }
+
+    #[test]
+    fn v15_to_v16_migration_adds_and_backfills_mcp_headers_updated_at_ms() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        std::fs::create_dir_all(db_path.parent().expect("db parent")).expect("mkdir");
+
+        // 1. Construct an authentic v15 database whose `mcp_servers` table lacks `headers_updated_at_ms`.
+        {
+            let conn = Connection::open(&db_path).expect("open raw v15 db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
+                .expect("apply chat FTS triggers");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(WORLD_ENTRIES_FTS_TRIGGERS_SQL)
+                .expect("apply world FTS triggers");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+                .expect("apply v8");
+            ensure_v9_schema_in_tx(&conn).expect("apply v9");
+            ensure_v10_sync_projection_cache_in_tx(&conn).expect("apply v10");
+            ensure_v12_world_ir_schema_in_tx(&conn).expect("apply v12");
+            ensure_v13_world_ir_schema_in_tx(&conn).expect("apply v13");
+            ensure_v15_world_ir_schema_in_tx(&conn).expect("apply v15");
+            conn.execute_batch(
+                "DROP TABLE mcp_servers;
+                 CREATE TABLE mcp_servers (
+                     id TEXT PRIMARY KEY,
+                     raw_json TEXT NOT NULL,
+                     catalog_json TEXT,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO schema_meta (key, value) VALUES ('schema_version', '15');
+                 INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms) VALUES
+                     ('srv-with-headers', '{\"schemaVersion\":1,\"id\":\"srv-with-headers\",\"endpoint\":\"https://a.example/mcp\",\"headers\":{\"Authorization\":\"Bearer tok\"}}', NULL, 1700000111000),
+                     ('srv-empty-headers', '{\"schemaVersion\":1,\"id\":\"srv-empty-headers\",\"endpoint\":\"https://b.example/mcp\",\"headers\":{}}', NULL, 1700000222000),
+                     ('srv-no-headers-key', '{\"schemaVersion\":1,\"id\":\"srv-no-headers-key\",\"endpoint\":\"https://c.example/mcp\"}', NULL, 1700000333000);
+                 PRAGMA user_version = 15;",
+            )
+            .expect("seed v15 mcp_servers rows");
+            assert!(
+                !table_has_column(&conn, "mcp_servers", "headers_updated_at_ms")
+                    .expect("inspect pre-migration column")
+            );
+        }
+
+        // 2. Opening migrates v15 -> v16 and backfills `headers_updated_at_ms` selectively.
+        let library = SqliteLibrary::open(temp.path()).expect("migrate v15 to v16");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some(SCHEMA_VERSION.to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read user_version", e))?;
+                assert_eq!(version, SCHEMA_VERSION);
+                assert!(v16_mcp_headers_clock_healthy(tx)?);
+
+                let read_clocks = |id: &str| -> Result<(i64, i64), DomainError> {
+                    tx.query_row(
+                        "SELECT updated_at_ms, headers_updated_at_ms FROM mcp_servers WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated mcp clocks", e))
+                };
+
+                assert_eq!(
+                    read_clocks("srv-with-headers")?,
+                    (1_700_000_111_000, 1_700_000_111_000),
+                    "non-empty headers row must backfill headers_updated_at_ms = updated_at_ms"
+                );
+                assert_eq!(
+                    read_clocks("srv-empty-headers")?,
+                    (1_700_000_222_000, 0),
+                    "empty headers row must leave headers_updated_at_ms = 0"
+                );
+                assert_eq!(
+                    read_clocks("srv-no-headers-key")?,
+                    (1_700_000_333_000, 0),
+                    "missing headers key row must leave headers_updated_at_ms = 0"
+                );
+
+                // Re-running ensure_v16_mcp_headers_clock_in_tx is strictly idempotent.
+                tx.execute(
+                    "UPDATE mcp_servers SET headers_updated_at_ms = 1700000999000 WHERE id = 'srv-with-headers'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("advance headers_updated_at_ms", e))?;
+                ensure_v16_mcp_headers_clock_in_tx(tx)?;
+                assert_eq!(
+                    read_clocks("srv-with-headers")?,
+                    (1_700_000_111_000, 1_700_000_999_000),
+                    "idempotent migration check must preserve already-backfilled clock"
+                );
+                Ok(())
+            })
+            .expect("verify v15 -> v16 migration");
     }
 }

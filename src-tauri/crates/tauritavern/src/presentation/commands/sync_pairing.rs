@@ -74,7 +74,7 @@ static LAN_EN: ConsentCopy = ConsentCopy {
 };
 
 static SERVER_ZH_HANS: ConsentCopy = ConsentCopy {
-    title: "允许与 TT-Sync 服务器配对？",
+    title: "允许与 LT-Sync 服务器配对？",
     subject_label: "服务器：",
     warning: "第三方扩展也可能发起此请求。仅当这是你刚刚添加的服务器时继续。配对后，同步会把你选择的数据上传到它，可能包括 API 密钥。",
     http_warning: Some("\n此 HTTP 连接未加密，同步内容可能被观察或修改。"),
@@ -83,7 +83,7 @@ static SERVER_ZH_HANS: ConsentCopy = ConsentCopy {
 };
 
 static SERVER_ZH_HANT: ConsentCopy = ConsentCopy {
-    title: "允許與 TT-Sync 伺服器配對？",
+    title: "允許與 LT-Sync 伺服器配對？",
     subject_label: "伺服器：",
     warning: "第三方擴充功能也可能發起此請求。僅當這是你剛剛新增的伺服器時繼續。配對後，同步會把你選擇的資料上傳到它，可能包括 API 金鑰。",
     http_warning: Some("\n此 HTTP 連線未加密，同步內容可能被觀察或修改。"),
@@ -92,7 +92,7 @@ static SERVER_ZH_HANT: ConsentCopy = ConsentCopy {
 };
 
 static SERVER_EN: ConsentCopy = ConsentCopy {
-    title: "Allow pairing with this TT-Sync server?",
+    title: "Allow pairing with this LT-Sync server?",
     subject_label: "Server:",
     warning: "A third-party extension can also request this pairing. Continue only if you just added this server. Once paired, sync uploads the data you choose to it, which may include API keys.",
     http_warning: Some(

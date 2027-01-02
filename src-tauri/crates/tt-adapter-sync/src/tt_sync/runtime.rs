@@ -93,7 +93,7 @@ impl TtSyncRuntime {
 
         let result = map.get(server_device_id.as_str()).cloned().ok_or_else(|| {
             DomainError::NotFound(format!(
-                "Paired TT-Sync server not found: {}",
+                "Paired LT-Sync server not found: {}",
                 server_device_id
             ))
         })?;

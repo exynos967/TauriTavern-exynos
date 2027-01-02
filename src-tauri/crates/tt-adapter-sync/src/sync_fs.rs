@@ -197,10 +197,10 @@ fn download_tmp_path(path: &Path) -> PathBuf {
     match path.extension() {
         Some(ext) if !ext.is_empty() => {
             let mut tmp_ext = ext.to_os_string();
-            tmp_ext.push(".ttsync.tmp");
+            tmp_ext.push(".ltsync.tmp");
             path.with_extension(tmp_ext)
         }
-        _ => path.with_extension("ttsync.tmp"),
+        _ => path.with_extension("ltsync.tmp"),
     }
 }
 
@@ -264,15 +264,15 @@ mod tests {
 
         assert_eq!(
             download_tmp_path(pack).file_name().unwrap(),
-            std::ffi::OsStr::new("pack-abc.pack.ttsync.tmp")
+            std::ffi::OsStr::new("pack-abc.pack.ltsync.tmp")
         );
         assert_eq!(
             download_tmp_path(idx).file_name().unwrap(),
-            std::ffi::OsStr::new("pack-abc.idx.ttsync.tmp")
+            std::ffi::OsStr::new("pack-abc.idx.ltsync.tmp")
         );
         assert_eq!(
             download_tmp_path(rev).file_name().unwrap(),
-            std::ffi::OsStr::new("pack-abc.rev.ttsync.tmp")
+            std::ffi::OsStr::new("pack-abc.rev.ltsync.tmp")
         );
     }
 
@@ -284,11 +284,11 @@ mod tests {
         assert_ne!(download_tmp_path(config), download_tmp_path(config_lock));
         assert_eq!(
             download_tmp_path(config).file_name().unwrap(),
-            std::ffi::OsStr::new("config.ttsync.tmp")
+            std::ffi::OsStr::new("config.ltsync.tmp")
         );
         assert_eq!(
             download_tmp_path(config_lock).file_name().unwrap(),
-            std::ffi::OsStr::new("config.lock.ttsync.tmp")
+            std::ffi::OsStr::new("config.lock.ltsync.tmp")
         );
     }
 
@@ -384,15 +384,15 @@ mod tests {
         tokio::fs::create_dir_all(&default_user)
             .await
             .expect("create default user");
-        tokio::fs::write(default_user.join("settings.json"), b"{}")
+        tokio::fs::write(default_user.join("image-metadata.json"), b"{}")
             .await
-            .expect("write settings");
+            .expect("write image metadata");
 
-        let settings = SyncPath::new("default-user/settings.json".to_string()).unwrap();
-        delete_sync_file(temp.path(), &settings).await.unwrap();
+        let metadata = SyncPath::new("default-user/image-metadata.json".to_string()).unwrap();
+        delete_sync_file(temp.path(), &metadata).await.unwrap();
 
         assert!(default_user.exists());
-        assert!(!default_user.join("settings.json").exists());
+        assert!(!default_user.join("image-metadata.json").exists());
     }
 
     #[cfg(unix)]

@@ -437,7 +437,7 @@ mod tests {
         DATASET_POLICY_VERSION, DATASET_SCOPE_FEATURE_V1, DatasetSelection,
     };
     use ttsync_contract::peer::{PeerGrant, Permissions};
-    use ttsync_core::dataset::tauri_tavern_default_selection;
+    use ttsync_core::dataset::lumen_tavern_default_selection;
     use ttsync_http::server::default_status_response;
     use ttsync_http::tls::{SelfManagedTls, TlsProvider};
 
@@ -707,7 +707,7 @@ mod tests {
 
             let discovery = LanPeerDiscovery::new(Arc::new(DisabledDiscoveryHost));
             let options = SyncOperationOptions {
-                selection: tauri_tavern_default_selection(),
+                selection: lumen_tavern_default_selection(),
                 overwrite_policy,
                 require_bundle_zstd: false,
             };

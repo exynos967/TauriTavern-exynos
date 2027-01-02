@@ -34,8 +34,9 @@ pub struct SyncAppliedEvent {
 
 impl SyncAppliedEvent {
     /// Builds a normalized `SyncAppliedEvent` from a reconciliation reason and selected
-    /// `ttsync-core 2.6.0` dataset IDs. Unknown dataset IDs fail safe to `all_datasets = true`
-    /// so future dataset additions never silently skip frontend cache invalidation.
+    /// LT-Sync Policy v2 (`DATASET_POLICY_VERSION = 2`) dataset IDs. Unknown dataset IDs
+    /// fail safe to `all_datasets = true` so future dataset additions never silently skip
+    /// frontend cache invalidation.
     pub fn from_reconcile(
         reason: impl Into<String>,
         dataset_ids: &[String],
@@ -80,6 +81,12 @@ impl SyncAppliedEvent {
                     "world.info" | "vectors" => {
                         scope_set.insert("world_info");
                         scope_set.insert("settings");
+                    }
+                    "world.compiler_ir" => {
+                        scope_set.insert("world_info");
+                    }
+                    "mcp" => {
+                        scope_set.insert("mcp");
                     }
                     "preset.openai" | "preset.novelai" | "preset.textgen" | "preset.kobold"
                     | "prompt.instruct" | "prompt.context" | "prompt.sysprompt"
@@ -563,6 +570,22 @@ mod tests {
         let full_import = SyncAppliedEvent::from_reconcile("import", &[], true, 4567);
         assert!(full_import.all_datasets);
         assert_eq!(full_import.scopes.len(), ALL_SYNC_APPLIED_SCOPES.len());
+
+        let compiler_ir = SyncAppliedEvent::from_reconcile(
+            "tt_sync_pull",
+            &["world.compiler_ir".to_string()],
+            false,
+            5678,
+        );
+        assert!(!compiler_ir.all_datasets);
+        assert_eq!(compiler_ir.scopes, vec!["world_info"]);
+        assert_eq!(compiler_ir.dataset_ids, vec!["world.compiler_ir"]);
+
+        let mcp_only =
+            SyncAppliedEvent::from_reconcile("tt_sync_pull", &["mcp".to_string()], false, 6789);
+        assert!(!mcp_only.all_datasets);
+        assert_eq!(mcp_only.scopes, vec!["mcp"]);
+        assert_eq!(mcp_only.dataset_ids, vec!["mcp"]);
 
         let json = serde_json::to_value(&chats_only).unwrap();
         assert_eq!(json["reason"], "tt_sync_pull");

@@ -19,9 +19,7 @@ pub use file_skill_repository::FileSkillRepository;
 pub use file_sprite_repository::FileSpriteRepository;
 pub use sqlite_agent_profile_repository::SqliteAgentProfileRepository;
 pub use sqlite_agent_repository::SqliteAgentRepository;
-pub(crate) use sqlite_character_repository::{
-    CharacterDbRow, project_character_png_bytes_blocking,
-};
+pub(crate) use sqlite_character_repository::CharacterDbRow;
 pub use sqlite_character_repository::{
     META_CHARACTERS_SQLITE_TRUTH_MIGRATED, SqliteCharacterRepository,
     estimate_character_structured_bytes, export_character_structured_files,

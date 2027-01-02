@@ -114,17 +114,17 @@ impl SyncAutomationPeers {
                     .find(|server| server.server_device_id.as_str() == server_device_id.as_str())
                     .ok_or_else(|| {
                         DomainError::NotFound(format!(
-                            "TT-Sync server not found: {server_device_id}"
+                            "LT-Sync server not found: {server_device_id}"
                         ))
                     })?;
                 if !server.permissions.write {
                     return Err(DomainError::AuthenticationError(
-                        "TT-Sync server does not grant write permission".to_string(),
+                        "LT-Sync server does not grant write permission".to_string(),
                     ));
                 }
                 if mode == SyncMode::Mirror && !server.permissions.mirror_delete {
                     return Err(DomainError::AuthenticationError(
-                        "TT-Sync server does not grant mirror_delete permission".to_string(),
+                        "LT-Sync server does not grant mirror_delete permission".to_string(),
                     ));
                 }
             }

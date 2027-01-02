@@ -51,7 +51,7 @@ test('sync job events expose only user-relevant progress and completion', async 
         progress,
     }), {
         type: 'progress',
-        title: 'TT-Sync progress',
+        title: 'LT-Sync progress',
         payload: progress,
     });
 

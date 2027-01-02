@@ -261,7 +261,7 @@ mod tests {
         StatusResponse {
             ok: true,
             protocol: "v2".to_owned(),
-            server: "tt-sync".to_owned(),
+            server: "lt-sync".to_owned(),
             features,
             dataset_policy_version: version,
             supported_dataset_ids: vec![],
@@ -277,7 +277,7 @@ mod tests {
     fn status_requires_dataset_scope_feature() {
         let status = status(vec![], Some(DATASET_POLICY_VERSION));
         assert!(matches!(
-            ensure_dataset_scope_v1(&status, "TT-Sync server"),
+            ensure_dataset_scope_v1(&status, "LT-Sync server"),
             Err(DomainError::InvalidData(_))
         ));
     }
@@ -288,7 +288,7 @@ mod tests {
             vec![DATASET_SCOPE_FEATURE_V1.to_owned()],
             Some(DATASET_POLICY_VERSION),
         );
-        ensure_dataset_scope_v1(&status, "TT-Sync server")
+        ensure_dataset_scope_v1(&status, "LT-Sync server")
             .expect("dataset scope feature should be accepted");
     }
 }

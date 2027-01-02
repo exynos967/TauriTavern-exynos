@@ -17,11 +17,38 @@ use ttsync_core::dataset::ResolvedDatasetPolicy;
 use ttsync_core::error::SyncError;
 
 use crate::sync::http_client::domain_error_to_sync;
-use crate::sync::staging::{StagedPullWorkspace, cleanup_orphan_sync_pull_staging_dirs};
-use crate::tt_sync::fs::{
-    SkipSyncPathFn, is_retired_sync_path, scan_manifest_with_policy_skipping,
+use crate::sync::staging::{
+    MAX_STAGED_RECORD_BYTES, StagedPullWorkspace, cleanup_orphan_sync_pull_staging_dirs,
 };
+use crate::tt_sync::fs::{SkipSyncPathFn, scan_manifest_with_policy_skipping};
 use crate::{sync_fs, sync_transfer};
+
+fn is_lumen_record_path(path: &str) -> bool {
+    path == "_lumen/records" || path.starts_with("_lumen/records/")
+}
+
+enum StagedCopyError {
+    Oversized { limit: u64 },
+    Io(std::io::Error),
+}
+
+async fn copy_bounded_to_staged_file(
+    data: &mut (dyn AsyncRead + Send + Unpin),
+    file: &mut tokio::fs::File,
+    max_bytes: u64,
+) -> Result<u64, StagedCopyError> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut limited = data.take(max_bytes.saturating_add(1));
+    let written = tokio::io::copy(&mut limited, file)
+        .await
+        .map_err(StagedCopyError::Io)?;
+    if written > max_bytes {
+        return Err(StagedCopyError::Oversized { limit: max_bytes });
+    }
+    file.flush().await.map_err(StagedCopyError::Io)?;
+    Ok(written)
+}
 
 #[derive(Default)]
 struct SyncWorkspaceMetrics {
@@ -70,6 +97,7 @@ pub struct TauriTavernSyncWorkspace {
     projection: Option<Arc<dyn SyncPrimaryStorageProjection>>,
     prepared_projection: Option<PreparedProjectionState>,
     transfer: Option<DatabaseTransfer>,
+    max_staged_record_bytes: u64,
     metrics: Arc<SyncWorkspaceMetrics>,
     _guard: Option<Arc<DatabaseMaintenanceGuard>>,
 }
@@ -92,6 +120,7 @@ impl TauriTavernSyncWorkspace {
             projection: None,
             prepared_projection: None,
             transfer: None,
+            max_staged_record_bytes: MAX_STAGED_RECORD_BYTES,
             metrics: Arc::new(SyncWorkspaceMetrics::default()),
             _guard: None,
         }
@@ -106,6 +135,12 @@ impl TauriTavernSyncWorkspace {
         projection: Option<Arc<dyn SyncPrimaryStorageProjection>>,
     ) -> Self {
         self.projection = projection;
+        self
+    }
+
+    /// Overrides the per-record streaming staging byte budget (defaults to 257 MiB).
+    pub fn with_max_staged_record_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_staged_record_bytes = max_bytes;
         self
     }
 
@@ -219,7 +254,10 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 policy,
                 snapshot,
                 staged_mutations: Mutex::new(Vec::new()),
-                staging: Arc::new(StagedPullWorkspace::new(self.sync_root.clone())),
+                staging: Arc::new(StagedPullWorkspace::new_with_max_bytes(
+                    self.sync_root.clone(),
+                    self.max_staged_record_bytes,
+                )),
                 committed: AtomicBool::new(false),
             })
         } else {
@@ -233,6 +271,7 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
             prepared_projection,
             transfer: (receiving && includes_trivium)
                 .then(|| DatabaseTransfer::new(&self.sync_root)),
+            max_staged_record_bytes: self.max_staged_record_bytes,
             metrics: Arc::clone(&self.metrics),
             _guard: guard,
         }))
@@ -245,14 +284,14 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
     }
 
     fn is_applied(&self, path: &str) -> bool {
-        if is_retired_sync_path(path) {
-            return false;
-        }
         if self.is_sqlite_owned(path) {
             return self
                 .prepared_projection
                 .as_ref()
                 .is_some_and(|prepared| prepared.committed.load(Ordering::Acquire));
+        }
+        if is_lumen_record_path(path) {
+            return false;
         }
         self.transfer
             .as_ref()
@@ -294,54 +333,13 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 })?;
                 std::mem::take(&mut *guard)
             };
-            let mut shadow_changed = false;
-            let commit_error = |error: SyncError, changed: bool| {
-                if trivium_changed || changed {
+            let commit_error = |error: SyncError| {
+                if trivium_changed {
                     WorkspaceWriteError::changed(error)
                 } else {
                     WorkspaceWriteError::unchanged(error)
                 }
             };
-            // Remove any legacy on-disk shadow file (e.g. migrated persistent-state manifest.json)
-            // before committing SQLite deletes. Because SQLite is authoritative, a failed shadow
-            // cleanup leaves the SQLite row intact so the next sync retries it instead of leaving
-            // an orphaned shadow file that a disk fallback could resurrect.
-            for relative_path in final_deleted_paths(&mutations) {
-                let sync_path = match SyncPath::new(relative_path) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        prepared.staging.cleanup();
-                        return Err(commit_error(
-                            SyncError::InvalidData(error.to_string()),
-                            shadow_changed,
-                        ));
-                    }
-                };
-                let full_path = self.resolve(&sync_path);
-                match tokio::fs::symlink_metadata(&full_path).await {
-                    Ok(_) => {
-                        if let Err(error) =
-                            sync_fs::delete_sync_file(&self.sync_root, &sync_path).await
-                        {
-                            prepared.staging.cleanup();
-                            let target_changed = error.target_changed();
-                            return Err(commit_error(
-                                error.into_error(),
-                                shadow_changed || target_changed,
-                            ));
-                        }
-                        shadow_changed = true;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        prepared.staging.cleanup();
-                        return Err(commit_error(
-                            SyncError::Io(format!("inspect shadow sync file {sync_path}: {error}")),
-                            shadow_changed,
-                        ));
-                    }
-                }
-            }
 
             if !mutations.is_empty() {
                 let blocking_guard = self._guard.clone();
@@ -359,7 +357,7 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 .map_err(|error| SyncError::Internal(error.to_string()))
                 .and_then(|res| res.map_err(domain_error_to_sync));
                 if let Err(error) = apply_result {
-                    return Err(commit_error(error, shadow_changed));
+                    return Err(commit_error(error));
                 }
             } else {
                 prepared.staging.cleanup();
@@ -416,11 +414,6 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
         &self,
         path: &SyncPath,
     ) -> Result<Box<dyn AsyncRead + Send + Unpin>, SyncError> {
-        if is_retired_sync_path(path.as_str()) {
-            return Err(SyncError::NotFound(format!(
-                "Sync path has been retired: {path}"
-            )));
-        }
         let read_started = Instant::now();
         self.metrics.read_file_calls.fetch_add(1, Ordering::Relaxed);
         if self.is_sqlite_owned(path.as_str()) {
@@ -466,6 +459,12 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
             return Ok(Box::new(Cursor::new(file.bytes)));
         }
 
+        if is_lumen_record_path(path.as_str()) {
+            return Err(SyncError::InvalidData(format!(
+                "Refusing raw disk read under virtual _lumen/records namespace: {path}"
+            )));
+        }
+
         let file = tokio::fs::File::open(self.resolve(path))
             .await
             .map_err(|error| SyncError::Io(error.to_string()))?;
@@ -486,16 +485,6 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
         data: &mut (dyn AsyncRead + Send + Unpin),
         modified_ms: u64,
     ) -> Result<(), WorkspaceWriteError> {
-        if is_retired_sync_path(path.as_str()) {
-            tokio::io::copy(data, &mut tokio::io::sink())
-                .await
-                .map_err(|error| {
-                    WorkspaceWriteError::unchanged(SyncError::Io(format!(
-                        "Failed to drain retired sync payload {path}: {error}"
-                    )))
-                })?;
-            return Ok(());
-        }
         if self.is_sqlite_owned(path.as_str()) {
             let Some(prepared) = &self.prepared_projection else {
                 return Err(WorkspaceWriteError::unchanged(SyncError::Internal(
@@ -520,11 +509,8 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                     .map_err(WorkspaceWriteError::unchanged)?;
 
             let mut file = tokio::fs::File::from_std(opened.file);
-            let copy_res = async {
-                tokio::io::copy(data, &mut file).await?;
-                file.flush().await
-            }
-            .await;
+            let copy_res =
+                copy_bounded_to_staged_file(data, &mut file, self.max_staged_record_bytes).await;
             drop(file);
             if let Err(error) = copy_res {
                 let staging_unlink = Arc::clone(&prepared.staging);
@@ -533,9 +519,18 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                     staging_unlink.unlink_staged_file_blocking(&unlink_name);
                 })
                 .await;
-                return Err(WorkspaceWriteError::unchanged(SyncError::Io(format!(
-                    "Failed to stream incoming sync payload {path} to disk staging: {error}"
-                ))));
+                return match error {
+                    StagedCopyError::Oversized { limit } => Err(WorkspaceWriteError::unchanged(
+                        SyncError::InvalidData(format!(
+                            "Staged record {path} exceeds maximum allowed size ({limit} bytes)"
+                        )),
+                    )),
+                    StagedCopyError::Io(io_err) => {
+                        Err(WorkspaceWriteError::unchanged(SyncError::Io(format!(
+                            "Failed to stream incoming sync payload {path} to disk staging: {io_err}"
+                        ))))
+                    }
+                };
             }
 
             let mut staged = prepared.staged_mutations.lock().map_err(|_| {
@@ -555,6 +550,12 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
             return Ok(());
         }
 
+        if is_lumen_record_path(path.as_str()) {
+            return Err(WorkspaceWriteError::unchanged(SyncError::InvalidData(
+                format!("Refusing raw disk write under virtual _lumen/records namespace: {path}"),
+            )));
+        }
+
         if let Some(transfer) = &self.transfer
             && namespace_directory(path.as_str()).is_some()
         {
@@ -569,9 +570,6 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
     }
 
     async fn delete_file(&self, path: &SyncPath) -> Result<(), WorkspaceWriteError> {
-        if is_retired_sync_path(path.as_str()) {
-            return Ok(());
-        }
         if self.is_sqlite_owned(path.as_str()) {
             let Some(prepared) = &self.prepared_projection else {
                 return Err(WorkspaceWriteError::unchanged(SyncError::Internal(
@@ -592,6 +590,12 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 relative_path: path.as_str().to_owned(),
             });
             return Ok(());
+        }
+
+        if is_lumen_record_path(path.as_str()) {
+            return Err(WorkspaceWriteError::unchanged(SyncError::InvalidData(
+                format!("Refusing raw disk delete under virtual _lumen/records namespace: {path}"),
+            )));
         }
 
         if self.transfer.is_some() && namespace_directory(path.as_str()).is_some() {
@@ -663,26 +667,6 @@ pub(crate) fn empty_database_access() -> Arc<dyn DatabaseFileAccess> {
     Arc::new(NoOpenDatabases)
 }
 
-fn final_deleted_paths(mutations: &[SyncProjectedMutation]) -> Vec<String> {
-    let mut deleted = BTreeMap::<&str, bool>::new();
-    for mutation in mutations {
-        match mutation {
-            SyncProjectedMutation::Upsert { relative_path, .. }
-            | SyncProjectedMutation::UpsertStaged { relative_path, .. } => {
-                deleted.insert(relative_path.as_str(), false);
-            }
-            SyncProjectedMutation::Delete { relative_path } => {
-                deleted.insert(relative_path.as_str(), true);
-            }
-        }
-    }
-    deleted
-        .into_iter()
-        .filter(|&(_, is_deleted)| is_deleted)
-        .map(|(path, _)| path.to_owned())
-        .collect()
-}
-
 fn workspace_write_error(error: sync_fs::FileMutationError) -> WorkspaceWriteError {
     let target_changed = error.target_changed();
     let error = error.into_error();
@@ -710,7 +694,7 @@ mod tests {
             temp.path().to_path_buf(),
             super::empty_database_access(),
         );
-        let path = SyncPath::new("default-user/chats/thread/hello.json".to_string()).unwrap();
+        let path = SyncPath::new("default-user/user/files/thread/hello.json".to_string()).unwrap();
         let mut source = Cursor::new(br#"{"hello":true}"#.to_vec());
 
         workspace
@@ -724,8 +708,8 @@ mod tests {
         assert_eq!(&bytes, br#"{"hello":true}"#);
 
         workspace.delete_file(&path).await.unwrap();
-        assert!(!temp.path().join("default-user/chats/thread").exists());
-        assert!(temp.path().join("default-user/chats").exists());
+        assert!(!temp.path().join("default-user/user/files/thread").exists());
+        assert!(temp.path().join("default-user/user/files").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -760,7 +744,7 @@ mod tests {
         }
         impl SyncPrimaryStorageProjection for BarrierProjection {
             fn owns_sync_path(&self, relative_path: &str) -> bool {
-                relative_path.starts_with("default-user/chats/")
+                relative_path.starts_with("_lumen/records/chats/character/")
             }
             fn project_selected(
                 &self,
@@ -836,7 +820,8 @@ mod tests {
             Some((commit_entered.clone(), commit_release.clone()));
 
         let prepared = ws.clone().prepare(policy, true).await.unwrap();
-        let chat_path = SyncPath::new("default-user/chats/Alice/c1.jsonl".to_string()).unwrap();
+        let chat_path =
+            SyncPath::new("_lumen/records/chats/character/alice__c1.lrec.zst".to_string()).unwrap();
         let mut payload = Cursor::new(b"{}\n".to_vec());
         prepared
             .write_file(&chat_path, &mut payload, 1_000)
@@ -856,7 +841,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commit_removes_shadow_file_for_deleted_sqlite_owned_path_and_prunes_empty_parent() {
+    async fn commit_routes_sqlite_record_deletes_to_projection_and_static_asset_deletes_to_disk() {
         use std::sync::{Arc, Mutex};
         use tt_domain::errors::DomainError;
         use tt_ports::sync::{
@@ -865,11 +850,13 @@ mod tests {
         use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
         use ttsync_core::dataset::ResolvedDatasetPolicy;
 
-        struct ManifestProjection(Mutex<Vec<String>>);
-        impl SyncPrimaryStorageProjection for ManifestProjection {
+        struct RecordProjection(Mutex<Vec<String>>);
+        impl SyncPrimaryStorageProjection for RecordProjection {
             fn owns_sync_path(&self, relative_path: &str) -> bool {
-                relative_path.ends_with("/manifest.json")
-                    && relative_path.contains("/persistent-states/")
+                relative_path.starts_with("_lumen/records/")
+                    || relative_path
+                        .strip_prefix("default-user/characters/")
+                        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".png"))
             }
             fn project_selected(
                 &self,
@@ -894,22 +881,31 @@ mod tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let rel_del =
-            "_tauritavern/agent-workspaces/chats/ws/persistent-states/s-del/manifest.json";
-        let rel_keep =
-            "_tauritavern/agent-workspaces/chats/ws/persistent-states/s-keep/manifest.json";
-        for rel in [rel_del, rel_keep] {
-            let full = temp.path().join(rel);
-            tokio::fs::create_dir_all(full.parent().unwrap())
-                .await
-                .unwrap();
-            tokio::fs::write(&full, b"{}").await.unwrap();
-        }
+        let character_png = "default-user/characters/Alice.png";
+        let full_char_png = temp.path().join(character_png);
+        tokio::fs::create_dir_all(full_char_png.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&full_char_png, b"\x89PNG\r\n\x1a\n")
+            .await
+            .unwrap();
 
-        let projection = Arc::new(ManifestProjection(Mutex::new(Vec::new())));
+        let static_bg = "default-user/backgrounds/bg.png";
+        let full_bg = temp.path().join(static_bg);
+        tokio::fs::create_dir_all(full_bg.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&full_bg, b"\x89PNG\r\n\x1a\n")
+            .await
+            .unwrap();
+
+        let projection = Arc::new(RecordProjection(Mutex::new(Vec::new())));
         let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
             DATASET_POLICY_VERSION,
-            vec!["agent.persistent_state".to_string()],
+            vec![
+                "character.cards".to_string(),
+                "media.backgrounds".to_string(),
+            ],
         ))
         .unwrap();
         let ws = Arc::new(
@@ -921,53 +917,33 @@ mod tests {
         );
         let prepared = ws.clone().prepare(policy.clone(), true).await.unwrap();
 
-        // Shadow files must not be emitted when SQLite projection owns the path.
+        let record_del = "_lumen/records/characters/alice.lrec.zst";
+        let path_record = SyncPath::new(record_del.to_string()).unwrap();
+        let path_char_png = SyncPath::new(character_png.to_string()).unwrap();
+        let path_bg = SyncPath::new(static_bg.to_string()).unwrap();
+
+        prepared.delete_file(&path_record).await.unwrap();
+        prepared.delete_file(&path_char_png).await.unwrap();
+        assert!(!prepared.is_applied(record_del));
+        assert!(!prepared.is_applied(character_png));
         assert!(
-            prepared
-                .scan(policy.clone())
-                .await
-                .unwrap()
-                .entries
-                .is_empty()
+            full_char_png.exists(),
+            "projection-owned character PNG must remain staged until commit()"
         );
 
-        let path_del = SyncPath::new(rel_del.to_string()).unwrap();
-        let path_keep = SyncPath::new(rel_keep.to_string()).unwrap();
-        prepared.delete_file(&path_del).await.unwrap();
-        prepared.delete_file(&path_keep).await.unwrap();
-        let mut replacement = Cursor::new(b"{}".to_vec());
-        prepared
-            .write_file(&path_keep, &mut replacement, 2_000)
-            .await
-            .unwrap();
-
-        // Before commit, neither shadow file is touched.
-        assert!(temp.path().join(rel_del).exists());
-        assert!(temp.path().join(rel_keep).exists());
-
-        prepared.commit().await.unwrap();
-        assert!(!temp.path().join(rel_del).exists());
+        prepared.delete_file(&path_bg).await.unwrap();
         assert!(
-            !temp
-                .path()
-                .join("_tauritavern/agent-workspaces/chats/ws/persistent-states/s-del")
-                .exists()
+            !full_bg.exists(),
+            "non-owned static asset must be deleted directly without projection staging"
         );
-        assert!(temp.path().join(rel_keep).exists());
 
-        // A shadow cleanup failure aborts before `apply_mutations` so SQLite stays retryable.
-        projection.0.lock().unwrap().clear();
-        let rel_blocked =
-            "_tauritavern/agent-workspaces/chats/ws/persistent-states/s-blocked/manifest.json";
-        tokio::fs::create_dir_all(temp.path().join(rel_blocked))
-            .await
-            .unwrap();
-        let prepared_blocked = ws.prepare(policy, true).await.unwrap();
-        let path_blocked = SyncPath::new(rel_blocked.to_string()).unwrap();
-        prepared_blocked.delete_file(&path_blocked).await.unwrap();
-        assert!(prepared_blocked.clone().commit().await.is_err());
-        assert!(!prepared_blocked.is_applied(rel_blocked));
-        assert!(projection.0.lock().unwrap().is_empty());
+        prepared.clone().commit().await.unwrap();
+        assert!(prepared.is_applied(record_del));
+        assert!(prepared.is_applied(character_png));
+        assert_eq!(
+            projection.0.lock().unwrap().as_slice(),
+            &[record_del.to_string(), character_png.to_string()]
+        );
     }
 
     #[tokio::test]
@@ -983,7 +959,7 @@ mod tests {
         struct StagedRecordingProjection(Mutex<Vec<(String, Vec<u8>, u64)>>);
         impl SyncPrimaryStorageProjection for StagedRecordingProjection {
             fn owns_sync_path(&self, relative_path: &str) -> bool {
-                relative_path.starts_with("default-user/chats/")
+                relative_path.starts_with("_lumen/records/chats/character/")
             }
             fn project_selected(
                 &self,
@@ -1058,8 +1034,10 @@ mod tests {
         // Remove the test-created non-UUID dir so subsequent assertions can verify empty `.staging` pruning.
         std::fs::remove_dir_all(&non_uuid_sibling).unwrap();
 
-        let path_a = SyncPath::new("default-user/chats/Alice/c1.jsonl".to_string()).unwrap();
-        let path_b = SyncPath::new("default-user/chats/Alice/c2.jsonl".to_string()).unwrap();
+        let path_a =
+            SyncPath::new("_lumen/records/chats/character/alice__c1.lrec.zst".to_string()).unwrap();
+        let path_b =
+            SyncPath::new("_lumen/records/chats/character/alice__c2.lrec.zst".to_string()).unwrap();
         let payload_a = vec![b'A'; 128 * 1024];
         let payload_b = vec![b'B'; 64 * 1024];
         let mut reader_a = Cursor::new(payload_a.clone());
@@ -1379,11 +1357,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retired_script_sync_paths_are_ignored_on_scan_and_drained_without_writing_disk() {
+    async fn stale_lumen_record_files_on_disk_are_never_scanned_while_static_store_files_scan() {
         use std::sync::Arc;
         use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
         use ttsync_core::dataset::ResolvedDatasetPolicy;
-        use ttsync_core::error::SyncError;
 
         let temp = tempfile::tempdir().expect("create tempdir");
         let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
@@ -1392,10 +1369,12 @@ mod tests {
         ))
         .expect("resolve extensions.store policy");
 
-        let retired_path = SyncPath::new(
-            "_tauritavern/extension-store/.tauritavern/scripts/global.json".to_string(),
-        )
-        .expect("valid retired path");
+        let stale_virtual = temp
+            .path()
+            .join("_lumen/records/extension_kv/stale.lrec.zst");
+        std::fs::create_dir_all(stale_virtual.parent().unwrap()).unwrap();
+        std::fs::write(&stale_virtual, b"stale").unwrap();
+
         let active_path =
             SyncPath::new("_tauritavern/extension-store/demo-ext/kv/state/main.json".to_string())
                 .expect("valid active extension store path");
@@ -1410,43 +1389,6 @@ mod tests {
             .await
             .expect("prepare receiving workspace");
 
-        // Pulling a retired script path drains the incoming stream cleanly, writes NO file to disk,
-        // and reports `is_applied == false`.
-        let payload = b"{\"scripts\":[{\"id\":\"legacy\"}]}".to_vec();
-        let mut cursor = Cursor::new(payload.clone());
-        prepared
-            .write_file(&retired_path, &mut cursor, 1_700_000_000_000)
-            .await
-            .expect("write_file must drain retired path cleanly");
-        assert_eq!(
-            cursor.position() as usize,
-            payload.len(),
-            "retired sync stream must be drained completely so bundle framing stays aligned"
-        );
-        assert!(
-            !temp
-                .path()
-                .join("_tauritavern/extension-store/.tauritavern/scripts/global.json")
-                .exists(),
-            "retired script sync path must never be materialized as a loose disk file"
-        );
-        assert!(!prepared.is_applied(retired_path.as_str()));
-        assert!(matches!(
-            prepared.read_file(&retired_path).await,
-            Err(SyncError::NotFound(_))
-        ));
-        prepared
-            .delete_file(&retired_path)
-            .await
-            .expect("delete_file on retired path must be a clean no-op");
-
-        // Active extension-store paths still work normally, while pre-existing retired disk files
-        // are excluded from scan.
-        let retired_disk = temp
-            .path()
-            .join("_tauritavern/extension-store/.tauritavern/scripts/character/Hero.json");
-        std::fs::create_dir_all(retired_disk.parent().unwrap()).unwrap();
-        std::fs::write(&retired_disk, b"{}").unwrap();
         let mut active_cursor = Cursor::new(b"{\"ok\":true}".to_vec());
         prepared
             .write_file(&active_path, &mut active_cursor, 1_700_000_000_000)
@@ -1533,5 +1475,270 @@ mod tests {
         assert_eq!(projection.finishes.load(Ordering::Acquire), 2);
         drop(prepared_push);
         assert_eq!(projection.finishes.load(Ordering::Acquire), 3);
+    }
+
+    #[tokio::test]
+    async fn lumen_records_namespace_fails_closed_when_unowned_or_without_projection() {
+        use std::sync::Arc;
+        use tt_domain::errors::DomainError;
+        use tt_ports::sync::{
+            SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation,
+        };
+        use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
+        use ttsync_core::dataset::ResolvedDatasetPolicy;
+        use ttsync_core::error::SyncError;
+
+        struct RejectMalformedProjection;
+        impl SyncPrimaryStorageProjection for RejectMalformedProjection {
+            fn owns_sync_path(&self, relative_path: &str) -> bool {
+                relative_path == "_lumen/records/world_books/valid.lrec.zst"
+            }
+            fn project_selected(
+                &self,
+                _include_path: &(dyn Fn(&str) -> bool + Sync),
+                _holds_exclusive_lease: bool,
+            ) -> Result<Vec<SyncProjectedFile>, DomainError> {
+                Ok(Vec::new())
+            }
+            fn apply_mutations(
+                &self,
+                _mutations: &[SyncProjectedMutation],
+                _holds_exclusive_lease: bool,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let malformed =
+            SyncPath::new("_lumen/records/world_books/invalid.lrec.zst".to_string()).unwrap();
+        let disk_target = temp.path().join(malformed.as_str());
+
+        // 1. Without a projection (`projection = None`), `_lumen/records/` MUST fail closed
+        // on write, read, and delete without ever touching disk.
+        let ws_no_proj = Arc::new(TauriTavernSyncWorkspace::new(
+            temp.path().to_path_buf(),
+            super::empty_database_access(),
+        ));
+        let mut cursor = Cursor::new(b"bad".to_vec());
+        let write_err = ws_no_proj
+            .write_file(&malformed, &mut cursor, 1_000)
+            .await
+            .expect_err("write under _lumen/records without projection must fail closed")
+            .into_error();
+        assert!(
+            matches!(write_err, SyncError::InvalidData(_)),
+            "{write_err:?}"
+        );
+        assert!(!disk_target.exists(), "must never fall back to disk write");
+
+        let read_err = ws_no_proj
+            .read_file(&malformed)
+            .await
+            .err()
+            .expect("read under _lumen/records without projection must fail closed");
+        assert!(
+            matches!(read_err, SyncError::InvalidData(_)),
+            "{read_err:?}"
+        );
+
+        let del_err = ws_no_proj
+            .delete_file(&malformed)
+            .await
+            .expect_err("delete under _lumen/records without projection must fail closed")
+            .into_error();
+        assert!(matches!(del_err, SyncError::InvalidData(_)), "{del_err:?}");
+        assert!(!ws_no_proj.is_applied(malformed.as_str()));
+
+        // 2. With a projection attached that rejects malformed paths (`owns_sync_path == false`),
+        // write/read/delete MUST still fail closed and never touch pre-existing or new disk files.
+        std::fs::create_dir_all(disk_target.parent().unwrap()).unwrap();
+        std::fs::write(&disk_target, b"untouched-disk-sentinel").unwrap();
+
+        let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
+            DATASET_POLICY_VERSION,
+            vec!["world.info".to_string()],
+        ))
+        .unwrap();
+        let ws_with_proj = Arc::new(
+            TauriTavernSyncWorkspace::new(
+                temp.path().to_path_buf(),
+                super::empty_database_access(),
+            )
+            .with_projection(Some(Arc::new(RejectMalformedProjection))),
+        );
+        let prepared = ws_with_proj.prepare(policy, true).await.unwrap();
+
+        let mut cursor2 = Cursor::new(b"overwrite-attempt".to_vec());
+        assert!(matches!(
+            prepared
+                .write_file(&malformed, &mut cursor2, 2_000)
+                .await
+                .expect_err("unowned _lumen/records write must fail closed")
+                .into_error(),
+            SyncError::InvalidData(_)
+        ));
+        assert!(matches!(
+            prepared
+                .read_file(&malformed)
+                .await
+                .err()
+                .expect("unowned _lumen/records read must fail closed"),
+            SyncError::InvalidData(_)
+        ));
+        assert!(matches!(
+            prepared
+                .delete_file(&malformed)
+                .await
+                .expect_err("unowned _lumen/records delete must fail closed")
+                .into_error(),
+            SyncError::InvalidData(_)
+        ));
+        assert_eq!(
+            std::fs::read(&disk_target).unwrap(),
+            b"untouched-disk-sentinel",
+            "fail-closed rejection must never read, overwrite, or delete disk files"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_staged_record_rejected_during_streaming_and_partial_file_unlinked() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll};
+        use tt_domain::errors::DomainError;
+        use tt_ports::sync::{
+            SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation,
+        };
+        use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
+        use ttsync_core::dataset::ResolvedDatasetPolicy;
+        use ttsync_core::error::SyncError;
+
+        struct CountingRepeatingReader {
+            remaining: u64,
+            emitted: Arc<AtomicU64>,
+        }
+        impl tokio::io::AsyncRead for CountingRepeatingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.remaining == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                let chunk = (self.remaining as usize).min(buf.remaining()).min(4096);
+                let fill = vec![b'Z'; chunk];
+                buf.put_slice(&fill);
+                self.remaining -= chunk as u64;
+                self.emitted.fetch_add(chunk as u64, Ordering::Relaxed);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct RecordingProjection(Mutex<Vec<(String, usize)>>);
+        impl SyncPrimaryStorageProjection for RecordingProjection {
+            fn owns_sync_path(&self, relative_path: &str) -> bool {
+                relative_path.starts_with("_lumen/records/chats/character/")
+            }
+            fn project_selected(
+                &self,
+                _include_path: &(dyn Fn(&str) -> bool + Sync),
+                _holds_exclusive_lease: bool,
+            ) -> Result<Vec<SyncProjectedFile>, DomainError> {
+                Ok(Vec::new())
+            }
+            fn apply_mutations(
+                &self,
+                mutations: &[SyncProjectedMutation],
+                _holds_exclusive_lease: bool,
+            ) -> Result<(), DomainError> {
+                let mut seen = self.0.lock().unwrap();
+                for mutation in mutations {
+                    if let SyncProjectedMutation::UpsertStaged {
+                        relative_path,
+                        staged_reader,
+                        ..
+                    } = mutation
+                    {
+                        let bytes = staged_reader.as_ref().unwrap().read_bytes()?;
+                        seen.push((relative_path.clone(), bytes.len()));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let projection = Arc::new(RecordingProjection(Mutex::new(Vec::new())));
+        let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
+            DATASET_POLICY_VERSION,
+            vec!["chat.character.history".to_string()],
+        ))
+        .unwrap();
+        let ws = Arc::new(
+            TauriTavernSyncWorkspace::new(
+                temp.path().to_path_buf(),
+                super::empty_database_access(),
+            )
+            .with_projection(Some(projection.clone()))
+            .with_max_staged_record_bytes(1024),
+        );
+
+        let prepared = ws.prepare(policy, true).await.unwrap();
+        let ok_path =
+            SyncPath::new("_lumen/records/chats/character/ok.lrec.zst".to_string()).unwrap();
+        let huge_path =
+            SyncPath::new("_lumen/records/chats/character/huge.lrec.zst".to_string()).unwrap();
+
+        // Exact limit succeeds.
+        let mut exact = Cursor::new(vec![b'A'; 1024]);
+        prepared
+            .write_file(&ok_path, &mut exact, 1000)
+            .await
+            .unwrap();
+
+        // Multi-megabyte stream is cut off immediately once cap + 1 is observed.
+        let emitted = Arc::new(AtomicU64::new(0));
+        let mut huge = CountingRepeatingReader {
+            remaining: 16 * 1024 * 1024,
+            emitted: Arc::clone(&emitted),
+        };
+        let err = prepared
+            .write_file(&huge_path, &mut huge, 2000)
+            .await
+            .expect_err("oversized stream must fail closed")
+            .into_error();
+        assert!(
+            matches!(err, SyncError::InvalidData(ref msg) if msg.contains("exceeds maximum allowed size")),
+            "expected InvalidData size error, got {err:?}"
+        );
+        assert!(
+            emitted.load(Ordering::Relaxed) <= 1025 + 4096,
+            "streaming copy must stop promptly instead of draining 16 MiB (read {} bytes)",
+            emitted.load(Ordering::Relaxed)
+        );
+
+        // Partial temp file for the rejected oversized stream must already be unlinked;
+        // only the valid 1024-byte staged file remains for commit.
+        let staging_parent = temp.path().join("_tauritavern").join(".staging");
+        let pull_dir = std::fs::read_dir(&staging_parent)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir())
+            .expect("active pull dir");
+        let remaining_files: Vec<_> = std::fs::read_dir(&pull_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(remaining_files.len(), 1, "{remaining_files:?}");
+
+        prepared.commit().await.unwrap();
+        assert_eq!(
+            projection.0.lock().unwrap().as_slice(),
+            &[(ok_path.as_str().to_string(), 1024)]
+        );
+        assert!(!staging_parent.exists());
     }
 }

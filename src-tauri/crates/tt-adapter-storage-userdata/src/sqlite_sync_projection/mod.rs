@@ -1,6 +1,8 @@
 mod agent;
 mod apply;
 mod characters;
+mod envelope;
+mod key_codec;
 mod meta_cache;
 mod project;
 mod targets;
@@ -14,21 +16,22 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::repositories::character_avatar_outbox::{
-    reconcile_pending_character_avatars_blocking, with_consistent_character_avatars_blocking,
-};
+use crate::repositories::character_avatar_outbox::reconcile_pending_character_avatars_blocking;
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_domain::errors::DomainError;
 use tt_ports::sync::{
     SyncPrimaryStorageProjection, SyncProjectedEntry, SyncProjectedFile, SyncProjectedMutation,
 };
 
-/// Projects dataset-selected records out of `SqliteLibrary` as canonical sync files
-/// and atomically applies incoming dataset-scoped mutations back into SQLite.
+#[allow(unused_imports)]
+pub use envelope::{MAX_RECORD_COMPRESSED_BYTES, MAX_RECORD_UNCOMPRESSED_BYTES};
+
+/// Native SQLite Record Pack sync layer (`LumenRecordSync`, exported as `SqliteSyncProjection`).
 ///
-/// Both LAN Sync and TT-Sync share this adapter via `TauriTavernSyncWorkspace`, ensuring
-/// selected datasets transfer cleanly while unselected datasets (such as `secrets.api_keys`)
-/// are never projected, transmitted, or overwritten.
+/// Projects dataset-selected records out of `SqliteLibrary` as Zstd-compressed binary LREC v1
+/// envelopes under `_lumen/records/...` and atomically applies incoming dataset-scoped mutations
+/// back into SQLite without touching unselected datasets (e.g. `secrets.api_keys`) or re-encoding
+/// static disk PNGs under `default-user/characters/`.
 pub struct SqliteSyncProjection {
     library: Arc<SqliteLibrary>,
     characters_dir: Option<PathBuf>,
@@ -38,6 +41,9 @@ pub struct SqliteSyncProjection {
     #[cfg(test)]
     handoff_hits: AtomicUsize,
 }
+
+#[allow(dead_code)]
+pub type LumenRecordSync = SqliteSyncProjection;
 
 impl SqliteSyncProjection {
     pub fn new(library: Arc<SqliteLibrary>) -> Self {
@@ -72,10 +78,18 @@ impl SqliteSyncProjection {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn encode_character_sync_path(avatar: &str) -> String {
+    key_codec::encode_record_path(targets::PREFIX_CHARACTERS, &[avatar])
+}
+
 impl SyncPrimaryStorageProjection for SqliteSyncProjection {
     fn owns_sync_path(&self, relative_path: &str) -> bool {
+        if targets::is_reserved_lumen_records_path(relative_path) {
+            return true;
+        }
         match targets::parse_sync_target(relative_path) {
-            Some(targets::SyncTarget::Character { .. }) => self.characters_dir.is_some(),
+            Some(targets::SyncTarget::CharacterAvatarPng { .. }) => self.characters_dir.is_some(),
             Some(_) => true,
             None => false,
         }
@@ -89,18 +103,11 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
         let _read_lease =
             (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
         let characters_dir = self.characters_dir.as_deref();
-        match characters_dir {
-            Some(dir) => {
-                with_consistent_character_avatars_blocking(&self.library, dir, None, || {
-                    self.library.with_read(|conn| {
-                        project::project_selected_conn(conn, characters_dir, include_path)
-                    })
-                })
-            }
-            None => self
-                .library
-                .with_read(|conn| project::project_selected_conn(conn, None, include_path)),
+        if let Some(dir) = characters_dir {
+            let _ = reconcile_pending_character_avatars_blocking(&self.library, dir, None)?;
         }
+        self.library
+            .with_read(|conn| project::project_selected_conn(conn, characters_dir, include_path))
     }
 
     fn scan_selected_metadata(
@@ -110,30 +117,19 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
     ) -> Result<Vec<SyncProjectedEntry>, DomainError> {
         let _read_lease =
             (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
+        // Drain pending local character avatar ops before sampling `mutation_epoch` so static
+        // disk PNGs under `default-user/characters/` are consistent before scanning and without
+        // invalidating cache backfill.
         let characters_dir = self.characters_dir.as_deref();
-        // Sample `expected_mutation_epoch` AFTER outbox reconciliation so draining pending
-        // avatar ops before `with_read` never causes the scan to abandon cache backfill.
-        let (
-            expected_mutation_epoch,
-            (entries, cache_updates, scan_stats, handoff_entries, handoff_bytes),
-        ) = match characters_dir {
-            Some(dir) => {
-                with_consistent_character_avatars_blocking(&self.library, dir, None, || {
-                    let epoch = self.library.mutation_epoch();
-                    let scan = self.library.with_read(|conn| {
-                        project::scan_selected_metadata_conn(conn, characters_dir, include_path)
-                    })?;
-                    Ok((epoch, scan))
-                })?
-            }
-            None => {
-                let epoch = self.library.mutation_epoch();
-                let scan = self.library.with_read(|conn| {
-                    project::scan_selected_metadata_conn(conn, None, include_path)
-                })?;
-                (epoch, scan)
-            }
-        };
+        if let Some(dir) = characters_dir {
+            let _ = reconcile_pending_character_avatars_blocking(&self.library, dir, None)?;
+        }
+        let expected_mutation_epoch = self.library.mutation_epoch();
+        let (entries, cache_updates, scan_stats, handoff_entries, handoff_bytes) =
+            self.library.with_read(|conn| {
+                project::scan_selected_metadata_conn(conn, characters_dir, include_path)
+            })?;
+
         #[cfg(test)]
         {
             *self
@@ -143,14 +139,12 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
         }
         #[cfg(not(test))]
         let _ = scan_stats;
+
         let post_epoch = meta_cache::persist_projection_cache_updates(
             &self.library,
             expected_mutation_epoch,
             &cache_updates,
         );
-        // Publish bounded scan-to-upload handoff bytes stamped with `post_epoch` (which accounts
-        // for our own cache backfill write incrementing `mutation_epoch` by 1) strictly when no
-        // external SQLite mutation occurred since the read snapshot started.
         {
             let mut guard = self
                 .session_handoff
@@ -176,39 +170,24 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
         let _read_lease =
             (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
         let target = targets::parse_sync_target(relative_path);
-        if let Some(targets::SyncTarget::Character { stem }) = target {
+        if target.is_none() && targets::is_reserved_lumen_records_path(relative_path) {
+            return Err(DomainError::InvalidData(format!(
+                "Invalid virtual record path: {relative_path}"
+            )));
+        }
+        if let Some(targets::SyncTarget::CharacterAvatarPng { file_name, .. }) = target {
             let Some(dir) = self.characters_dir.as_deref() else {
                 return Ok(None);
             };
-            return with_consistent_character_avatars_blocking(&self.library, dir, None, || {
-                // Fail-closed on symlinks/non-regular avatar paths identically to metadata scans.
-                let disk_sig = characters::disk_avatar_stat_fingerprint(dir, stem)?;
-                let current_epoch = self.library.mutation_epoch();
-                let cached = self
-                    .session_handoff
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take_if_valid(current_epoch, relative_path, Some(disk_sig.as_str()));
-                if let Some(entry) = cached {
-                    #[cfg(test)]
-                    self.handoff_hits.fetch_add(1, Ordering::AcqRel);
-                    return Ok(Some(SyncProjectedFile {
-                        relative_path: relative_path.to_owned(),
-                        bytes: entry.bytes,
-                        modified_ms: entry.modified_ms,
-                    }));
-                }
-                self.library.with_read(|conn| {
-                    project::read_projected_file_conn(conn, Some(dir), relative_path)
-                })
-            });
+            let _ = reconcile_pending_character_avatars_blocking(&self.library, dir, None)?;
+            return characters::read_character_avatar_png_file(Some(dir), &file_name);
         }
         let current_epoch = self.library.mutation_epoch();
         if let Some(entry) = self
             .session_handoff
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take_if_valid(current_epoch, relative_path, None)
+            .take_if_valid(current_epoch, relative_path)
         {
             #[cfg(test)]
             self.handoff_hits.fetch_add(1, Ordering::AcqRel);
@@ -218,8 +197,9 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                 modified_ms: entry.modified_ms,
             }));
         }
+        let characters_dir = self.characters_dir.as_deref();
         self.library.with_read(|conn| {
-            project::read_projected_file_conn(conn, self.characters_dir.as_deref(), relative_path)
+            project::read_projected_file_conn(conn, characters_dir, relative_path)
         })
     }
 
@@ -236,9 +216,38 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
 
         let ordered_indices = targets::coalesce_sync_mutations(mutations);
         let characters_dir = self.characters_dir.as_deref();
+
+        // Fail closed up front on any malformed `_lumen/records/` path or unconfigured PNG target.
+        for &idx in &ordered_indices {
+            let rel = mutations[idx].relative_path();
+            match targets::parse_sync_target(rel) {
+                None if targets::is_reserved_lumen_records_path(rel) => {
+                    return Err(DomainError::InvalidData(format!(
+                        "Invalid virtual record path: {rel}"
+                    )));
+                }
+                None => {
+                    return Err(DomainError::InvalidData(format!(
+                        "Unsupported SQLite sync mutation path: {rel}"
+                    )));
+                }
+                Some(targets::SyncTarget::CharacterAvatarPng { .. })
+                    if characters_dir.is_none() =>
+                {
+                    return Err(DomainError::InvalidData(format!(
+                        "Cannot apply character avatar PNG sync path {rel} without characters_dir"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+
         let apply_all = |tx: &tt_adapter_storage_core::sqlite::rusqlite::Transaction<'_>| {
+            let mut has_avatar_png_ops = false;
+
             for &idx in &ordered_indices {
-                match &mutations[idx] {
+                let mutation = &mutations[idx];
+                let queued_avatar_op = match mutation {
                     SyncProjectedMutation::Upsert {
                         relative_path,
                         bytes,
@@ -256,9 +265,6 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                         staged_reader,
                         modified_ms,
                     } => {
-                        // Read strictly ONE staged file at a time (preferring the workspace-bound
-                        // descriptor reader to avoid path-resolution TOCTOU) and drop its bytes at
-                        // the end of this arm, keeping commit peak RAM O(single largest file).
                         let bytes = match staged_reader {
                             Some(reader) => reader.read_bytes()?,
                             None => read_unbound_staged_file_safely(staged_path, relative_path)?,
@@ -269,23 +275,27 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                             relative_path,
                             &bytes,
                             *modified_ms as i64,
-                        )?;
+                        )?
                     }
                     SyncProjectedMutation::Delete { relative_path } => {
                         apply::apply_delete_in_tx(tx, characters_dir, relative_path)?
                     }
-                }
+                };
+                has_avatar_png_ops |= queued_avatar_op;
             }
-            Ok(())
+            Ok(has_avatar_png_ops)
         };
 
-        if ordered_indices.len() >= 4 {
-            self.library.with_bulk_tx(apply_all)?;
+        let has_avatar_png_ops = if ordered_indices.len() >= 4 {
+            self.library.with_bulk_tx(apply_all)?
         } else {
-            self.library.with_tx(apply_all)?;
-        }
-        if let Some(dir) = characters_dir {
-            reconcile_pending_character_avatars_blocking(&self.library, dir, None)?;
+            self.library.with_tx(apply_all)?
+        };
+
+        // Publish queued pure PNG avatar writes/deletes strictly AFTER the SQLite transaction
+        // commits, so any failed/corrupt LREC rolls back SQLite and leaves disk PNGs 100% untouched.
+        if has_avatar_png_ops && let Some(dir) = characters_dir {
+            let _ = reconcile_pending_character_avatars_blocking(&self.library, dir, None)?;
         }
 
         if let Err(error) = self.library.checkpoint_passive() {
@@ -313,6 +323,18 @@ fn read_unbound_staged_file_safely(
     staged_path: &std::path::Path,
     relative_path: &str,
 ) -> Result<Vec<u8>, DomainError> {
+    read_unbound_staged_file_safely_with_limit(
+        staged_path,
+        relative_path,
+        envelope::MAX_RECORD_COMPRESSED_BYTES as u64,
+    )
+}
+
+pub(super) fn read_unbound_staged_file_safely_with_limit(
+    staged_path: &std::path::Path,
+    relative_path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, DomainError> {
     use std::io::Read as _;
 
     let meta = std::fs::symlink_metadata(staged_path).map_err(|error| {
@@ -327,16 +349,21 @@ fn read_unbound_staged_file_safely(
             staged_path.display()
         )));
     }
+    if meta.len() > max_bytes {
+        return Err(DomainError::InvalidData(format!(
+            "Staged sync payload {} for {relative_path} size {} bytes exceeds maximum allowed size of {max_bytes} bytes",
+            staged_path.display(),
+            meta.len()
+        )));
+    }
     let mut open_opts = std::fs::OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        // O_NOFOLLOW blocks symlink traversal; O_NONBLOCK prevents opening a swapped FIFO from
-        // blocking indefinitely while holding SQLite write locks (P1-04).
         open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = open_opts.open(staged_path).map_err(|error| {
+    let file = open_opts.open(staged_path).map_err(|error| {
         #[cfg(unix)]
         if matches!(error.raw_os_error(), Some(libc::ELOOP) | Some(libc::EMLINK)) {
             return DomainError::InvalidData(format!(
@@ -361,6 +388,13 @@ fn read_unbound_staged_file_safely(
             staged_path.display()
         )));
     }
+    if opened_meta.len() > max_bytes {
+        return Err(DomainError::InvalidData(format!(
+            "Staged sync payload {} for {relative_path} size {} bytes exceeds maximum allowed size of {max_bytes} bytes",
+            staged_path.display(),
+            opened_meta.len()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -371,21 +405,20 @@ fn read_unbound_staged_file_safely(
             )));
         }
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|error| {
-        DomainError::InternalError(format!(
-            "Failed to read staged sync payload {} for {relative_path}: {error}",
+    let mut bytes = Vec::with_capacity(opened_meta.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to read staged sync payload {} for {relative_path}: {error}",
+                staged_path.display()
+            ))
+        })?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(DomainError::InvalidData(format!(
+            "Staged sync payload {} for {relative_path} exceeds maximum allowed size of {max_bytes} bytes",
             staged_path.display()
-        ))
-    })?;
+        )));
+    }
     Ok(bytes)
-}
-
-pub(super) fn validate_utf8_json(path: &str, bytes: &[u8]) -> Result<String, DomainError> {
-    let text = String::from_utf8(bytes.to_vec())
-        .map_err(|e| DomainError::InvalidData(format!("Sync payload {path} is not UTF-8: {e}")))?;
-    let _: serde::de::IgnoredAny = serde_json::from_str(&text).map_err(|e| {
-        DomainError::InvalidData(format!("Invalid JSON in sync payload {path}: {e}"))
-    })?;
-    Ok(text)
 }

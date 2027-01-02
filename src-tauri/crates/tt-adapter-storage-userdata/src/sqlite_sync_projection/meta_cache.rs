@@ -5,18 +5,7 @@ use tt_adapter_storage_core::sqlite::rusqlite::{Connection, params};
 use tt_adapter_storage_core::sqlite::{SqliteLibrary, exec, map_sqlite_error, now_epoch_ms};
 use tt_domain::errors::DomainError;
 
-pub(super) fn encode_lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 pub(super) const DOMAIN_WORLD_BOOK: &str = "world_book";
-pub(super) const DOMAIN_WORLD_L1: &str = "world_l1";
 pub(super) const DOMAIN_PRESET: &str = "preset";
 pub(super) const DOMAIN_CHAT_STATE: &str = "chat_state";
 pub(super) const DOMAIN_CHARACTER: &str = "character";
@@ -30,16 +19,14 @@ const MAX_SESSION_HANDOFF_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 pub(super) struct SessionHandoffEntry {
     pub(super) bytes: Vec<u8>,
     pub(super) modified_ms: u64,
-    pub(super) disk_sig: Option<String>,
 }
 
-/// Bounded one-shot scan-to-upload handoff buffer storing freshly-projected payloads
-/// computed on metadata cache misses during `scan_selected_metadata`, avoiding double
-/// projection when `read_projected_file` immediately uploads the modified file.
+/// Bounded one-shot scan-to-upload handoff buffer storing freshly-projected `.lrec.zst` payloads
+/// computed during `scan_selected_metadata`, avoiding double serialization/compression when
+/// `read_projected_file` immediately uploads the modified file.
 ///
 /// Safety guarantees:
 /// - Strictly gated by `mutation_epoch`: any SQLite write invalidates the entire buffer.
-/// - Characters additionally verify live `disk_sig` before serving.
 /// - Consumed via `remove()` on hit and cleared completely when the sync session finishes,
 ///   retaining 0 idle bytes between sync runs.
 #[derive(Default)]
@@ -65,20 +52,12 @@ impl SessionHandoffCache {
         &mut self,
         current_epoch: u64,
         relative_path: &str,
-        expected_disk_sig: Option<&str>,
     ) -> Option<SessionHandoffEntry> {
         if self.entries.is_empty() {
             return None;
         }
         if self.epoch != current_epoch {
             self.clear();
-            return None;
-        }
-        let matches_disk = self
-            .entries
-            .get(relative_path)
-            .is_some_and(|entry| entry.disk_sig.as_deref() == expected_disk_sig);
-        if !matches_disk {
             return None;
         }
         let entry = self.entries.remove(relative_path)?;
@@ -121,7 +100,7 @@ pub(super) struct ProjectionScanStats {
 ///
 /// Safety guarantees:
 /// - **Zero-drift correctness**: SQLite triggers purge rows on any table mutation, AND every
-///   lookup requires an exact match against the live metadata/stat `source_fingerprint`.
+///   lookup requires an exact match against the live metadata `source_fingerprint`.
 /// - **Zero write lock during read scan**: Misses are buffered in `pending_updates` and
 ///   persisted best-effort AFTER `with_read` releases its read connection.
 pub(super) struct ProjectionScanCache {
@@ -214,8 +193,7 @@ impl ProjectionScanCache {
 
     /// Records a computed payload both in persistent `sync_projection_meta_cache` AND (when
     /// within bounded budget) in the one-shot scan-to-upload handoff map so the immediately
-    /// following `read_projected_file` avoids re-serializing the freshly-changed file.
-    #[allow(clippy::too_many_arguments)]
+    /// following `read_projected_file` avoids re-serializing/re-compressing the record.
     pub(super) fn record_computed_with_handoff(
         &mut self,
         relative_path: String,
@@ -224,7 +202,6 @@ impl ProjectionScanCache {
         source_fingerprint: String,
         bytes: Vec<u8>,
         modified_ms: u64,
-        disk_sig: Option<String>,
     ) {
         self.record_computed(
             relative_path.clone(),
@@ -233,59 +210,25 @@ impl ProjectionScanCache {
             source_fingerprint,
             &bytes,
         );
+        self.record_handoff_only(relative_path, bytes, modified_ms);
+    }
+
+    /// Stores a freshly computed `.lrec.zst` payload strictly in the transient scan-to-upload
+    /// handoff buffer (for domains without persistent `sync_projection_meta_cache` triggers).
+    pub(super) fn record_handoff_only(
+        &mut self,
+        relative_path: String,
+        bytes: Vec<u8>,
+        modified_ms: u64,
+    ) {
         let len = bytes.len();
         if len <= MAX_SESSION_HANDOFF_ENTRY_BYTES
             && self.handoff_bytes.saturating_add(len) <= MAX_SESSION_HANDOFF_TOTAL_BYTES
         {
             self.handoff_bytes += len;
-            self.handoff_entries.insert(
-                relative_path,
-                SessionHandoffEntry {
-                    bytes,
-                    modified_ms,
-                    disk_sig,
-                },
-            );
+            self.handoff_entries
+                .insert(relative_path, SessionHandoffEntry { bytes, modified_ms });
         }
-    }
-
-    /// Records a size-only metadata computation (e.g. `chats`, computed directly in SQL via
-    /// `SUM(LENGTH(...))` without materializing full JSONL bytes).
-    pub(super) fn record_computed_size_only(
-        &mut self,
-        relative_path: String,
-        domain: &'static str,
-        scope_key: String,
-        source_fingerprint: String,
-        projected_size: u64,
-    ) {
-        self.pending_updates.push(ProjectionCacheUpdate {
-            relative_path,
-            domain,
-            scope_key,
-            source_fingerprint,
-            projected_size,
-            projected_sha256: String::new(),
-            is_omitted: false,
-        });
-    }
-
-    pub(super) fn record_omitted(
-        &mut self,
-        relative_path: String,
-        domain: &'static str,
-        scope_key: String,
-        source_fingerprint: String,
-    ) {
-        self.pending_updates.push(ProjectionCacheUpdate {
-            relative_path,
-            domain,
-            scope_key,
-            source_fingerprint,
-            projected_size: 0,
-            projected_sha256: String::new(),
-            is_omitted: true,
-        });
     }
 
     pub(super) fn into_parts(
@@ -310,16 +253,6 @@ impl ProjectionScanCache {
 
 /// Best-effort persistence of freshly computed projection metadata back to SQLite after the
 /// read-only scan snapshot has closed.
-///
-/// Serialized under the writer lock with a `mutation_epoch` check: if any write transaction or
-/// database reopen occurred since the read snapshot began, backfill is skipped cleanly so a
-/// concurrent write + trigger invalidation can never be overwritten with stale cache rows.
-/// Never fails a read-only sync scan if the database is quarantined or temporarily busy.
-///
-/// Returns `Some(post_epoch)` when the snapshot remained clean through persistence (yielding
-/// `expected_mutation_epoch` when `updates` is empty, or `expected_mutation_epoch + 1` after
-/// the backfill write transaction increments `mutation_epoch`), or `None` when concurrent
-/// mutations or write errors invalidated the snapshot.
 pub(super) fn persist_projection_cache_updates(
     library: &SqliteLibrary,
     expected_mutation_epoch: u64,

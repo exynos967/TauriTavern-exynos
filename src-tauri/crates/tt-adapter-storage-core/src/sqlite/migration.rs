@@ -1389,11 +1389,16 @@ pub fn migrate_core_flat_data_in_tx_with_options(
                 None
             };
             let mtime_ms = file_mtime_ms(&file_path);
+            let headers_updated_at_ms = if super::schema::mcp_raw_json_has_non_empty_headers(&raw) {
+                mtime_ms
+            } else {
+                0
+            };
             exec(
                 tx,
-                "INSERT OR REPLACE INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![stem, raw, catalog_json, mtime_ms],
+                "INSERT OR REPLACE INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms, headers_updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![stem, raw, catalog_json, mtime_ms, headers_updated_at_ms],
                 "Failed to insert mcp_server",
             )?;
             record_migrated_file_bytes(

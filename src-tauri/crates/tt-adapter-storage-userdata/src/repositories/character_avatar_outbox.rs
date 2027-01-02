@@ -495,6 +495,7 @@ pub(crate) fn publish_avatar_write_blocking(
         pure_bytes,
         staged_tmp,
         variants,
+        None,
     )
 }
 
@@ -1392,12 +1393,94 @@ fn publish_migration_strip_blocking(
     }
 }
 
+fn apply_file_modified_ms(
+    file: &std::fs::File,
+    path: &Path,
+    modified_ms: i64,
+) -> Result<(), DomainError> {
+    if modified_ms <= 0 {
+        return Ok(());
+    }
+    let target_time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(modified_ms as u64);
+    file.set_modified(target_time).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to set modified time ({modified_ms} ms) on {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn set_file_modified_ms_blocking(path: &Path, modified_ms: i64) -> Result<(), DomainError> {
+    if modified_ms <= 0 {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to open staged avatar {} to set modified time: {error}",
+                path.display()
+            ))
+        })?;
+    apply_file_modified_ms(&file, path, modified_ms)
+}
+
+fn persist_bytes_with_mtime_blocking(
+    target_path: &Path,
+    bytes: &[u8],
+    modified_ms: Option<i64>,
+) -> Result<(), DomainError> {
+    let Some(ms) = modified_ms.filter(|&ms| ms > 0) else {
+        return persist_bytes_file_blocking(target_path, bytes);
+    };
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            DomainError::InternalError(format!("Failed to create {}: {error}", parent.display()))
+        })?;
+    }
+    let temp_path = unique_temp_path(target_path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to create staged avatar {}: {error}",
+                temp_path.display()
+            ))
+        })?;
+    let result = (|| -> Result<(), DomainError> {
+        file.write_all(bytes).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to write staged avatar {}: {error}",
+                temp_path.display()
+            ))
+        })?;
+        apply_file_modified_ms(&file, &temp_path, ms)?;
+        file.sync_all().map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to sync staged avatar {} for {}: {error}",
+                temp_path.display(),
+                target_path.display()
+            ))
+        })?;
+        drop(file);
+        replace_file_blocking(&temp_path, target_path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
 fn publish_avatar_write_with_variants_blocking(
     characters_dir: &Path,
     canonical_avatar: &str,
     pure_bytes: &[u8],
     staged_tmp: Option<&Path>,
     extension_variants: Vec<PathBuf>,
+    modified_ms: Option<i64>,
 ) -> Result<(), DomainError> {
     let target_path = characters_dir.join(canonical_avatar);
 
@@ -1448,8 +1531,14 @@ fn publish_avatar_write_with_variants_blocking(
     }
 
     let write_res = match staged_tmp {
-        Some(tmp_path) => replace_file_blocking(tmp_path, &target_path),
-        None => persist_bytes_file_blocking(&target_path, pure_bytes),
+        Some(tmp_path) => {
+            let mtime_res = match modified_ms.filter(|&ms| ms > 0) {
+                Some(ms) => set_file_modified_ms_blocking(tmp_path, ms),
+                None => Ok(()),
+            };
+            mtime_res.and_then(|()| replace_file_blocking(tmp_path, &target_path))
+        }
+        None => persist_bytes_with_mtime_blocking(&target_path, pure_bytes, modified_ms),
     };
 
     match write_res {
@@ -1528,6 +1617,7 @@ struct PendingAvatarOpRow {
     op_kind: String,
     avatar_bytes: Option<Vec<u8>>,
     expected_source_sha256: Option<String>,
+    created_at_ms: i64,
 }
 
 /// Version-bound staged temporary file created before the SQLite transaction commit so a
@@ -1580,7 +1670,7 @@ fn reconcile_pending_character_avatars_locked(
         let next_op: Option<PendingAvatarOpRow> = library.with_read(|conn| {
             query_optional(
                 conn,
-                "SELECT avatar, op_seq, op_kind, avatar_bytes, expected_source_sha256
+                "SELECT avatar, op_seq, op_kind, avatar_bytes, expected_source_sha256, created_at_ms
                  FROM pending_character_avatar_ops
                  ORDER BY op_seq ASC, avatar ASC
                  LIMIT 1",
@@ -1592,6 +1682,7 @@ fn reconcile_pending_character_avatars_locked(
                         op_kind: r.get(2)?,
                         avatar_bytes: r.get(3)?,
                         expected_source_sha256: r.get(4)?,
+                        created_at_ms: r.get(5)?,
                     })
                 },
                 "Fetch next pending character avatar op",
@@ -1662,6 +1753,7 @@ fn reconcile_pending_character_avatars_locked(
                         bytes,
                         matched_staged_tmp,
                         variants,
+                        Some(op.created_at_ms).filter(|&ms| ms > 0),
                     )
                     .map(|()| None)
                 }
@@ -2483,6 +2575,10 @@ mod tests {
         assert_eq!(listed[0].0, "角色");
 
         // Sync target ownership & path parsing also handle Unicode inputs with zero panics.
+        // Top-level character avatar PNGs under `default-user/characters/` ARE owned (when
+        // `characters_dir` is configured) for transactional pure-PNG outbox commit, while
+        // sprite subdirectories like `角色/happy.png` are NOT owned. Malformed `_lumen/records/`
+        // paths ARE owned fail-closed so they can never fall back to plain disk writes.
         let proj =
             crate::SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir);
         assert!(!proj.owns_sync_path("default-user/characters/角色"));
@@ -2492,6 +2588,16 @@ mod tests {
         assert!(proj.owns_sync_path("default-user/characters/角色.PNG"));
         assert!(proj.owns_sync_path("default-user/characters/角色.Png"));
         assert!(proj.owns_sync_path("default-user/characters/角色.png"));
+        assert!(proj.owns_sync_path("_lumen/records/characters/角色.png"));
+        assert!(matches!(
+            proj.read_projected_file("_lumen/records/characters/角色.png", true),
+            Err(DomainError::InvalidData(_))
+        ));
+        assert!(
+            proj.owns_sync_path(&crate::sqlite_sync_projection::encode_character_sync_path(
+                "角色.png"
+            ))
+        );
     }
 
     #[test]
@@ -2548,7 +2654,7 @@ mod tests {
                 let mut stmt = conn
                     .prepare(
                         "EXPLAIN QUERY PLAN
-                         SELECT avatar, op_seq, op_kind, avatar_bytes, expected_source_sha256
+                         SELECT avatar, op_seq, op_kind, avatar_bytes, expected_source_sha256, created_at_ms
                          FROM pending_character_avatar_ops
                          ORDER BY op_seq ASC, avatar ASC
                          LIMIT 1",
@@ -3005,5 +3111,77 @@ mod tests {
                 assert!(!claims_dir.exists());
             }
         }
+    }
+
+    #[test]
+    fn outbox_publish_and_crash_recovery_preserve_created_at_ms_mtime() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+
+        // 1. Staged publish path preserves exact `created_at_ms`
+        let staged_mtime_ms: i64 = 1_600_111_222_333;
+        let png_staged = make_png(8, 8, 17);
+        let op_seq = lib
+            .with_tx(|tx| {
+                enqueue_pending_avatar_write_in_tx(
+                    tx,
+                    "StagedHero.png",
+                    &png_staged,
+                    staged_mtime_ms,
+                )
+            })
+            .unwrap();
+        let staged_path =
+            stage_avatar_temp_file_blocking(&chars_dir, "StagedHero.png", &png_staged).unwrap();
+        let staged = StagedAvatarFile {
+            avatar: "StagedHero.png".to_owned(),
+            op_seq,
+            path: staged_path,
+        };
+        let published =
+            reconcile_pending_character_avatars_blocking(&lib, &chars_dir, Some(&staged))
+                .expect("staged publish succeeds");
+        assert_eq!(published, 1);
+        let staged_disk_mtime = std::fs::metadata(chars_dir.join("StagedHero.png"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert_eq!(
+            staged_disk_mtime, staged_mtime_ms,
+            "staged outbox publish MUST preserve exact created_at_ms as disk mtime"
+        );
+
+        // 2. Unstaged crash-recovery replay path preserves exact `created_at_ms`
+        let replay_mtime_ms: i64 = 1_600_444_555_666;
+        let png_replay = make_png(8, 8, 29);
+        lib.with_tx(|tx| {
+            let _ = enqueue_pending_avatar_write_in_tx(
+                tx,
+                "ReplayHero.png",
+                &png_replay,
+                replay_mtime_ms,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let replayed = reconcile_pending_character_avatars_blocking(&lib, &chars_dir, None)
+            .expect("crash-recovery replay succeeds");
+        assert_eq!(replayed, 1);
+        let replay_disk_mtime = std::fs::metadata(chars_dir.join("ReplayHero.png"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert_eq!(
+            replay_disk_mtime, replay_mtime_ms,
+            "crash-recovery outbox replay MUST preserve exact created_at_ms as disk mtime"
+        );
     }
 }

@@ -8,7 +8,7 @@ use tauri::{State, WebviewWindow};
 use ttsync_contract::dataset::DATASET_POLICY_VERSION;
 use ttsync_contract::sync::{OverwritePolicy, SyncMode};
 use ttsync_core::dataset::{
-    supported_dataset_ids, supported_profile_ids, tauri_tavern_default_selection,
+    lumen_tavern_default_selection, supported_dataset_ids, supported_profile_ids,
 };
 
 use crate::app::AppState;
@@ -184,7 +184,7 @@ pub async fn sync_handle(
                 policy_version: DATASET_POLICY_VERSION,
                 supported_dataset_ids: supported_dataset_ids(),
                 supported_profile_ids: supported_profile_ids(),
-                default_dataset_ids: tauri_tavern_default_selection().dataset_ids,
+                default_dataset_ids: lumen_tavern_default_selection().dataset_ids,
             })
         }
         SyncRequest::LanGetStatus => {
@@ -358,7 +358,7 @@ pub async fn sync_handle(
         SyncRequest::TtListServers => {
             run_json_command(
                 "sync_handle:tt_list_servers",
-                "Failed to list TT-Sync servers",
+                "Failed to list LT-Sync servers",
                 services.sync.tt_sync_service.list_servers(),
             )
             .await
@@ -366,7 +366,7 @@ pub async fn sync_handle(
         SyncRequest::TtRemoveServer { server_device_id } => {
             run_json_command(
                 "sync_handle:tt_remove_server",
-                "Failed to remove TT-Sync server",
+                "Failed to remove LT-Sync server",
                 services
                     .sync
                     .tt_sync_service
@@ -381,7 +381,7 @@ pub async fn sync_handle(
         } => {
             run_json_command(
                 "sync_handle:tt_pull",
-                "Failed to run TT-Sync pull",
+                "Failed to run LT-Sync pull",
                 services
                     .sync
                     .tt_sync_service
@@ -396,7 +396,7 @@ pub async fn sync_handle(
         } => {
             run_json_command(
                 "sync_handle:tt_push",
-                "Failed to run TT-Sync push",
+                "Failed to run LT-Sync push",
                 services
                     .sync
                     .tt_sync_service
@@ -505,7 +505,7 @@ pub async fn sync_pairing_handle(
             let service = &app_state.services.sync.tt_sync_service;
             let target = service
                 .resolve_pairing(&pair_uri)
-                .map_err(map_command_error("Failed to pair TT-Sync server"))?;
+                .map_err(map_command_error("Failed to pair LT-Sync server"))?;
             ensure_pairing_consent(
                 &window,
                 &locale,
@@ -517,7 +517,7 @@ pub async fn sync_pairing_handle(
             let paired = service
                 .pair(target)
                 .await
-                .map_err(map_command_error("Failed to pair TT-Sync server"))?;
+                .map_err(map_command_error("Failed to pair LT-Sync server"))?;
             to_json_value(paired)
         }
     }

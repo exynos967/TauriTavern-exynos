@@ -18,6 +18,7 @@ tokio = { version = "1", default-features = false, features = ["fs", "io-util", 
 tracing = "0.1"
 uuid = { workspace = true }
 zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zstd = { workspace = true }
 tt-adapter-storage-core = { path = "../tt-adapter-storage-core" }
 tt-contracts = { path = "../tt-contracts" }
 tt-domain = { path = "../tt-domain" }

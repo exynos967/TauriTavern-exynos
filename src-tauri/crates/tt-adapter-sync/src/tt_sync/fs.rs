@@ -45,6 +45,9 @@ fn scan_manifest_sync_with_skip(
     let mut entries = Vec::new();
 
     for directory in policy.scan_roots() {
+        if is_lumen_virtual_record_path(directory) {
+            continue;
+        }
         let root = sync_root.join(directory);
         if !root.exists() {
             continue;
@@ -60,7 +63,10 @@ fn scan_manifest_sync_with_skip(
     }
 
     for file in policy.files() {
-        if !policy.contains_path(file) || skip_file.is_some_and(|skip| skip(file)) {
+        if is_lumen_virtual_record_path(file)
+            || !policy.contains_path(file)
+            || skip_file.is_some_and(|skip| skip(file))
+        {
             continue;
         }
 
@@ -127,7 +133,7 @@ fn scan_dir_recursive(
         let relative = normalize_relative_path(relative)?;
 
         if is_tauritavern_runtime_cache(&relative)
-            || is_retired_sync_path(&relative)
+            || is_lumen_virtual_record_path(&relative)
             || ttsync_core::dataset::is_excluded(&relative)
         {
             continue;
@@ -153,12 +159,10 @@ fn scan_dir_recursive(
     Ok(())
 }
 
-/// Virtual paths retired alongside Native TavernHelper that older peers/servers may still carry
-/// in `extensions.store` manifests. Ignored during scan and drained on pull so they never turn
-/// into loose flat files on disk.
-pub(crate) fn is_retired_sync_path(relative: &str) -> bool {
-    relative == "_tauritavern/extension-store/.tauritavern/scripts"
-        || relative.starts_with("_tauritavern/extension-store/.tauritavern/scripts/")
+/// Virtual LT-Sync Policy v2 SQLite record tree (`_lumen/...`). Never scanned from local disk
+/// even if stale files exist, because records are projected exclusively from SQLite.
+pub(crate) fn is_lumen_virtual_record_path(relative: &str) -> bool {
+    relative == "_lumen" || relative.starts_with("_lumen/")
 }
 
 fn is_tauritavern_runtime_cache(relative: &str) -> bool {
@@ -235,9 +239,9 @@ mod tests {
     #[test]
     fn session_profile_index_history_and_workspace_remain_local_in_all_sync_presets() {
         let temp = tempfile::tempdir().expect("create temp dir");
-        let chat_index = "_tauritavern/agent-workspaces/index/runs/chat-run.json";
+        let chat_output = "_tauritavern/agent-workspaces/chats/ws/runs/chat-run/output/main.md";
         for relative in [
-            chat_index,
+            chat_output,
             "_tauritavern/agent-workspaces/index/session-runs/session-run.json",
             "_tauritavern/agent-workspaces/sessions/profile.json",
             "_tauritavern/agent-workspaces/sessions/session/session.json",
@@ -250,41 +254,54 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"{}").unwrap();
         }
-        for selection in [
-            ttsync_core::dataset::tauri_tavern_default_selection(),
-            ttsync_core::dataset::tauri_tavern_full_selection(),
-        ] {
-            let policy = ResolvedDatasetPolicy::from_selection(&selection).unwrap();
-            let manifest = scan_manifest_sync(temp.path(), &policy).unwrap();
-            let paths: Vec<_> = manifest
+        let default_policy = ResolvedDatasetPolicy::from_selection(
+            &ttsync_core::dataset::lumen_tavern_default_selection(),
+        )
+        .unwrap();
+        assert!(
+            scan_manifest_sync(temp.path(), &default_policy)
+                .unwrap()
                 .entries
-                .iter()
-                .map(|entry| entry.path.as_str())
-                .collect();
-            assert_eq!(paths, [chat_index]);
-        }
+                .is_empty(),
+            "session artifacts and workspace outputs must not be in default selection"
+        );
+
+        let full_policy = ResolvedDatasetPolicy::from_selection(
+            &ttsync_core::dataset::lumen_tavern_full_selection(),
+        )
+        .unwrap();
+        let manifest = scan_manifest_sync(temp.path(), &full_policy).unwrap();
+        let paths: Vec<_> = manifest
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(paths, [chat_output]);
     }
 
     #[test]
-    fn sync_policy_excludes_chat_backup_staging_files() {
-        let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
+    fn sync_policy_covers_policy_v2_record_packs_and_excludes_staging() {
+        let backups_policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
             DATASET_POLICY_VERSION,
             vec!["backups".to_string()],
         ))
         .expect("resolve backups dataset");
 
-        assert!(policy.contains_path("default-user/backups/chat_alice_20260714-010203.jsonl"));
-        assert!(policy.contains_path("default-user/backups/chat_alice_20260714-010203.jsonl.zst"));
-        assert!(!policy.contains_path(
-            "default-user/backups/.tmp-chat-backup-00000000000000000000000000000000"
+        assert!(backups_policy.contains_path("_lumen/records/chat_backups/b1.lrec.zst"));
+        assert!(backups_policy.contains_path("_lumen/records/settings_snapshots/s1.lrec.zst"));
+        assert!(!backups_policy.contains_path(
+            "_lumen/records/chat_backups/.tmp-chat-backup-00000000000000000000000000000000"
         ));
         assert!(ttsync_core::dataset::is_excluded(
             "default-user/.staging/chat-commits/session.partial"
         ));
+        assert!(ttsync_core::dataset::is_excluded(
+            "default-user/characters/Alice.png.ltsync.tmp"
+        ));
     }
 
     #[test]
-    fn scan_manifest_excludes_all_sync_state_files() {
+    fn scan_manifest_excludes_sync_state_and_lumen_virtual_record_files() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let lan_sync_dir = temp
             .path()
@@ -293,177 +310,36 @@ mod tests {
             .join("lan-sync");
         let user_cache_dir = temp.path().join("default-user").join("user").join("cache");
 
-        std::fs::create_dir_all(temp.path().join("default-user").join("chats"))
-            .expect("create chats directory");
-        let chat_commit_staging = temp
-            .path()
-            .join("default-user")
-            .join(".staging")
-            .join("chat-commits");
-        std::fs::create_dir_all(&chat_commit_staging)
-            .expect("create chat commit staging directory");
-        std::fs::create_dir_all(lan_sync_dir.join("v2")).expect("create lan sync state directory");
-        std::fs::create_dir_all(lan_sync_dir.join("tt-sync-v2"))
-            .expect("create tt sync state directory");
-        std::fs::create_dir_all(&user_cache_dir).expect("create user cache directory");
+        for relative in [
+            "default-user/characters/Alice.png",
+            "default-user/user/files/note.txt",
+            "default-user/image-metadata.json",
+            "default-user/.staging/chat-commits/session.partial",
+            "default-user/user/lan-sync/server-settings.json",
+            "default-user/user/lan-sync/sync-preferences.json",
+            "default-user/user/lan-sync/v2/identity.json",
+            "default-user/user/lan-sync/v2/peers.json",
+            "default-user/user/lan-sync/tt-sync-v2/identity.json",
+            "default-user/user/lan-sync/tt-sync-v2/paired-servers.json",
+            "default-user/user/cache/runtime-state.json",
+            "_lumen/records/settings/core.lrec.zst",
+            "_lumen/records/chats/character/alice__c1.lrec.zst",
+            "_lumen/records/mcp/prod.lrec.zst",
+            "_lumen/records/world_compiler_ir/book.lrec.zst",
+            "_tauritavern/prompt-cache/cache.json",
+            "_tauritavern/library.db",
+            "_tauritavern/skills/installed/demo/SKILL.md",
+            "_tauritavern/extension-store/demo-ext/kv.json",
+            "_tauritavern/agent-workspaces/chats/workspace/runs/run-done/model-responses/round-001.json",
+        ] {
+            let full = temp.path().join(relative);
+            std::fs::create_dir_all(full.parent().unwrap()).expect("create parent");
+            std::fs::write(&full, b"payload").expect("write fixture");
+        }
+        assert!(lan_sync_dir.is_dir());
+        assert!(user_cache_dir.is_dir());
 
-        std::fs::write(
-            temp.path()
-                .join("default-user")
-                .join("chats")
-                .join("chat.jsonl"),
-            b"chat",
-        )
-        .expect("write included file");
-        std::fs::write(chat_commit_staging.join("session.partial"), b"partial")
-            .expect("write excluded chat commit stage");
-        std::fs::write(lan_sync_dir.join("server-settings.json"), b"{}")
-            .expect("write excluded server settings");
-        std::fs::write(lan_sync_dir.join("sync-preferences.json"), b"{}")
-            .expect("write excluded sync preferences");
-        std::fs::write(lan_sync_dir.join("v2").join("identity.json"), b"{}")
-            .expect("write excluded lan identity");
-        std::fs::write(lan_sync_dir.join("v2").join("peers.json"), b"[]")
-            .expect("write excluded lan peers");
-        std::fs::write(lan_sync_dir.join("tt-sync-v2").join("identity.json"), b"{}")
-            .expect("write excluded tt sync identity");
-        std::fs::write(
-            lan_sync_dir.join("tt-sync-v2").join("paired-servers.json"),
-            b"[]",
-        )
-        .expect("write excluded paired servers");
-        std::fs::write(user_cache_dir.join("runtime-state.json"), b"{}")
-            .expect("write excluded runtime cache state");
-
-        std::fs::create_dir_all(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-profiles")
-                .join("profiles"),
-        )
-        .expect("create agent profile directory");
-        std::fs::create_dir_all(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-workspaces")
-                .join("chats")
-                .join("workspace")
-                .join("persistent-states")
-                .join("run-1"),
-        )
-        .expect("create agent persistent state directory");
-        std::fs::create_dir_all(temp.path().join("_tauritavern").join("prompt-cache"))
-            .expect("create prompt cache directory");
-        std::fs::create_dir_all(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-workspaces")
-                .join("chats")
-                .join("workspace")
-                .join("runs")
-                .join("run-done")
-                .join("input"),
-        )
-        .expect("create terminal run input directory");
-        std::fs::create_dir_all(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-workspaces")
-                .join("chats")
-                .join("workspace")
-                .join("runs")
-                .join("run-done")
-                .join("model-responses"),
-        )
-        .expect("create terminal run model responses directory");
-        std::fs::create_dir_all(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-workspaces")
-                .join("index")
-                .join("runs"),
-        )
-        .expect("create run index directory");
-
-        std::fs::write(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-profiles")
-                .join("profiles")
-                .join("writer.json"),
-            b"{}",
-        )
-        .expect("write agent profile");
-        std::fs::write(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-workspaces")
-                .join("chats")
-                .join("workspace")
-                .join("persistent-states")
-                .join("run-1")
-                .join("manifest.json"),
-            b"{}",
-        )
-        .expect("write agent persistent state");
-        std::fs::write(
-            temp.path()
-                .join("_tauritavern")
-                .join("prompt-cache")
-                .join("cache.json"),
-            b"{}",
-        )
-        .expect("write prompt cache");
-        std::fs::write(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-workspaces")
-                .join("chats")
-                .join("workspace")
-                .join("runs")
-                .join("run-done")
-                .join("events.jsonl"),
-            b"{}\n",
-        )
-        .expect("write terminal event");
-        std::fs::write(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-workspaces")
-                .join("chats")
-                .join("workspace")
-                .join("runs")
-                .join("run-done")
-                .join("input")
-                .join("prompt_snapshot.json"),
-            b"{}",
-        )
-        .expect("write terminal run input");
-        std::fs::write(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-workspaces")
-                .join("chats")
-                .join("workspace")
-                .join("runs")
-                .join("run-done")
-                .join("model-responses")
-                .join("round-001.json"),
-            b"{}",
-        )
-        .expect("write terminal run model response");
-        std::fs::write(
-            temp.path()
-                .join("_tauritavern")
-                .join("agent-workspaces")
-                .join("index")
-                .join("runs")
-                .join("run-done.json"),
-            br#"{"status":"completed"}"#,
-        )
-        .expect("write terminal run index");
-
-        let policy = ResolvedDatasetPolicy::tauri_tavern_default();
+        let policy = ResolvedDatasetPolicy::lumen_tavern_default();
         let manifest = scan_manifest_sync(temp.path(), &policy).expect("scan manifest");
         let paths = manifest
             .entries
@@ -471,11 +347,20 @@ mod tests {
             .map(|entry| entry.path.to_string())
             .collect::<Vec<_>>();
 
-        assert!(
-            paths.contains(&"default-user/chats/chat.jsonl".to_string()),
-            "included file must appear in manifest"
-        );
-        for state_path in [
+        for included in [
+            "default-user/characters/Alice.png",
+            "default-user/user/files/note.txt",
+            "default-user/image-metadata.json",
+            "_tauritavern/skills/installed/demo/SKILL.md",
+            "_tauritavern/extension-store/demo-ext/kv.json",
+        ] {
+            assert!(
+                paths.contains(&included.to_string()),
+                "static Policy v2 disk file {included} must appear in manifest; got {paths:?}"
+            );
+        }
+
+        for excluded in [
             "default-user/user/lan-sync/server-settings.json",
             "default-user/user/lan-sync/sync-preferences.json",
             "default-user/user/lan-sync/v2/identity.json",
@@ -484,56 +369,23 @@ mod tests {
             "default-user/user/lan-sync/tt-sync-v2/paired-servers.json",
             "default-user/user/cache/runtime-state.json",
             "default-user/.staging/chat-commits/session.partial",
+            "_lumen/records/settings/core.lrec.zst",
+            "_lumen/records/chats/character/alice__c1.lrec.zst",
+            "_lumen/records/mcp/prod.lrec.zst",
+            "_lumen/records/world_compiler_ir/book.lrec.zst",
+            "_tauritavern/prompt-cache/cache.json",
+            "_tauritavern/library.db",
+            "_tauritavern/agent-workspaces/chats/workspace/runs/run-done/model-responses/round-001.json",
         ] {
             assert!(
-                !paths.contains(&state_path.to_string()),
-                "{state_path} must never be part of the manifest"
+                !paths.contains(&excluded.to_string()),
+                "{excluded} must never be scanned from local disk"
             );
         }
-        assert!(
-            paths.contains(&"_tauritavern/agent-profiles/profiles/writer.json".to_string()),
-            "agent profiles are part of the TauriTavern default dataset"
-        );
-        assert!(
-            paths.contains(
-                &"_tauritavern/agent-workspaces/chats/workspace/persistent-states/run-1/manifest.json"
-                    .to_string()
-            ),
-            "agent persistent state is part of the TauriTavern default dataset"
-        );
-        assert!(
-            !paths.contains(&"_tauritavern/prompt-cache/cache.json".to_string()),
-            "prompt cache is local runtime state"
-        );
-        assert!(paths.contains(
-            &"_tauritavern/agent-workspaces/chats/workspace/runs/run-done/events.jsonl".to_string()
-        ));
-        assert!(
-            !paths.contains(
-                &"_tauritavern/agent-workspaces/chats/workspace/runs/run-done/input/prompt_snapshot.json"
-                    .to_string()
-            ),
-            "default Agent continuity sync must not include run input context"
-        );
-        assert!(
-            !paths.contains(
-                &"_tauritavern/agent-workspaces/chats/workspace/runs/run-done/model-responses/round-001.json"
-                    .to_string()
-            ),
-            "default Agent continuity sync must not include model responses"
-        );
-        assert!(
-            paths.contains(&"_tauritavern/agent-workspaces/index/runs/run-done.json".to_string())
-        );
-        assert!(
-            policy.contains_path(
-                "_tauritavern/agent-workspaces/chats/workspace/persistent-states/state-1/state.json"
-            ),
-            "chat state versions must be covered by default agent.persistent_state policy"
-        );
-        assert!(
-            policy.contains_path("default-user/worlds/.tauritavern/lore.l1.json"),
-            "world info L1 overlay sidecar must be covered by default world.info policy"
-        );
+
+        assert!(policy.contains_path("_lumen/records/world_books/lore.lrec.zst"));
+        assert!(policy.contains_path("_lumen/records/world_compiler_ir/lore.lrec.zst"));
+        assert!(policy.contains_path("_lumen/records/mcp/prod.lrec.zst"));
+        assert!(policy.contains_path("_lumen/records/agent_persistent_states/state-1.lrec.zst"));
     }
 }

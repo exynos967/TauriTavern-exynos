@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
-use ttsync_core::dataset::tauri_tavern_default_selection;
+use ttsync_core::dataset::lumen_tavern_default_selection;
 
 use crate::json_file::{read_json_file, write_json_file};
 use tt_contracts::sync_automation::{ScheduledSyncRule, SyncAutomationConfig};
@@ -64,7 +64,7 @@ struct LegacySyncAutomationConfig {
     target: Option<tt_contracts::sync_automation::SyncAutomationTarget>,
     #[serde(default, alias = "syncMode")]
     sync_mode: ttsync_contract::sync::SyncMode,
-    #[serde(default = "tauri_tavern_default_selection")]
+    #[serde(default = "lumen_tavern_default_selection")]
     selection: ttsync_contract::dataset::DatasetSelection,
 }
 
@@ -120,7 +120,7 @@ fn default_scheduled_sync_rule() -> ScheduledSyncRule {
         interval_minutes: legacy_default_interval_minutes(),
         target: None,
         sync_mode: ttsync_contract::sync::SyncMode::Incremental,
-        selection: tauri_tavern_default_selection(),
+        selection: lumen_tavern_default_selection(),
         require_bundle_zstd: true,
     }
 }
@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(loaded.rule.interval_minutes, 15);
         assert_eq!(
             loaded.rule.selection,
-            ttsync_core::dataset::tauri_tavern_default_selection()
+            ttsync_core::dataset::lumen_tavern_default_selection()
         );
         assert!(loaded.rewrite_canonical);
     }

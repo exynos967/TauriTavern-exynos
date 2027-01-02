@@ -68,18 +68,17 @@ const SCOPE_CATALOG: SyncScopeDatasetCatalog = {
     defaultDatasetIds: ['settings.core', 'chat.character.history'],
 };
 
-function mountScope(selection?: { policy_version: number; dataset_ids: string[] } | null): {
+function mountScope(
+    selection?: { policy_version: number; dataset_ids: string[] } | null,
+    catalog: SyncScopeDatasetCatalog = SCOPE_CATALOG,
+): {
     container: HTMLElement;
     handle: SyncScopeHandle;
 } {
     const container = createContainer();
     let handle!: SyncScopeHandle;
     act(() => {
-        handle = mountTauriTavernSyncScopeApp(container, {
-            catalog: SCOPE_CATALOG,
-            selection,
-            tr,
-        });
+        handle = mountTauriTavernSyncScopeApp(container, { catalog, selection, tr });
     });
     track(handle);
     return { container, handle };
@@ -101,7 +100,7 @@ test('sync progress renders the initial state and applies partial updates', () =
     let handle!: SyncProgressHandle;
     act(() => {
         handle = mountTauriTavernSyncProgressApp(container, {
-            title: 'TT-Sync progress',
+            title: 'LT-Sync progress',
             payload: PROGRESS_PAYLOAD,
             tr,
         });
@@ -109,7 +108,7 @@ test('sync progress renders the initial state and applies partial updates', () =
     track(handle);
 
     const view = () => within(container);
-    expect(container.querySelector('b')?.textContent).toBe('TT-Sync progress');
+    expect(container.querySelector('b')?.textContent).toBe('LT-Sync progress');
     expect(view().getByText('Phase: Push / Uploading')).toBeTruthy();
     expect(view().getByText('Files: 12/40')).toBeTruthy();
     expect(view().getByText('Bytes: 1.5 KB/10.0 MB')).toBeTruthy();
@@ -120,7 +119,7 @@ test('sync progress renders the initial state and applies partial updates', () =
     act(() => handle.update({
         payload: { phase: 'Verifying', files_done: 40, files_total: 40 },
     }));
-    expect(container.querySelector('b')?.textContent).toBe('TT-Sync progress');
+    expect(container.querySelector('b')?.textContent).toBe('LT-Sync progress');
     expect(view().getByText('Phase: Verifying')).toBeTruthy();
     expect(view().getByText('Files: 40/40')).toBeTruthy();
     expect(view().getByText('Bytes: 0 B/0 B')).toBeTruthy();
@@ -468,6 +467,23 @@ test('sync scope falls back to visible defaults when selection is empty or inval
         dataset_ids: ['settings.core', 'chat.character.history'],
     });
     expect(within(unsupportedHidden.container).queryByRole('status')).toBeNull();
+});
+
+test('sync scope groups world.compiler_ir in Core/Chats and mcp in Extensions', async () => {
+    const { container, handle } = mountScope(null, {
+        policyVersion: 2,
+        supportedDatasetIds: ['settings.core', 'chat.character.history', 'world.info', 'world.compiler_ir', 'extensions.store', 'mcp'],
+        defaultDatasetIds: ['settings.core', 'world.info', 'world.compiler_ir', 'mcp'],
+    });
+    const groupIds = (name: RegExp) => Array.from(within(container).getByRole('button', { name }).closest('section')?.querySelectorAll('small') ?? []).map(el => el.textContent);
+    expect(groupIds(/^Core/)).toEqual(['settings.core', 'chat.character.history', 'world.info', 'world.compiler_ir']);
+    expect(groupIds(/^Extensions/)).toEqual(['extensions.store', 'mcp']);
+    expect(scopeCheckbox(container, /World Info compiled index \(IR\)/).closest('label')?.getAttribute('title'))
+        .toBe('Compiled world-info IR, alias graph, and summaries for reuse across devices.');
+    expect(scopeCheckbox(container, /MCP servers/).closest('label')?.getAttribute('title'))
+        .toBe('MCP server registrations (excluding auth headers) and cached tool catalogs.');
+    await userEvent.setup().click(within(container).getByRole('button', { name: 'Chats' }));
+    expect(handle.getSelection().dataset_ids).toEqual(['chat.character.history', 'world.info', 'world.compiler_ir']);
 });
 
 test('sync scope unmount clears the mount element', () => {

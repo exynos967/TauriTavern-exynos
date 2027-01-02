@@ -2,7 +2,7 @@
 use ttsync_contract::sync::{OverwritePolicy, SyncMode};
 use ttsync_core::dataset::ResolvedDatasetPolicy;
 #[cfg(test)]
-use ttsync_core::dataset::tauri_tavern_default_selection;
+use ttsync_core::dataset::lumen_tavern_default_selection;
 
 use tt_contracts::sync::SyncOperationOptions;
 use tt_contracts::sync_automation::{
@@ -14,7 +14,7 @@ use tt_domain::errors::DomainError;
 #[cfg(test)]
 pub fn default_sync_operation_options() -> SyncOperationOptions {
     SyncOperationOptions {
-        selection: tauri_tavern_default_selection(),
+        selection: lumen_tavern_default_selection(),
         overwrite_policy: OverwritePolicy::Exact,
         require_bundle_zstd: false,
     }
@@ -34,7 +34,7 @@ pub fn default_scheduled_sync_rule() -> ScheduledSyncRule {
         interval_minutes: 30,
         target: None,
         sync_mode: SyncMode::Incremental,
-        selection: tauri_tavern_default_selection(),
+        selection: lumen_tavern_default_selection(),
         require_bundle_zstd: true,
     }
 }
