@@ -29,10 +29,10 @@ use tt_domain::models::world_info::compiler::{
     DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE, DependencyPolarity, DependencyRelation,
     EdgeResolutionSource, EntryAudience, EntryExecutionPolicy, EntrySemanticRole, KeyQuality,
     TripleViewKind, UnitKind, WORLD_IR_VERSION, apply_sensory_pack_propagation_to_bundle,
-    build_book_manifest, cjk_variant_similarity, classify_key, compile_entry_locally,
-    compute_entry_compile_fingerprint, compute_scope_hash, extract_entry_entity_aliases,
-    is_generic_everyday_term, is_sensory_craft_entry_bundle, normalize_entity_token,
-    resolve_dependency_edges_locally,
+    bound_outbound_edges_per_source_unit, build_book_manifest, cjk_variant_similarity,
+    classify_key, compile_entry_locally, compute_entry_compile_fingerprint, compute_scope_hash,
+    extract_entry_entity_aliases, is_generic_everyday_term, is_sensory_craft_entry_bundle,
+    normalize_entity_token, resolve_dependency_edges_locally,
 };
 use tt_domain::models::world_info::distill::{
     estimate_tokens_fast, sha256_hex, truncate_to_token_budget,
@@ -540,6 +540,13 @@ pub(super) fn compute_corpus_aliases_digest(entries: &[(&str, i64, &str, &str, &
     sha256_hex(&canonical)
 }
 
+const BOOK_GRAPH_FP_VERSION: &str = "book_graph_fp_v2";
+const BOOK_GRAPH_FP_PREFIX: &str = "book_graph_fp_v2:";
+
+fn is_current_book_graph_fingerprint_version(fingerprint: &str) -> bool {
+    fingerprint.starts_with(BOOK_GRAPH_FP_PREFIX)
+}
+
 /// Computes a deterministic SHA-256 hex fingerprint representing a book's complete semantic-graph
 /// inputs (`WORLD_IR_VERSION`, `book_revision`, sorted live non-disabled `(uid, content_sha256)`,
 /// and `corpus_aliases_digest`).
@@ -553,7 +560,7 @@ pub(super) fn compute_book_graph_fingerprint(
     sorted.dedup();
 
     let mut canonical = String::with_capacity(128 + sorted.len() * 40);
-    push_len_prefixed(&mut canonical, "book_graph_fp_v1");
+    push_len_prefixed(&mut canonical, BOOK_GRAPH_FP_VERSION);
     let _ = writeln!(canonical, "ir_version:{WORLD_IR_VERSION}");
     let _ = writeln!(canonical, "book_revision:{book_revision}");
     let _ = writeln!(canonical, "live_count:{}", sorted.len());
@@ -562,7 +569,7 @@ pub(super) fn compute_book_graph_fingerprint(
         push_len_prefixed(&mut canonical, sha);
     }
     push_len_prefixed(&mut canonical, corpus_aliases_digest);
-    sha256_hex(&canonical)
+    format!("{BOOK_GRAPH_FP_PREFIX}{}", sha256_hex(&canonical))
 }
 
 fn canonical_scope_books<I, S>(book_name: &str, scope_books: I) -> Vec<String>
@@ -3276,6 +3283,10 @@ impl WorldCompilerService {
                         existing_graph_state.as_ref().is_some_and(|state| {
                             state.is_complete() && state.book_revision == book_revision
                         });
+                    let intra_graph_version_valid =
+                        existing_graph_state.as_ref().is_some_and(|state| {
+                            is_current_book_graph_fingerprint_version(&state.graph_fingerprint)
+                        });
                     let intra_vector_profile_valid = match current_model_profile.as_deref() {
                         Some(profile) => existing_graph_state
                             .as_ref()
@@ -3357,7 +3368,8 @@ impl WorldCompilerService {
                     }
 
                     let reuse_aliases = intra_book_state_valid && !any_alias_synthesized;
-                    let reuse_intra_edges = reuse_aliases && intra_vector_profile_valid;
+                    let reuse_intra_edges =
+                        reuse_aliases && intra_vector_profile_valid && intra_graph_version_valid;
                     let expected_book_graph_generation = existing_graph_state
                         .as_ref()
                         .map(|s| s.graph_generation)
@@ -3478,6 +3490,10 @@ impl WorldCompilerService {
                         existing_graph_state.as_ref().is_some_and(|state| {
                             state.is_complete() && state.book_revision == book_revision
                         });
+                    let intra_graph_version_valid =
+                        existing_graph_state.as_ref().is_some_and(|state| {
+                            is_current_book_graph_fingerprint_version(&state.graph_fingerprint)
+                        });
                     let intra_vector_profile_valid = match current_model_profile.as_deref() {
                         Some(profile) => existing_graph_state
                             .as_ref()
@@ -3549,7 +3565,8 @@ impl WorldCompilerService {
                     }
 
                     let reuse_aliases = intra_book_state_valid && !any_alias_synthesized;
-                    let reuse_intra_edges = reuse_aliases && intra_vector_profile_valid;
+                    let reuse_intra_edges =
+                        reuse_aliases && intra_vector_profile_valid && intra_graph_version_valid;
                     let expected_book_graph_generation = existing_graph_state
                         .as_ref()
                         .map(|s| s.graph_generation)
@@ -4719,9 +4736,14 @@ impl WorldCompilerService {
             let allow_shared_intra_mutation =
                 snapshot_matches_active_scope || existing_book_state.is_none();
 
+            let intra_graph_version_valid = existing_book_state
+                .as_ref()
+                .is_some_and(|s| is_current_book_graph_fingerprint_version(&s.graph_fingerprint));
+
             let reuse_aliases =
                 is_external_refresh && intra_state_complete && !any_alias_synthesized;
-            let reuse_intra_edges = reuse_aliases && intra_vector_profile_valid;
+            let reuse_intra_edges =
+                reuse_aliases && intra_vector_profile_valid && intra_graph_version_valid;
 
             let aliases_arg = if reuse_aliases {
                 None
@@ -8517,11 +8539,12 @@ fn deduplicate_and_sort_candidate_edges(
         );
         map.entry(key).or_default().insert(candidate);
     }
-    let mut out: Vec<CompiledDependencyEdge> = map
-        .into_values()
-        .filter_map(EdgeKeySlot::finalize)
-        .map(|c| c.edge)
-        .collect();
+    let mut out: Vec<CompiledDependencyEdge> = bound_outbound_edges_per_source_unit(
+        map.into_values()
+            .filter_map(EdgeKeySlot::finalize)
+            .map(|c| c.edge)
+            .collect(),
+    );
     out.sort_by(|a, b| {
         b.confidence
             .total_cmp(&a.confidence)
@@ -16111,6 +16134,547 @@ mod incremental_tests {
                 && mixed_summaries[0].contains("omitted=6"),
             "expected total_deferred=7 omitted=6 (1 sample for uid=7), got {:?}",
             mixed_summaries[0]
+        );
+    }
+
+    #[test]
+    fn book_graph_fingerprint_v2_and_merged_edge_fanout_bounding() {
+        use super::{
+            CandidateCompiledEdge, LlmEdgeSemanticProvenance, compute_book_graph_fingerprint,
+            is_current_book_graph_fingerprint_version, split_book_candidate_edges_intra_cross,
+        };
+
+        let fp = compute_book_graph_fingerprint(3, &[(1, "sha-a")], "corpus-digest");
+        assert!(
+            fp.starts_with("book_graph_fp_v2:"),
+            "fingerprint must carry v2 version prefix so v1 intra graphs rebuild cleanly: {fp}"
+        );
+        assert!(is_current_book_graph_fingerprint_version(&fp));
+        assert!(!is_current_book_graph_fingerprint_version(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+
+        let mut candidates = Vec::new();
+        for uid in 1..=20_i64 {
+            candidates.push(CandidateCompiledEdge::llm(
+                CompiledDependencyEdge {
+                    source_book: "BookA".to_string(),
+                    source_uid: 999,
+                    source_unit_id: "u00:core".to_string(),
+                    target_book: if uid <= 10 { "BookA" } else { "BookB" }.to_string(),
+                    target_uid: uid,
+                    target_unit_id: String::new(),
+                    relation: DependencyRelation::Triggers,
+                    polarity: DependencyPolarity::Positive,
+                    confidence: 0.85,
+                    activation_confidence: 0.85,
+                    activation_condition: String::new(),
+                    resolution_source: EdgeResolutionSource::LlmCompiled,
+                    matched_mention: format!("Target{uid}"),
+                },
+                LlmEdgeSemanticProvenance::complete(),
+            ));
+        }
+        for uid in 101..=104_i64 {
+            candidates.push(CandidateCompiledEdge::local(CompiledDependencyEdge {
+                source_book: "BookA".to_string(),
+                source_uid: 999,
+                source_unit_id: "u00:core".to_string(),
+                target_book: "BookA".to_string(),
+                target_uid: uid,
+                target_unit_id: String::new(),
+                relation: DependencyRelation::Triggers,
+                polarity: DependencyPolarity::Negated,
+                confidence: 0.60,
+                activation_confidence: 0.05,
+                activation_condition: String::new(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: format!("Neg{uid}"),
+            }));
+        }
+        for uid in 201..=220_i64 {
+            candidates.push(CandidateCompiledEdge::local(CompiledDependencyEdge {
+                source_book: "BookA".to_string(),
+                source_uid: 999,
+                source_unit_id: "u00:core".to_string(),
+                target_book: if uid <= 210 { "BookA" } else { "BookB" }.to_string(),
+                target_uid: uid,
+                target_unit_id: String::new(),
+                relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
+                confidence: 0.60,
+                activation_confidence: 0.60,
+                activation_condition: String::new(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: format!("Ambig{uid}"),
+            }));
+        }
+
+        let (intra, cross) = split_book_candidate_edges_intra_cross("BookA", candidates);
+        // Intra-book and cross-book partitions are bounded independently (<= 32 total / <= 8
+        // ambiguous each) so mounting/unmounting sibling books never perturbs intra-book edges.
+        assert_eq!(
+            intra.len(),
+            22,
+            "intra partition retains 4 negated + 10 LLM + 8 ambiguous (of 10)"
+        );
+        assert_eq!(
+            intra
+                .iter()
+                .filter(|e| e.polarity == DependencyPolarity::Negated)
+                .count(),
+            4
+        );
+        assert_eq!(
+            intra
+                .iter()
+                .filter(|e| e.resolution_source == EdgeResolutionSource::LlmCompiled)
+                .count(),
+            10
+        );
+        assert_eq!(
+            intra
+                .iter()
+                .filter(|e| e.polarity == DependencyPolarity::Positive
+                    && e.confidence < DEPENDENCY_CLOSURE_HIGH_CONFIDENCE)
+                .count(),
+            8
+        );
+
+        assert_eq!(
+            cross.len(),
+            18,
+            "cross partition independently retains 10 LLM + 8 ambiguous (of 10)"
+        );
+        assert_eq!(
+            cross
+                .iter()
+                .filter(|e| e.resolution_source == EdgeResolutionSource::LlmCompiled)
+                .count(),
+            10
+        );
+        assert_eq!(
+            cross
+                .iter()
+                .filter(|e| e.polarity == DependencyPolarity::Positive
+                    && e.confidence < DEPENDENCY_CLOSURE_HIGH_CONFIDENCE)
+                .count(),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_switch_a_to_ab_to_a_preserves_identical_intra_and_cross_edges() {
+        let book_a = "MainLoreBookA";
+        let book_b = "AddonLoreBookB";
+
+        let mut entries_a = Vec::new();
+        let mut intra_pos_names = Vec::new();
+        let mut intra_neg_names = Vec::new();
+        // 30 intra-book unique targets + 4 intra-book negated targets (34 > 32 cap),
+        // all compact enough to fit inside a single CompiledUnit's `compact_text`.
+        for idx in 1..=30_i64 {
+            let name = format!("ArcA{idx:02}");
+            entries_a.push(make_test_entry(
+                book_a,
+                idx,
+                &name,
+                &[&name],
+                "Intra lore entry.",
+                false,
+            ));
+            intra_pos_names.push(name);
+        }
+        for idx in 1..=4_i64 {
+            let name = format!("BanA{idx:02}");
+            entries_a.push(make_test_entry(
+                book_a,
+                100 + idx,
+                &name,
+                &[&name],
+                "Intra forbidden entry.",
+                false,
+            ));
+            intra_neg_names.push(name);
+        }
+
+        // Cross-book targets living in Book B (12 positive + 4 negated = 16 cross targets).
+        let mut entries_b = Vec::new();
+        let mut cross_pos_names = Vec::new();
+        let mut cross_neg_names = Vec::new();
+        for idx in 1..=12_i64 {
+            let name = format!("ArcB{idx:02}");
+            entries_b.push(make_test_entry(
+                book_b,
+                idx,
+                &name,
+                &[&name],
+                "Cross lore entry.",
+                false,
+            ));
+            cross_pos_names.push(name);
+        }
+        for idx in 1..=4_i64 {
+            let name = format!("BanB{idx:02}");
+            entries_b.push(make_test_entry(
+                book_b,
+                100 + idx,
+                &name,
+                &[&name],
+                "Cross forbidden entry.",
+                false,
+            ));
+            cross_neg_names.push(name);
+        }
+
+        let hub_body = format!(
+            "Triggers {}. Never triggers {} {}. Never triggers {} {}. Triggers {}. Never triggers {} {}. Never triggers {} {}.",
+            intra_pos_names.join(" "),
+            intra_neg_names[0],
+            intra_neg_names[1],
+            intra_neg_names[2],
+            intra_neg_names[3],
+            cross_pos_names.join(" "),
+            cross_neg_names[0],
+            cross_neg_names[1],
+            cross_neg_names[2],
+            cross_neg_names[3],
+        );
+        entries_a.push(make_test_entry(
+            book_a,
+            999,
+            "CentralHubNode",
+            &["CentralHubNode"],
+            &hub_body,
+            false,
+        ));
+
+        let opts = CompileBooksOptions {
+            sync_unit_vectors: false,
+            ..Default::default()
+        };
+        let scope_a = vec![book_a.to_string()];
+        let scope_ab = vec![book_a.to_string(), book_b.to_string()];
+        let hash_a = compute_scope_hash(&scope_a);
+        let hash_ab = compute_scope_hash(&scope_ab);
+
+        // History-dependent sequence: compile A -> compile A+B (reuses A intra edges) -> compile A.
+        let wi_seq = Arc::new(CountingWorldInfoRepo::default());
+        let comp_seq = Arc::new(CountingMemoryCompilerRepo::default());
+        wi_seq.put_book(book_a, 1, entries_a.clone()).await;
+        wi_seq.put_book(book_b, 1, entries_b.clone()).await;
+        let svc_seq = WorldCompilerService::new(wi_seq.clone(), comp_seq.clone());
+
+        svc_seq
+            .compile_books(&scope_a, &opts, None)
+            .await
+            .expect("initial compile A");
+        let seq_a_initial = comp_seq
+            .list_compiled_dependencies_in_scope(&[book_a.to_string()], &hash_a)
+            .await
+            .unwrap();
+
+        comp_seq.reset_counts();
+        svc_seq
+            .compile_books(&scope_ab, &opts, None)
+            .await
+            .expect("incremental compile A+B");
+        assert_eq!(
+            comp_seq.intra_dep_writes.load(Ordering::SeqCst),
+            1,
+            "only cold Book B should write intra-book deps; warm Book A must reuse intra edges"
+        );
+        let seq_ab = comp_seq
+            .list_compiled_dependencies_in_scope(&[book_a.to_string()], &hash_ab)
+            .await
+            .unwrap();
+
+        comp_seq.reset_counts();
+        svc_seq
+            .compile_books(&scope_a, &opts, None)
+            .await
+            .expect("switch back to A");
+        assert_eq!(
+            comp_seq.replace_scoped_calls.load(Ordering::SeqCst),
+            0,
+            "switching back to A must hit warm cached scope view"
+        );
+        let seq_a_after = comp_seq
+            .list_compiled_dependencies_in_scope(&[book_a.to_string()], &hash_a)
+            .await
+            .unwrap();
+
+        // Fresh compile of A alone.
+        let wi_fresh_a = Arc::new(CountingWorldInfoRepo::default());
+        let comp_fresh_a = Arc::new(CountingMemoryCompilerRepo::default());
+        wi_fresh_a.put_book(book_a, 1, entries_a.clone()).await;
+        let svc_fresh_a = WorldCompilerService::new(wi_fresh_a, comp_fresh_a.clone());
+        svc_fresh_a
+            .compile_books(&scope_a, &opts, None)
+            .await
+            .expect("fresh compile A");
+        let fresh_a = comp_fresh_a
+            .list_compiled_dependencies_in_scope(&[book_a.to_string()], &hash_a)
+            .await
+            .unwrap();
+
+        // Fresh compile of A+B from scratch.
+        let wi_fresh_ab = Arc::new(CountingWorldInfoRepo::default());
+        let comp_fresh_ab = Arc::new(CountingMemoryCompilerRepo::default());
+        wi_fresh_ab.put_book(book_a, 1, entries_a).await;
+        wi_fresh_ab.put_book(book_b, 1, entries_b).await;
+        let svc_fresh_ab = WorldCompilerService::new(wi_fresh_ab, comp_fresh_ab.clone());
+        svc_fresh_ab
+            .compile_books(&scope_ab, &opts, None)
+            .await
+            .expect("fresh compile A+B");
+        let fresh_ab = comp_fresh_ab
+            .list_compiled_dependencies_in_scope(&[book_a.to_string()], &hash_ab)
+            .await
+            .unwrap();
+
+        let split_intra_cross = |edges: &[CompiledDependencyEdge]| {
+            let mut intra: Vec<CompiledDependencyEdge> = edges
+                .iter()
+                .filter(|e| e.source_book == book_a && e.target_book == book_a)
+                .cloned()
+                .collect();
+            let mut cross: Vec<CompiledDependencyEdge> = edges
+                .iter()
+                .filter(|e| e.source_book == book_a && e.target_book == book_b)
+                .cloned()
+                .collect();
+            let sort_key = |e: &CompiledDependencyEdge| {
+                (
+                    e.source_uid,
+                    e.source_unit_id.clone(),
+                    e.target_book.clone(),
+                    e.target_uid,
+                    e.target_unit_id.clone(),
+                    e.relation.as_str().to_string(),
+                    e.polarity.as_str().to_string(),
+                )
+            };
+            intra.sort_by_key(sort_key);
+            cross.sort_by_key(sort_key);
+            (intra, cross)
+        };
+
+        let (seq_a_init_intra, seq_a_init_cross) = split_intra_cross(&seq_a_initial);
+        let (seq_a_after_intra, seq_a_after_cross) = split_intra_cross(&seq_a_after);
+        let (fresh_a_intra, fresh_a_cross) = split_intra_cross(&fresh_a);
+        let (seq_ab_intra, seq_ab_cross) = split_intra_cross(&seq_ab);
+        let (fresh_ab_intra, fresh_ab_cross) = split_intra_cross(&fresh_ab);
+
+        assert_eq!(seq_a_init_intra.len(), 32);
+        assert!(seq_a_init_cross.is_empty());
+        assert_eq!(seq_a_after_intra, fresh_a_intra);
+        assert_eq!(seq_a_after_cross, fresh_a_cross);
+        assert_eq!(seq_a_init_intra, fresh_a_intra);
+
+        assert_eq!(seq_ab_intra.len(), 32);
+        assert_eq!(seq_ab_cross.len(), 16);
+        assert_eq!(
+            seq_ab_intra, fresh_ab_intra,
+            "A+B intra-book edges must match fresh A+B and remain 100% invariant to Book B"
+        );
+        assert_eq!(
+            seq_ab_intra, fresh_a_intra,
+            "mounting Book B must never evict or alter Book A's intra-book edges"
+        );
+        assert_eq!(
+            seq_ab_cross, fresh_ab_cross,
+            "A+B cross-book edges must be identical between incremental A->A+B and fresh A+B"
+        );
+    }
+
+    #[tokio::test]
+    async fn dense_intra_edges_competing_with_high_priority_cross_edges_match_incremental_and_fresh()
+     {
+        let book_a = "DenseIntraBookA";
+        let book_b = "HighPriorityCrossBookB";
+
+        let mut entries_a = Vec::new();
+        let mut intra_pos_names = Vec::new();
+        let mut intra_neg_names = Vec::new();
+        // Book A has 36 intra-book targets (34 unique positive + 2 negated -> capped at 32 intra),
+        // compact enough to stay in a single CompiledUnit without compact_text truncation.
+        for idx in 1..=34_i64 {
+            let name = format!("ArcA{idx:02}");
+            entries_a.push(make_test_entry(
+                book_a,
+                idx,
+                &name,
+                &[&name],
+                "Intra target body.",
+                false,
+            ));
+            intra_pos_names.push(name);
+        }
+        for idx in 1..=2_i64 {
+            let name = format!("BanA{idx:02}");
+            entries_a.push(make_test_entry(
+                book_a,
+                200 + idx,
+                &name,
+                &[&name],
+                "Intra negated body.",
+                false,
+            ));
+            intra_neg_names.push(name);
+        }
+
+        // Book B adds 36 high-priority cross-book targets (34 unique positive + 2 negated -> capped at 32 cross).
+        let mut entries_b = Vec::new();
+        let mut cross_pos_names = Vec::new();
+        let mut cross_neg_names = Vec::new();
+        for idx in 1..=34_i64 {
+            let name = format!("ArcB{idx:02}");
+            entries_b.push(make_test_entry(
+                book_b,
+                idx,
+                &name,
+                &[&name],
+                "Cross target body.",
+                false,
+            ));
+            cross_pos_names.push(name);
+        }
+        for idx in 1..=2_i64 {
+            let name = format!("BanB{idx:02}");
+            entries_b.push(make_test_entry(
+                book_b,
+                200 + idx,
+                &name,
+                &[&name],
+                "Cross negated body.",
+                false,
+            ));
+            cross_neg_names.push(name);
+        }
+
+        let hub_body = format!(
+            "Triggers {}. Never triggers {} {}. Triggers {}. Never triggers {} {}.",
+            intra_pos_names.join(" "),
+            intra_neg_names[0],
+            intra_neg_names[1],
+            cross_pos_names.join(" "),
+            cross_neg_names[0],
+            cross_neg_names[1],
+        );
+        entries_a.push(make_test_entry(
+            book_a,
+            999,
+            "CrossDomainHub",
+            &["CrossDomainHub"],
+            &hub_body,
+            false,
+        ));
+
+        let opts = CompileBooksOptions {
+            sync_unit_vectors: false,
+            ..Default::default()
+        };
+        let scope_a = vec![book_a.to_string()];
+        let scope_ab = vec![book_a.to_string(), book_b.to_string()];
+        let hash_ab = compute_scope_hash(&scope_ab);
+
+        // Path 1: Incremental A -> A+B (triggers `reuse_intra_edges = true` for Book A).
+        let wi_inc = Arc::new(CountingWorldInfoRepo::default());
+        let comp_inc = Arc::new(CountingMemoryCompilerRepo::default());
+        wi_inc.put_book(book_a, 1, entries_a.clone()).await;
+        wi_inc.put_book(book_b, 1, entries_b.clone()).await;
+        let svc_inc = WorldCompilerService::new(wi_inc, comp_inc.clone());
+
+        svc_inc
+            .compile_books(&scope_a, &opts, None)
+            .await
+            .expect("compile A alone");
+        comp_inc.reset_counts();
+        svc_inc
+            .compile_books(&scope_ab, &opts, None)
+            .await
+            .expect("incremental compile A+B");
+        assert_eq!(
+            comp_inc.intra_dep_writes.load(Ordering::SeqCst),
+            1,
+            "Book A must reuse cached intra-book edges when mounting Book B"
+        );
+        let inc_ab = comp_inc
+            .list_compiled_dependencies_in_scope(&[book_a.to_string()], &hash_ab)
+            .await
+            .unwrap();
+
+        // Path 2: Fresh A+B from scratch.
+        let wi_fresh = Arc::new(CountingWorldInfoRepo::default());
+        let comp_fresh = Arc::new(CountingMemoryCompilerRepo::default());
+        wi_fresh.put_book(book_a, 1, entries_a).await;
+        wi_fresh.put_book(book_b, 1, entries_b).await;
+        let svc_fresh = WorldCompilerService::new(wi_fresh, comp_fresh.clone());
+        svc_fresh
+            .compile_books(&scope_ab, &opts, None)
+            .await
+            .expect("fresh compile A+B");
+        let fresh_ab = comp_fresh
+            .list_compiled_dependencies_in_scope(&[book_a.to_string()], &hash_ab)
+            .await
+            .unwrap();
+
+        let normalize = |mut edges: Vec<CompiledDependencyEdge>| {
+            edges.sort_by(|a, b| {
+                a.source_book
+                    .cmp(&b.source_book)
+                    .then_with(|| a.source_uid.cmp(&b.source_uid))
+                    .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
+                    .then_with(|| a.target_book.cmp(&b.target_book))
+                    .then_with(|| a.target_uid.cmp(&b.target_uid))
+                    .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
+                    .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
+                    .then_with(|| a.polarity.as_str().cmp(b.polarity.as_str()))
+            });
+            edges
+        };
+
+        let inc_sorted = normalize(inc_ab);
+        let fresh_sorted = normalize(fresh_ab);
+
+        let inc_intra: Vec<_> = inc_sorted
+            .iter()
+            .filter(|e| e.target_book == book_a)
+            .collect();
+        let inc_cross: Vec<_> = inc_sorted
+            .iter()
+            .filter(|e| e.target_book == book_b)
+            .collect();
+        assert_eq!(
+            inc_intra.len(),
+            32,
+            "intra partition must keep full 32 edges"
+        );
+        assert_eq!(
+            inc_cross.len(),
+            32,
+            "cross partition must keep full 32 edges"
+        );
+        assert_eq!(
+            inc_intra
+                .iter()
+                .filter(|e| e.polarity == DependencyPolarity::Negated)
+                .count(),
+            2,
+            "all intra negated suppression edges must survive"
+        );
+        assert_eq!(
+            inc_cross
+                .iter()
+                .filter(|e| e.polarity == DependencyPolarity::Negated)
+                .count(),
+            2,
+            "all cross negated suppression edges must survive"
+        );
+        assert_eq!(
+            inc_sorted, fresh_sorted,
+            "incremental A->A+B (with reuse_intra_edges) and fresh A+B must yield identical edges"
         );
     }
 }

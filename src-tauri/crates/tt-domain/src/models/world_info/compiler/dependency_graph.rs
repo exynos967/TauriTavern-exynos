@@ -31,6 +31,20 @@ const MAX_MENTION_CJK_CHARS: usize = 24;
 const MAX_MENTION_TOTAL_CHARS: usize = 48;
 const MAX_ALIAS_TOTAL_CHARS: usize = 40;
 
+/// Maximum distinct target entries an unbracketed direct-scan alias may resolve to before it
+/// is skipped as a hyper-ambiguous common term rather than emitting N-way low-confidence edges.
+pub const MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS: usize = 8;
+
+/// Maximum persisted outbound dependency edges emitted per
+/// `(source_book, source_uid, source_unit_id, is_cross_book)` scope partition
+/// (`intra-book` `scope_hash = ''` vs `cross-book` `scope_hash = <hash>`).
+pub const MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT: usize = 32;
+
+/// Maximum positive low-confidence (`confidence < DEPENDENCY_CLOSURE_HIGH_CONFIDENCE`)
+/// ambiguous outbound edges retained per `(source_book, source_uid, source_unit_id, is_cross_book)`
+/// scope partition within `MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT`.
+pub const MAX_AMBIGUOUS_OUTBOUND_EDGES_PER_SOURCE_UNIT: usize = 8;
+
 const NEGATED_OR_DEPRECATED_ACTIVATION_CONFIDENCE: f32 = 0.05;
 const UNCERTAIN_ACTIVATION_CONFIDENCE: f32 = 0.58;
 const BARE_PROSE_ACTIVATION_CONFIDENCE: f32 = 0.60;
@@ -4661,6 +4675,66 @@ fn resolve_exact_targets_for_source<'a>(
     candidates
 }
 
+/// Zero-allocation pre-check equivalent to
+/// `resolve_exact_targets_for_source(source_book, source_uid, source_unit_id, target_map).len() > max_targets`.
+///
+/// Preserves both same-book lexical-scope precedence and self-loop exclusion while
+/// short-circuiting as soon as the cap is exceeded without allocating `Vec` or cloning `String`s.
+fn direct_scan_exceeds_target_cap(
+    source_book: &str,
+    source_uid: i64,
+    source_unit_id: &str,
+    target_map: &BTreeMap<(String, i64), EntryAliasTarget>,
+    max_targets: usize,
+) -> bool {
+    let mut same_book_count = 0usize;
+    let mut cross_book_count = 0usize;
+
+    for ((t_book, t_uid), target) in target_map {
+        match t_book.as_str().cmp(source_book) {
+            std::cmp::Ordering::Less => {
+                if same_book_count == 0 {
+                    cross_book_count = cross_book_count.saturating_add(1);
+                }
+            }
+            std::cmp::Ordering::Equal => {
+                if *t_uid == source_uid {
+                    if !source_unit_id.is_empty() {
+                        for u_id in target.unit_raws.keys() {
+                            if u_id.as_str() != source_unit_id {
+                                same_book_count = same_book_count.saturating_add(1);
+                                if same_book_count > max_targets {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    same_book_count = same_book_count.saturating_add(1);
+                    if same_book_count > max_targets {
+                        return true;
+                    }
+                }
+            }
+            std::cmp::Ordering::Greater => {
+                if same_book_count > 0 {
+                    return false;
+                }
+                cross_book_count = cross_book_count.saturating_add(1);
+                if cross_book_count > max_targets {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if same_book_count > 0 {
+        same_book_count > max_targets
+    } else {
+        cross_book_count > max_targets
+    }
+}
+
 fn normalize_for_direct_scan(text: &str) -> (String, String, Vec<(usize, usize)>) {
     // Preserve newline sentence boundaries instead of letting `strip_acu_meta_comment` collapse
     // line breaks into spaces and bleed clauses across lines or from unit titles into body text.
@@ -5312,6 +5386,15 @@ pub fn resolve_dependency_edges_locally(
                 if unit_self_aliases.contains(&alias_entry.alias_norm) {
                     continue;
                 }
+                if direct_scan_exceeds_target_cap(
+                    &entry.book_name,
+                    entry.uid,
+                    &unit.unit_id,
+                    &alias_entry.targets,
+                    MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS,
+                ) {
+                    continue;
+                }
 
                 let candidates = resolve_exact_targets_for_source(
                     &entry.book_name,
@@ -5319,7 +5402,7 @@ pub fn resolve_dependency_edges_locally(
                     &unit.unit_id,
                     &alias_entry.targets,
                 );
-                if candidates.is_empty() {
+                if candidates.is_empty() || candidates.len() > MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS {
                     continue;
                 }
 
@@ -5378,8 +5461,105 @@ pub fn resolve_dependency_edges_locally(
         }
     }
 
-    let mut resolved_edges: Vec<CompiledDependencyEdge> = edge_map.into_values().collect();
-    resolved_edges.sort_by(|a, b| {
+    let resolved_edges = bound_outbound_edges_per_source_unit(edge_map.into_values().collect());
+
+    (resolved_edges, unresolved_mentions)
+}
+
+fn edge_retention_priority_rank(edge: &CompiledDependencyEdge) -> u8 {
+    if edge.is_suppressed_in_closure() {
+        0
+    } else if edge.polarity != DependencyPolarity::Positive {
+        1
+    } else if edge.confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE {
+        2
+    } else {
+        3
+    }
+}
+
+fn is_positive_ambiguous_edge(edge: &CompiledDependencyEdge) -> bool {
+    edge_retention_priority_rank(edge) == 3
+}
+
+/// Deterministically bounds outbound dependency edges independently per
+/// `(source_book, source_uid, source_unit_id, is_cross_book)` scope partition (`intra-book`
+/// `scope_hash = ''` vs `cross-book` `scope_hash = <hash>`), so mounting/unmounting sibling
+/// books and reusing cached intra-book edges is 100% history-independent while never evicting
+/// safety/suppression guards or high-confidence edges in favor of ambiguous low-confidence noise.
+///
+/// 4-tier ordering priority within each `(source_book, source_uid, source_unit_id, is_cross_book)`
+/// partition:
+/// - Tier 0: `edge.is_suppressed_in_closure()` (`Negated`, `DeprecatedOrSuperseded`, or
+///   `relation == DependencyRelation::Supersedes`, even when `polarity == Positive`).
+/// - Tier 1: `edge.polarity != DependencyPolarity::Positive` (e.g. `Uncertain`; never displaces
+///   Tier 0).
+/// - Tier 2: `edge.confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE` (high-confidence positive).
+/// - Tier 3: remaining positive low-confidence ambiguous edges (the ONLY tier that counts toward
+///   `MAX_AMBIGUOUS_OUTBOUND_EDGES_PER_SOURCE_UNIT`).
+///
+/// Tie-breakers within each tier: `confidence DESC`, `activation_confidence DESC`,
+/// `target_book ASC`, `target_uid ASC`, `target_unit_id ASC`, `relation ASC`, `polarity ASC`.
+///
+/// Retention rules per partition:
+/// - Keep at most `MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT` (`32`) edges total.
+/// - Within that cap, keep at most `MAX_AMBIGUOUS_OUTBOUND_EDGES_PER_SOURCE_UNIT` (`8`) Tier 3
+///   positive low-confidence ambiguous edges.
+///
+/// Returns the retained edges sorted by the canonical dependency graph ordering.
+pub fn bound_outbound_edges_per_source_unit(
+    edges: Vec<CompiledDependencyEdge>,
+) -> Vec<CompiledDependencyEdge> {
+    if edges.is_empty() {
+        return edges;
+    }
+
+    let mut groups = BTreeMap::<(String, i64, String, bool), Vec<CompiledDependencyEdge>>::new();
+    for edge in edges {
+        let is_cross_book = edge.source_book != edge.target_book;
+        groups
+            .entry((
+                edge.source_book.clone(),
+                edge.source_uid,
+                edge.source_unit_id.clone(),
+                is_cross_book,
+            ))
+            .or_default()
+            .push(edge);
+    }
+
+    let mut bounded = Vec::<CompiledDependencyEdge>::new();
+    for (_, mut group) in groups {
+        group.sort_by(|a, b| {
+            edge_retention_priority_rank(a)
+                .cmp(&edge_retention_priority_rank(b))
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+                .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
+                .then_with(|| a.target_book.cmp(&b.target_book))
+                .then_with(|| a.target_uid.cmp(&b.target_uid))
+                .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
+                .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
+                .then_with(|| a.polarity.as_str().cmp(b.polarity.as_str()))
+        });
+
+        let mut kept_total = 0usize;
+        let mut kept_ambiguous = 0usize;
+        for edge in group {
+            if kept_total >= MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT {
+                break;
+            }
+            if is_positive_ambiguous_edge(&edge) {
+                if kept_ambiguous >= MAX_AMBIGUOUS_OUTBOUND_EDGES_PER_SOURCE_UNIT {
+                    continue;
+                }
+                kept_ambiguous += 1;
+            }
+            kept_total += 1;
+            bounded.push(edge);
+        }
+    }
+
+    bounded.sort_by(|a, b| {
         a.source_book
             .cmp(&b.source_book)
             .then_with(|| a.source_uid.cmp(&b.source_uid))
@@ -5393,7 +5573,7 @@ pub fn resolve_dependency_edges_locally(
             .then_with(|| a.polarity.as_str().cmp(b.polarity.as_str()))
     });
 
-    (resolved_edges, unresolved_mentions)
+    bounded
 }
 
 #[cfg(test)]
@@ -7669,6 +7849,564 @@ mod tests {
                 .iter()
                 .any(|(_, uid, m)| *uid == 103 && m.mention_norm == "玄霜仪"),
             "ambiguous mention must stay in unresolved_mentions: {unresolved:?}"
+        );
+    }
+
+    #[test]
+    fn direct_scan_skips_hyper_ambiguous_aliases_above_fanout_cutoff() {
+        let mut all_aliases = Vec::new();
+
+        // 12 (> MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS = 8) entries share the same unbracketed alias.
+        for uid in 1..=12_i64 {
+            let entry = make_world_entry(
+                "书A",
+                uid,
+                &format!("秘境议会分支{uid}"),
+                &["秘境议会"],
+                &[],
+                "议会分支记录。",
+            );
+            all_aliases.extend(extract_entry_entity_aliases(&entry, &[]).1);
+        }
+
+        // 2 (<= MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS) entries share a moderately ambiguous alias.
+        for uid in 101..=102_i64 {
+            let entry = make_world_entry(
+                "书A",
+                uid,
+                &format!("绯红圣杯残片{uid}"),
+                &["绯红圣杯"],
+                &[],
+                "圣杯残片记录。",
+            );
+            all_aliases.extend(extract_entry_entity_aliases(&entry, &[]).1);
+        }
+
+        let source = make_world_entry(
+            "书A",
+            500,
+            "编年史摘录",
+            &["编年史摘录"],
+            &[],
+            "学者在古籍中记录了秘境议会与绯红圣杯的过往。",
+        );
+        let source_units = [make_unit(
+            "书A",
+            500,
+            "u00:core",
+            "编年史摘录",
+            "学者在古籍中记录了秘境议会与绯红圣杯的过往。",
+        )];
+        all_aliases.extend(extract_entry_entity_aliases(&source, &source_units).1);
+
+        let (edges, _) =
+            resolve_dependency_edges_locally(&[(&source, &source_units)], &all_aliases);
+
+        let noisy_edges: Vec<&CompiledDependencyEdge> = edges
+            .iter()
+            .filter(|e| (1..=12).contains(&e.target_uid))
+            .collect();
+        assert!(
+            noisy_edges.is_empty(),
+            "hyper-ambiguous direct-scan alias (>8 targets) must not emit 0.60 cross-product edges: {noisy_edges:?}"
+        );
+
+        let mut pair_targets: Vec<i64> = edges
+            .iter()
+            .filter(|e| (101..=102).contains(&e.target_uid))
+            .map(|e| e.target_uid)
+            .collect();
+        pair_targets.sort_unstable();
+        assert_eq!(
+            pair_targets,
+            vec![101, 102],
+            "2-target shared alias must still resolve cleanly via direct scan: {edges:?}"
+        );
+        for edge in edges.iter().filter(|e| (101..=102).contains(&e.target_uid)) {
+            assert!((edge.confidence - EXACT_AMBIGUOUS_EDGE_CONFIDENCE).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn bound_outbound_edges_per_source_unit_preserves_suppression_and_high_confidence_under_cap() {
+        let make_edge = |target_uid: i64,
+                         polarity: DependencyPolarity,
+                         relation: DependencyRelation,
+                         confidence: f32| CompiledDependencyEdge {
+            source_book: "书A".to_string(),
+            source_uid: 1,
+            source_unit_id: "u00:core".to_string(),
+            target_book: "书A".to_string(),
+            target_uid,
+            target_unit_id: String::new(),
+            relation,
+            polarity,
+            confidence,
+            activation_confidence: if polarity == DependencyPolarity::Positive {
+                confidence
+            } else {
+                0.05
+            },
+            activation_condition: String::new(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: format!("目标{target_uid}"),
+        };
+
+        // 20 high-confidence + 4 negative/suppression + 20 positive ambiguous = 44 edges.
+        let mut raw_edges = Vec::new();
+        for uid in 1..=20_i64 {
+            raw_edges.push(make_edge(
+                uid,
+                DependencyPolarity::Positive,
+                DependencyRelation::Triggers,
+                EXACT_UNIQUE_EDGE_CONFIDENCE,
+            ));
+        }
+        // Include both low-confidence and high-confidence suppression edges.
+        raw_edges.push(make_edge(
+            101,
+            DependencyPolarity::Negated,
+            DependencyRelation::Triggers,
+            EXACT_AMBIGUOUS_EDGE_CONFIDENCE,
+        ));
+        raw_edges.push(make_edge(
+            102,
+            DependencyPolarity::DeprecatedOrSuperseded,
+            DependencyRelation::References,
+            EXACT_AMBIGUOUS_EDGE_CONFIDENCE,
+        ));
+        raw_edges.push(make_edge(
+            103,
+            DependencyPolarity::Negated,
+            DependencyRelation::Requires,
+            EXACT_UNIQUE_EDGE_CONFIDENCE,
+        ));
+        raw_edges.push(make_edge(
+            104,
+            DependencyPolarity::Positive,
+            DependencyRelation::Supersedes,
+            EXACT_UNIQUE_EDGE_CONFIDENCE,
+        ));
+        for uid in 201..=220_i64 {
+            raw_edges.push(make_edge(
+                uid,
+                DependencyPolarity::Positive,
+                DependencyRelation::References,
+                EXACT_AMBIGUOUS_EDGE_CONFIDENCE,
+            ));
+        }
+
+        let bounded = bound_outbound_edges_per_source_unit(raw_edges);
+        assert_eq!(bounded.len(), MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT);
+
+        let retained_uids: HashSet<i64> = bounded.iter().map(|e| e.target_uid).collect();
+        for neg_uid in 101..=104_i64 {
+            assert!(
+                retained_uids.contains(&neg_uid),
+                "suppression/negative edge uid={neg_uid} must never be evicted"
+            );
+        }
+        for hi_uid in 1..=20_i64 {
+            assert!(
+                retained_uids.contains(&hi_uid),
+                "high-confidence edge uid={hi_uid} must never be evicted"
+            );
+        }
+        let retained_ambiguous: Vec<i64> = bounded
+            .iter()
+            .filter(|e| {
+                e.polarity == DependencyPolarity::Positive
+                    && !e.is_suppressed_in_closure()
+                    && e.confidence < DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
+            })
+            .map(|e| e.target_uid)
+            .collect();
+        assert_eq!(
+            retained_ambiguous.len(),
+            MAX_AMBIGUOUS_OUTBOUND_EDGES_PER_SOURCE_UNIT
+        );
+        assert_eq!(retained_ambiguous, (201..=208_i64).collect::<Vec<_>>());
+
+        // Second check: 28 high-confidence + 4 negative + 10 ambiguous = 42 edges must keep all
+        // 4 negative + 28 high-confidence and 0 ambiguous (ambiguous never displaces priority).
+        let mut high_heavy = Vec::new();
+        for uid in 1..=28_i64 {
+            high_heavy.push(make_edge(
+                uid,
+                DependencyPolarity::Positive,
+                DependencyRelation::Triggers,
+                EXACT_UNIQUE_EDGE_CONFIDENCE,
+            ));
+        }
+        for uid in 101..=104_i64 {
+            high_heavy.push(make_edge(
+                uid,
+                DependencyPolarity::Negated,
+                DependencyRelation::Triggers,
+                EXACT_AMBIGUOUS_EDGE_CONFIDENCE,
+            ));
+        }
+        for uid in 201..=210_i64 {
+            high_heavy.push(make_edge(
+                uid,
+                DependencyPolarity::Positive,
+                DependencyRelation::References,
+                EXACT_AMBIGUOUS_EDGE_CONFIDENCE,
+            ));
+        }
+        let bounded_high_heavy = bound_outbound_edges_per_source_unit(high_heavy);
+        assert_eq!(bounded_high_heavy.len(), MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT);
+        assert!(
+            !bounded_high_heavy
+                .iter()
+                .any(|e| (201..=210).contains(&e.target_uid)),
+            "ambiguous edges must never displace negative or high-confidence edges"
+        );
+
+        // End-to-end check through `resolve_dependency_edges_locally`:
+        // 20 unique targets + 4 negated targets + 20 ambiguous targets (4 shared 5-way aliases).
+        let mut all_aliases = Vec::new();
+        let mut body_clauses = Vec::new();
+
+        for idx in 1..=20_i64 {
+            let name = format!("星辰秘典第{idx:02}章");
+            let entry = make_world_entry("书B", idx, &name, &[&name], &[], "正文。");
+            all_aliases.extend(extract_entry_entity_aliases(&entry, &[]).1);
+            body_clauses.push(format!("激活【{name}】"));
+        }
+        for idx in 1..=4_i64 {
+            let name = format!("禁忌古咒第{idx:02}式");
+            let entry = make_world_entry("书B", 100 + idx, &name, &[&name], &[], "正文。");
+            all_aliases.extend(extract_entry_entity_aliases(&entry, &[]).1);
+            body_clauses.push(format!("绝不会触发【{name}】"));
+        }
+        let shared_groups = ["暮光徽记", "苍穹残片", "幽谷法阵", "银月信标"];
+        for (g_idx, shared_alias) in shared_groups.iter().enumerate() {
+            for member in 0..5_i64 {
+                let uid = 200 + (g_idx as i64) * 10 + member;
+                let entry = make_world_entry(
+                    "书B",
+                    uid,
+                    &format!("{shared_alias}副本{member}"),
+                    &[shared_alias],
+                    &[],
+                    "正文。",
+                );
+                all_aliases.extend(extract_entry_entity_aliases(&entry, &[]).1);
+            }
+            body_clauses.push(format!("提及{shared_alias}"));
+        }
+
+        let body = body_clauses.join("。");
+        let source = make_world_entry("书B", 999, "总纲枢纽", &["总纲枢纽"], &[], &body);
+        let source_units = [make_unit("书B", 999, "u00:core", "总纲枢纽", &body)];
+        all_aliases.extend(extract_entry_entity_aliases(&source, &source_units).1);
+
+        let (resolved, _) =
+            resolve_dependency_edges_locally(&[(&source, &source_units)], &all_aliases);
+
+        assert_eq!(resolved.len(), MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT);
+        let neg_count = resolved
+            .iter()
+            .filter(|e| {
+                e.polarity == DependencyPolarity::Negated && (101..=104).contains(&e.target_uid)
+            })
+            .count();
+        assert_eq!(neg_count, 4, "all 4 negated targets must survive bounding");
+        let high_count = resolved
+            .iter()
+            .filter(|e| {
+                e.polarity == DependencyPolarity::Positive
+                    && e.confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
+                    && (1..=20).contains(&e.target_uid)
+            })
+            .count();
+        assert_eq!(
+            high_count, 20,
+            "all 20 high-confidence targets must survive bounding"
+        );
+        let ambig_count = resolved
+            .iter()
+            .filter(|e| {
+                e.polarity == DependencyPolarity::Positive
+                    && e.confidence < DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
+            })
+            .count();
+        assert_eq!(
+            ambig_count, MAX_AMBIGUOUS_OUTBOUND_EDGES_PER_SOURCE_UNIT,
+            "positive ambiguous outbound edges must be capped at 8"
+        );
+    }
+
+    #[test]
+    fn bound_outbound_edges_per_source_unit_four_tier_suppression_priority_and_partition_independence()
+     {
+        let make_edge =
+            |target_book: &str,
+             target_uid: i64,
+             polarity: DependencyPolarity,
+             relation: DependencyRelation,
+             confidence: f32,
+             activation_confidence: f32| CompiledDependencyEdge {
+                source_book: "书A".to_string(),
+                source_uid: 1,
+                source_unit_id: "u00:core".to_string(),
+                target_book: target_book.to_string(),
+                target_uid,
+                target_unit_id: String::new(),
+                relation,
+                polarity,
+                confidence,
+                activation_confidence,
+                activation_condition: String::new(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: format!("目标{target_book}_{target_uid}"),
+            };
+
+        // 32 Uncertain (conf=0.96, act=0.58) + 1 Negated (conf=0.96, act=0.05)
+        // + 1 Positive + Supersedes (conf=0.60, act=0.60) on the same source unit:
+        // Tier 0 (Negated + Positive/Supersedes) MUST beat Tier 1 (Uncertain).
+        let mut tier_edges = Vec::new();
+        for uid in 1..=32_i64 {
+            tier_edges.push(make_edge(
+                "书A",
+                uid,
+                DependencyPolarity::Uncertain,
+                DependencyRelation::Triggers,
+                0.96,
+                0.58,
+            ));
+        }
+        tier_edges.push(make_edge(
+            "书A",
+            501,
+            DependencyPolarity::Negated,
+            DependencyRelation::Triggers,
+            0.96,
+            0.05,
+        ));
+        tier_edges.push(make_edge(
+            "书A",
+            502,
+            DependencyPolarity::Positive,
+            DependencyRelation::Supersedes,
+            0.60,
+            0.60,
+        ));
+
+        let bounded = bound_outbound_edges_per_source_unit(tier_edges);
+        assert_eq!(bounded.len(), MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT);
+        assert!(
+            bounded
+                .iter()
+                .any(|e| e.target_uid == 501 && e.polarity == DependencyPolarity::Negated),
+            "Tier 0 Negated edge must not be evicted by Tier 1 Uncertain edges: {bounded:?}"
+        );
+        assert!(
+            bounded.iter().any(|e| {
+                e.target_uid == 502
+                    && e.polarity == DependencyPolarity::Positive
+                    && e.relation == DependencyRelation::Supersedes
+            }),
+            "Tier 0 Positive+Supersedes edge must not be evicted by Tier 1 Uncertain edges: {bounded:?}"
+        );
+        let retained_uncertain = bounded
+            .iter()
+            .filter(|e| e.polarity == DependencyPolarity::Uncertain)
+            .count();
+        assert_eq!(retained_uncertain, 30);
+
+        // Positive + Supersedes (conf=0.60, act=0.60) must NOT consume the 8-edge ambiguous quota:
+        // 8 positive ambiguous edges + 1 Positive + Supersedes -> all 9 retained.
+        let mut quota_edges = Vec::new();
+        for uid in 1..=8_i64 {
+            quota_edges.push(make_edge(
+                "书A",
+                uid,
+                DependencyPolarity::Positive,
+                DependencyRelation::References,
+                0.60,
+                0.60,
+            ));
+        }
+        quota_edges.push(make_edge(
+            "书A",
+            601,
+            DependencyPolarity::Positive,
+            DependencyRelation::Supersedes,
+            0.60,
+            0.60,
+        ));
+        let bounded_quota = bound_outbound_edges_per_source_unit(quota_edges);
+        assert_eq!(
+            bounded_quota.len(),
+            9,
+            "8 positive ambiguous edges + 1 Positive+Supersedes must all be retained"
+        );
+        assert!(bounded_quota.iter().any(|e| e.target_uid == 601));
+
+        // Partition independence: 32 intra-book edges and 32 cross-book edges on the same source
+        // unit must be bounded independently so cross-book edges never evict intra-book edges.
+        let mut dual_partition = Vec::new();
+        for uid in 1..=34_i64 {
+            dual_partition.push(make_edge(
+                "书A",
+                uid,
+                DependencyPolarity::Positive,
+                DependencyRelation::Triggers,
+                0.90,
+                0.90,
+            ));
+            dual_partition.push(make_edge(
+                "书B",
+                uid,
+                DependencyPolarity::Positive,
+                DependencyRelation::Triggers,
+                0.96,
+                0.96,
+            ));
+        }
+        let bounded_dual = bound_outbound_edges_per_source_unit(dual_partition);
+        let intra_count = bounded_dual
+            .iter()
+            .filter(|e| e.target_book == "书A")
+            .count();
+        let cross_count = bounded_dual
+            .iter()
+            .filter(|e| e.target_book == "书B")
+            .count();
+        assert_eq!(intra_count, MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT);
+        assert_eq!(cross_count, MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT);
+        assert_eq!(bounded_dual.len(), MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT * 2);
+    }
+
+    #[test]
+    fn direct_scan_exceeds_target_cap_matches_exact_resolution_semantics() {
+        let make_entry_target = |raw: &str| EntryAliasTarget {
+            entry_level_raws: vec![raw.to_string()],
+            unit_raws: BTreeMap::new(),
+        };
+
+        // (a) 12 cross-book entries (both sorting before and after `source_book`) -> true.
+        for (source_book, cross_book) in [("BookA", "BookZ"), ("BookZ", "BookA")] {
+            let mut target_map = BTreeMap::new();
+            for uid in 1..=12_i64 {
+                target_map.insert((cross_book.to_string(), uid), make_entry_target("共享秘典"));
+            }
+            let resolved = resolve_exact_targets_for_source(source_book, 999, "u0", &target_map);
+            let exceeds = direct_scan_exceeds_target_cap(
+                source_book,
+                999,
+                "u0",
+                &target_map,
+                MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS,
+            );
+            assert!(exceeds);
+            assert_eq!(exceeds, resolved.len() > MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS);
+        }
+
+        // (b) 1 same-book entry + 12 cross-book entries -> false (same-book precedence wins!).
+        for (source_book, cross_book) in [("BookA", "BookZ"), ("BookZ", "BookA")] {
+            let mut target_map = BTreeMap::new();
+            target_map.insert((source_book.to_string(), 1), make_entry_target("共享秘典"));
+            for uid in 1..=12_i64 {
+                target_map.insert((cross_book.to_string(), uid), make_entry_target("共享秘典"));
+            }
+            let resolved = resolve_exact_targets_for_source(source_book, 999, "u0", &target_map);
+            let exceeds = direct_scan_exceeds_target_cap(
+                source_book,
+                999,
+                "u0",
+                &target_map,
+                MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS,
+            );
+            assert_eq!(resolved.len(), 1);
+            assert!(!exceeds);
+            assert_eq!(exceeds, resolved.len() > MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS);
+        }
+
+        // (c) Same-entry multi-unit sibling case:
+        // 1 entry with 10 sibling units sharing an alias -> exceeds cap (10 > 8).
+        let mut sibling_heavy = BTreeMap::new();
+        let mut unit_raws = BTreeMap::new();
+        unit_raws.insert("u0".to_string(), vec!["同条子单元".to_string()]);
+        for idx in 1..=10_usize {
+            unit_raws.insert(format!("u{idx}"), vec!["同条子单元".to_string()]);
+        }
+        sibling_heavy.insert(
+            ("BookA".to_string(), 42),
+            EntryAliasTarget {
+                entry_level_raws: Vec::new(),
+                unit_raws,
+            },
+        );
+        let resolved_siblings = resolve_exact_targets_for_source("BookA", 42, "u0", &sibling_heavy);
+        let exceeds_siblings = direct_scan_exceeds_target_cap(
+            "BookA",
+            42,
+            "u0",
+            &sibling_heavy,
+            MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS,
+        );
+        assert_eq!(resolved_siblings.len(), 10);
+        assert!(exceeds_siblings);
+        assert_eq!(
+            exceeds_siblings,
+            resolved_siblings.len() > MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS
+        );
+
+        // Self-loop exclusion when source_unit_id is empty: same-entry is excluded, so 12
+        // cross-book targets take effect -> true.
+        let mut self_plus_cross = sibling_heavy.clone();
+        for uid in 1..=12_i64 {
+            self_plus_cross.insert(("BookB".to_string(), uid), make_entry_target("同条子单元"));
+        }
+        let resolved_empty_unit =
+            resolve_exact_targets_for_source("BookA", 42, "", &self_plus_cross);
+        let exceeds_empty_unit = direct_scan_exceeds_target_cap(
+            "BookA",
+            42,
+            "",
+            &self_plus_cross,
+            MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS,
+        );
+        assert_eq!(resolved_empty_unit.len(), 12);
+        assert!(exceeds_empty_unit);
+        assert_eq!(
+            exceeds_empty_unit,
+            resolved_empty_unit.len() > MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS
+        );
+
+        // 1 valid same-entry sibling + 12 cross-book entries -> same-book sibling wins (1 <= 8) -> false.
+        let mut one_sibling_plus_cross = BTreeMap::new();
+        let mut two_units = BTreeMap::new();
+        two_units.insert("u0".to_string(), vec!["同条子单元".to_string()]);
+        two_units.insert("u1".to_string(), vec!["同条子单元".to_string()]);
+        one_sibling_plus_cross.insert(
+            ("BookZ".to_string(), 42),
+            EntryAliasTarget {
+                entry_level_raws: Vec::new(),
+                unit_raws: two_units,
+            },
+        );
+        for uid in 1..=12_i64 {
+            one_sibling_plus_cross
+                .insert(("BookA".to_string(), uid), make_entry_target("同条子单元"));
+        }
+        let resolved_one_sib =
+            resolve_exact_targets_for_source("BookZ", 42, "u0", &one_sibling_plus_cross);
+        let exceeds_one_sib = direct_scan_exceeds_target_cap(
+            "BookZ",
+            42,
+            "u0",
+            &one_sibling_plus_cross,
+            MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS,
+        );
+        assert_eq!(resolved_one_sib.len(), 1);
+        assert!(!exceeds_one_sib);
+        assert_eq!(
+            exceeds_one_sib,
+            resolved_one_sib.len() > MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS
         );
     }
 }

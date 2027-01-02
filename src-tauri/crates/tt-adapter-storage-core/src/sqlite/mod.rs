@@ -31,6 +31,8 @@ const DEFAULT_CACHE_SIZE_KIB: i64 = -8_192;
 const READER_CACHE_SIZE_KIB: i64 = -2_048;
 const BULK_MIGRATION_CACHE_SIZE_KIB: i64 = -65_536;
 const DEFAULT_WAL_AUTOCHECKPOINT: i64 = 4_000;
+const COMPACT_FREE_SPACE_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
+const AUTO_COMPACT_COOLDOWN_MS: u64 = 60_000;
 
 pub fn map_sqlite_error(context: &str, error: rusqlite::Error) -> DomainError {
     DomainError::InternalError(format!("{}: {}", context, error))
@@ -190,6 +192,48 @@ pub fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn now_epoch_ms_u64() -> u64 {
+    u64::try_from(now_epoch_ms()).unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn available_disk_space_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let target = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ if path.is_dir() => path,
+        _ => Path::new("."),
+    };
+    let c_path = CString::new(target.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    Some((stat.f_bavail as u64).saturating_mul(block_size))
+}
+
+#[cfg(not(unix))]
+fn available_disk_space_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn has_enough_disk_space_for_vacuum(total_bytes: u64, available_bytes: Option<u64>) -> bool {
+    match available_bytes {
+        Some(avail) => avail >= total_bytes.saturating_add(COMPACT_FREE_SPACE_MARGIN_BYTES),
+        None => true,
+    }
+}
+
 pub fn library_db_path(data_root: &Path) -> PathBuf {
     data_root.join("_tauritavern").join("library.db")
 }
@@ -254,10 +298,90 @@ fn configure_reader_connection(conn: &Connection) -> Result<(), DomainError> {
 }
 
 fn should_compact_after_migration(total_bytes: u64, reclaimable_bytes: u64) -> bool {
-    const LIMIT: u64 = 64 * 1024 * 1024;
+    const SMALL_DB_LIMIT: u64 = 64 * 1024 * 1024;
+    const ABSOLUTE_RECLAIM_LIMIT: u64 = 128 * 1024 * 1024;
     reclaimable_bytes > 0
-        && (total_bytes <= LIMIT
-            || (reclaimable_bytes >= LIMIT && reclaimable_bytes.saturating_mul(4) >= total_bytes))
+        && (total_bytes <= SMALL_DB_LIMIT
+            || reclaimable_bytes >= ABSOLUTE_RECLAIM_LIMIT
+            || (reclaimable_bytes >= SMALL_DB_LIMIT
+                && reclaimable_bytes.saturating_mul(4) >= total_bytes))
+}
+
+fn read_compaction_metrics(conn: &Connection) -> Result<(u64, u64), DomainError> {
+    let (page_size, page_count, freelist_count): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT page_size FROM pragma_page_size), (SELECT page_count FROM pragma_page_count), (SELECT freelist_count FROM pragma_freelist_count)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| map_sqlite_error("Read SQLite compaction metrics", error))?;
+    let page_bytes = page_size.max(0) as u64;
+    let total_bytes = page_bytes.saturating_mul(page_count.max(0) as u64);
+    let reclaimable_bytes = page_bytes.saturating_mul(freelist_count.max(0) as u64);
+    Ok((total_bytes, reclaimable_bytes))
+}
+
+fn run_compaction_on_writer_conn_with<F>(
+    conn: &Connection,
+    vacuum_op: F,
+) -> Result<bool, DomainError>
+where
+    F: FnOnce(&Connection) -> Result<(), DomainError>,
+{
+    // Step 1: Verify WAL can be truncated before running VACUUM; if an active WAL reader
+    // pins an older snapshot, skip without falsely claiming physical space was reclaimed.
+    if let Err(error) = checkpoint_connection_truncate(conn) {
+        if matches!(error, DomainError::InvalidData(_)) {
+            tracing::info!(
+                error = %error,
+                "Skipped SQLite compaction because an active WAL reader blocked pre-VACUUM checkpoint truncation"
+            );
+            return Ok(false);
+        }
+        return Err(error);
+    }
+
+    // Step 2: Configure temporary compaction PRAGMAs and run VACUUM.
+    let prep_result = conn
+        .execute_batch(&format!(
+            "PRAGMA temp_store = FILE; PRAGMA cache_size = {BULK_MIGRATION_CACHE_SIZE_KIB};"
+        ))
+        .map_err(|error| map_sqlite_error("Failed to configure SQLite compaction PRAGMAs", error));
+    let vacuum_result = match prep_result {
+        Ok(()) => vacuum_op(conn),
+        Err(error) => Err(error),
+    };
+
+    // Step 3: Always restore normal writer PRAGMAs, even when VACUUM fails.
+    let restore_result = conn.execute_batch(&format!(
+        "PRAGMA temp_store = MEMORY; PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB}; PRAGMA shrink_memory;"
+    ));
+    if let Err(error) = restore_result {
+        tracing::warn!("Failed to restore SQLite connection PRAGMAs after compaction: {error}");
+    }
+
+    vacuum_result?;
+
+    // Step 4: Verify post-VACUUM WAL truncation completed before reporting success.
+    if let Err(error) = checkpoint_connection_truncate(conn) {
+        if matches!(error, DomainError::InvalidData(_)) {
+            tracing::warn!(
+                error = %error,
+                "SQLite VACUUM finished, but an active WAL reader blocked post-VACUUM checkpoint truncation"
+            );
+            return Ok(false);
+        }
+        return Err(error);
+    }
+
+    Ok(true)
+}
+
+fn run_compaction_on_writer_conn(conn: &Connection) -> Result<bool, DomainError> {
+    run_compaction_on_writer_conn_with(conn, |c| {
+        c.execute_batch("VACUUM;")
+            .map_err(|error| map_sqlite_error("Failed to run SQLite VACUUM compaction", error))
+    })
 }
 
 fn open_writer_connection(db_path: &Path) -> Result<Connection, DomainError> {
@@ -289,43 +413,40 @@ fn open_writer_connection_with_progress(
     configure_writer_connection(&conn)?;
     let needs_vacuum = schema::apply_migrations(&mut conn, db_path, on_stage)?;
     if needs_vacuum {
-        let (page_size, page_count, freelist_count): (i64, i64, i64) = conn
-            .query_row(
-                "SELECT (SELECT page_size FROM pragma_page_size), (SELECT page_count FROM pragma_page_count), (SELECT freelist_count FROM pragma_freelist_count)",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(|error| map_sqlite_error("Read SQLite compaction metrics", error))?;
-        let total_bytes = (page_size.max(0) as u64).saturating_mul(page_count.max(0) as u64);
-        let reclaimable_bytes =
-            (page_size.max(0) as u64).saturating_mul(freelist_count.max(0) as u64);
+        let (total_bytes, reclaimable_bytes) = read_compaction_metrics(&conn)?;
         if should_compact_after_migration(total_bytes, reclaimable_bytes) {
-            on_stage("migrating_compact");
-            let started = std::time::Instant::now();
-            let vacuum_result = conn.execute_batch(&format!(
-                "PRAGMA temp_store = FILE; PRAGMA cache_size = {BULK_MIGRATION_CACHE_SIZE_KIB}; PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"
-            ));
-            let restore_result = conn.execute_batch(&format!(
-                "PRAGMA temp_store = MEMORY; PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB}; PRAGMA shrink_memory;"
-            ));
-            match vacuum_result {
-                Ok(()) => tracing::info!(
-                    total_bytes,
-                    reclaimable_bytes,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "SQLite migration compaction completed"
-                ),
-                Err(error) => tracing::warn!(
-                    total_bytes,
-                    reclaimable_bytes,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Failed to compact SQLite database after schema upgrade: {error}"
-                ),
-            }
-            if let Err(error) = restore_result {
+            let available_bytes = available_disk_space_bytes(db_path);
+            if !has_enough_disk_space_for_vacuum(total_bytes, available_bytes) {
                 tracing::warn!(
-                    "Failed to restore SQLite connection PRAGMAs after compaction: {error}"
+                    total_bytes,
+                    reclaimable_bytes,
+                    available_bytes = available_bytes.unwrap_or(0),
+                    required_bytes = total_bytes.saturating_add(COMPACT_FREE_SPACE_MARGIN_BYTES),
+                    "Skipped SQLite migration compaction due to insufficient free disk space"
                 );
+            } else {
+                on_stage("migrating_compact");
+                let started = std::time::Instant::now();
+                match run_compaction_on_writer_conn(&conn) {
+                    Ok(true) => tracing::info!(
+                        total_bytes,
+                        reclaimable_bytes,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "SQLite migration compaction completed"
+                    ),
+                    Ok(false) => tracing::info!(
+                        total_bytes,
+                        reclaimable_bytes,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "SQLite migration compaction skipped or WAL truncation incomplete due to active reader"
+                    ),
+                    Err(error) => tracing::warn!(
+                        total_bytes,
+                        reclaimable_bytes,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "Failed to compact SQLite database after schema upgrade: {error}"
+                    ),
+                }
             }
         } else {
             tracing::info!(
@@ -572,6 +693,7 @@ pub struct SqliteLibrary {
     maintenance: Arc<RwLock<()>>,
     reopen_epoch: AtomicU64,
     mutation_epoch: AtomicU64,
+    last_auto_compact_ms: Arc<AtomicU64>,
     write_quarantine: Mutex<Option<String>>,
 }
 
@@ -731,6 +853,7 @@ impl SqliteLibrary {
             maintenance: Arc::new(RwLock::new(())),
             reopen_epoch: AtomicU64::new(1),
             mutation_epoch: AtomicU64::new(1),
+            last_auto_compact_ms: Arc::new(AtomicU64::new(0)),
             write_quarantine: Mutex::new(None),
         }))
     }
@@ -1225,6 +1348,81 @@ impl SqliteLibrary {
         Ok(())
     }
 
+    /// Reclaims free SQLite pages back to the OS via `VACUUM` + `wal_checkpoint(TRUNCATE)`
+    /// when freelist bytes meet either `absolute_reclaimable_bytes` (when `> 0`) or both
+    /// `min_reclaimable_bytes` and `min_ratio_percent` of the total database size.
+    ///
+    /// Enforces a per-library cooldown (`AUTO_COMPACT_COOLDOWN_MS`), a free-disk-space safety
+    /// margin (`total_bytes + 64 MiB`), and verified WAL truncation before reporting `Ok(true)`.
+    pub async fn compact_if_reclaimable(
+        self: &Arc<Self>,
+        min_reclaimable_bytes: u64,
+        min_ratio_percent: u64,
+        absolute_reclaimable_bytes: u64,
+    ) -> Result<bool, DomainError> {
+        let now_ms = now_epoch_ms_u64();
+        let last_ms = self.last_auto_compact_ms.load(Ordering::Acquire);
+        if last_ms > 0 && now_ms.saturating_sub(last_ms) < AUTO_COMPACT_COOLDOWN_MS {
+            return Ok(false);
+        }
+
+        let db_path = self.db_path.clone();
+        let last_auto_compact_ms = Arc::clone(&self.last_auto_compact_ms);
+        self.write_async(move |conn| {
+            let now_ms = now_epoch_ms_u64();
+            let last_ms = last_auto_compact_ms.load(Ordering::Acquire);
+            if last_ms > 0 && now_ms.saturating_sub(last_ms) < AUTO_COMPACT_COOLDOWN_MS {
+                return Ok(false);
+            }
+
+            let (total_bytes, reclaimable_bytes) = read_compaction_metrics(conn)?;
+            let should_compact = reclaimable_bytes > 0
+                && ((absolute_reclaimable_bytes > 0
+                    && reclaimable_bytes >= absolute_reclaimable_bytes)
+                    || (reclaimable_bytes >= min_reclaimable_bytes
+                        && reclaimable_bytes.saturating_mul(100)
+                            >= total_bytes.saturating_mul(min_ratio_percent)));
+            if !should_compact {
+                return Ok(false);
+            }
+
+            let available_bytes = available_disk_space_bytes(&db_path);
+            if !has_enough_disk_space_for_vacuum(total_bytes, available_bytes) {
+                tracing::warn!(
+                    total_bytes,
+                    reclaimable_bytes,
+                    available_bytes = available_bytes.unwrap_or(0),
+                    required_bytes = total_bytes.saturating_add(COMPACT_FREE_SPACE_MARGIN_BYTES),
+                    "Skipped SQLite space reclamation compaction due to insufficient free disk space"
+                );
+                return Ok(false);
+            }
+
+            let started = std::time::Instant::now();
+            let mut vacuum_attempted = false;
+            let compact_result = run_compaction_on_writer_conn_with(conn, |c| {
+                vacuum_attempted = true;
+                c.execute_batch("VACUUM;").map_err(|error| {
+                    map_sqlite_error("Failed to run SQLite VACUUM compaction", error)
+                })
+            });
+            if vacuum_attempted {
+                last_auto_compact_ms.store(now_epoch_ms_u64().max(1), Ordering::Release);
+            }
+            let compacted = compact_result?;
+            if compacted {
+                tracing::info!(
+                    total_bytes,
+                    reclaimable_bytes,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "SQLite space reclamation compaction completed"
+                );
+            }
+            Ok(compacted)
+        })
+        .await
+    }
+
     /// Produces a standalone, consistent, compacted SQLite snapshot at `dest_path`
     /// via staged `VACUUM INTO`, verifying integrity before publishing.
     pub fn vacuum_into_snapshot(&self, dest_path: &Path) -> Result<(), DomainError> {
@@ -1468,6 +1666,352 @@ mod tests {
         assert!(!should_compact_after_migration(512 * MIB, 63 * MIB));
         assert!(!should_compact_after_migration(512 * MIB, 127 * MIB));
         assert!(should_compact_after_migration(512 * MIB, 128 * MIB));
+        // Large DBs (>= 1 GiB) still compact when at least 128 MiB is reclaimable.
+        assert!(should_compact_after_migration(1700 * MIB, 128 * MIB));
+        assert!(!should_compact_after_migration(1700 * MIB, 127 * MIB));
+        assert!(should_compact_after_migration(256 * MIB, 64 * MIB));
+    }
+
+    #[tokio::test]
+    async fn compact_if_reclaimable_respects_thresholds_and_shrinks_db_file() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+
+        // Fresh DB has no freelist pages -> returns Ok(false).
+        assert!(
+            !library
+                .compact_if_reclaimable(4096, 1, 4096)
+                .await
+                .expect("compact on empty freelist")
+        );
+
+        // Insert ~1 MiB of payload rows into `chat_backups` and checkpoint to materialize on disk.
+        let payload = vec![0x5Au8; 64 * 1024];
+        library
+            .tx_async(move |tx| {
+                for idx in 0..16_i64 {
+                    tx.execute(
+                        "INSERT INTO chat_backups (
+                            file_name, backup_kind, prefix, source_name, content_sig, format,
+                            byte_size, compressed_size, message_count, last_message_preview,
+                            last_message_date, created_at_ms, payload
+                         ) VALUES (?1, 'character', 'chat_Big', 'Big/c1', ?1, 'plain', ?2, ?2, 1, '', '', ?3, ?4)",
+                        rusqlite::params![
+                            format!("big_{idx}.jsonl"),
+                            payload.len() as i64,
+                            idx,
+                            payload.as_slice(),
+                        ],
+                    )
+                    .map_err(|e| map_sqlite_error("seed large backup row", e))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed large rows");
+        library
+            .checkpoint_truncate(false)
+            .expect("checkpoint seeded rows");
+        let size_with_rows = fs::metadata(library.db_path()).expect("stat db").len();
+
+        // Delete all seeded rows so freelist pages accumulate, then checkpoint.
+        library
+            .write_async(|conn| {
+                conn.execute("DELETE FROM chat_backups", [])
+                    .map_err(|e| map_sqlite_error("delete large backup rows", e))?;
+                Ok(())
+            })
+            .await
+            .expect("delete large rows");
+        library
+            .checkpoint_truncate(false)
+            .expect("checkpoint after delete");
+
+        // Threshold higher than freelist -> skipped (returns Ok(false)).
+        assert!(
+            !library
+                .compact_if_reclaimable(64 * 1024 * 1024, 99, 64 * 1024 * 1024)
+                .await
+                .expect("skip when below threshold")
+        );
+
+        // Threshold met -> compacts (returns Ok(true)) and measurably shrinks physical `.db` file.
+        assert!(
+            library
+                .compact_if_reclaimable(64 * 1024, 15, 0)
+                .await
+                .expect("compact when reclaimable threshold met")
+        );
+        let size_after_compact = fs::metadata(library.db_path())
+            .expect("stat compacted db")
+            .len();
+        assert!(
+            size_after_compact < size_with_rows / 2,
+            "expected physical DB file to shrink significantly ({size_after_compact} < {} / 2)",
+            size_with_rows
+        );
+
+        // Verify PRAGMAs were restored after compaction.
+        let (cache_size, temp_store): (i64, i64) = library
+            .with_write(|conn| {
+                let cache: i64 = conn
+                    .pragma_query_value(None, "cache_size", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read cache_size", e))?;
+                let temp: i64 = conn
+                    .pragma_query_value(None, "temp_store", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read temp_store", e))?;
+                Ok((cache, temp))
+            })
+            .expect("read restored pragmas");
+        assert_eq!(cache_size, DEFAULT_CACHE_SIZE_KIB);
+        assert_eq!(temp_store, 2);
+    }
+
+    #[tokio::test]
+    async fn compact_if_reclaimable_skips_when_wal_reader_blocks_truncation_and_succeeds_after_release()
+     {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+
+        // Seed ~1 MiB of rows and checkpoint so the physical DB file grows on disk.
+        let payload = vec![0xA5u8; 64 * 1024];
+        library
+            .tx_async(move |tx| {
+                for idx in 0..16_i64 {
+                    tx.execute(
+                        "INSERT INTO chat_backups (
+                            file_name, backup_kind, prefix, source_name, content_sig, format,
+                            byte_size, compressed_size, message_count, last_message_preview,
+                            last_message_date, created_at_ms, payload
+                         ) VALUES (?1, 'character', 'chat_Busy', 'Busy/c1', ?1, 'plain', ?2, ?2, 1, '', '', ?3, ?4)",
+                        rusqlite::params![
+                            format!("busy_{idx}.jsonl"),
+                            payload.len() as i64,
+                            idx,
+                            payload.as_slice(),
+                        ],
+                    )
+                    .map_err(|e| map_sqlite_error("seed busy backup row", e))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed rows");
+        library
+            .checkpoint_truncate(false)
+            .expect("checkpoint seeded rows");
+        let size_with_rows = fs::metadata(library.db_path()).expect("stat db").len();
+
+        // Pin an older WAL snapshot on an external reader BEFORE deleting rows.
+        let external_reader =
+            open_reader_connection(library.db_path()).expect("open external reader");
+        external_reader
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM chat_backups;")
+            .expect("pin WAL snapshot");
+
+        // Delete rows so freelist pages exist in WAL while the reader blocks WAL truncation.
+        library
+            .write_async(|conn| {
+                conn.execute("DELETE FROM chat_backups", [])
+                    .map_err(|e| map_sqlite_error("delete busy backup rows", e))?;
+                Ok(())
+            })
+            .await
+            .expect("delete rows");
+
+        // Compaction MUST return Ok(false) rather than falsely claiming truncation/reclamation.
+        assert!(
+            !library
+                .compact_if_reclaimable(64 * 1024, 15, 0)
+                .await
+                .expect("busy reader skip should return Ok(false)"),
+            "compact_if_reclaimable must return Ok(false) when active WAL reader blocks truncation"
+        );
+        // Busy-reader skip must NOT arm the cooldown.
+        assert_eq!(
+            library.last_auto_compact_ms.load(Ordering::Acquire),
+            0,
+            "busy-reader skip must not record auto-compact cooldown"
+        );
+
+        // Release the reader snapshot; retry now succeeds and physically shrinks library.db.
+        external_reader
+            .execute_batch("ROLLBACK;")
+            .expect("release reader snapshot");
+        drop(external_reader);
+
+        assert!(
+            library
+                .compact_if_reclaimable(64 * 1024, 15, 0)
+                .await
+                .expect("compact after reader release"),
+            "compact_if_reclaimable must succeed once WAL reader releases"
+        );
+        let size_after_compact = fs::metadata(library.db_path())
+            .expect("stat compacted db")
+            .len();
+        assert!(
+            size_after_compact < size_with_rows / 2,
+            "expected physical DB file to shrink significantly ({size_after_compact} < {} / 2)",
+            size_with_rows
+        );
+    }
+
+    #[test]
+    fn run_compaction_on_writer_conn_with_restores_pragmas_and_keeps_writer_usable_after_vacuum_error()
+     {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+        library.set_meta("before_fail", "1").expect("seed meta");
+
+        library
+            .with_write(|conn| {
+                let err = run_compaction_on_writer_conn_with(conn, |c| {
+                    let temp_during: i64 =
+                        c.pragma_query_value(None, "temp_store", |r| r.get(0))
+                            .map_err(|e| map_sqlite_error("read temp_store during vacuum", e))?;
+                    let cache_during: i64 = c
+                        .pragma_query_value(None, "cache_size", |r| r.get(0))
+                        .map_err(|e| map_sqlite_error("read cache_size during vacuum", e))?;
+                    assert_eq!(temp_during, 1, "temp_store must be FILE (1) during VACUUM");
+                    assert_eq!(cache_during, BULK_MIGRATION_CACHE_SIZE_KIB);
+                    Err(DomainError::InternalError(
+                        "injected VACUUM failure".to_string(),
+                    ))
+                })
+                .expect_err("injected VACUUM error must propagate");
+                assert!(err.to_string().contains("injected VACUUM failure"));
+
+                let temp_after: i64 = conn
+                    .pragma_query_value(None, "temp_store", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read restored temp_store", e))?;
+                let cache_after: i64 = conn
+                    .pragma_query_value(None, "cache_size", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read restored cache_size", e))?;
+                assert_eq!(temp_after, 2, "temp_store must be restored to MEMORY (2)");
+                assert_eq!(cache_after, DEFAULT_CACHE_SIZE_KIB);
+                Ok(())
+            })
+            .expect("verify pragma restore after VACUUM failure");
+
+        // Subsequent writes and reads on the same writer connection must still succeed cleanly.
+        library
+            .set_meta("after_failed_vacuum", "still_healthy")
+            .expect("write after failed VACUUM");
+        assert_eq!(
+            library
+                .get_meta("after_failed_vacuum")
+                .expect("read after failed VACUUM")
+                .as_deref(),
+            Some("still_healthy")
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_if_reclaimable_enforces_cooldown_between_back_to_back_compactions() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+
+        async fn seed_and_delete_round(library: &Arc<SqliteLibrary>, tag: &'static str) {
+            let payload = vec![0x3Cu8; 64 * 1024];
+            library
+                .tx_async(move |tx| {
+                    for idx in 0..16_i64 {
+                        tx.execute(
+                            "INSERT INTO chat_backups (
+                                file_name, backup_kind, prefix, source_name, content_sig, format,
+                                byte_size, compressed_size, message_count, last_message_preview,
+                                last_message_date, created_at_ms, payload
+                             ) VALUES (?1, 'character', 'chat_Cool', 'Cool/c1', ?1, 'plain', ?2, ?2, 1, '', '', ?3, ?4)",
+                            rusqlite::params![
+                                format!("{tag}_{idx}.jsonl"),
+                                payload.len() as i64,
+                                idx,
+                                payload.as_slice(),
+                            ],
+                        )
+                        .map_err(|e| map_sqlite_error("seed cooldown row", e))?;
+                    }
+                    Ok(())
+                })
+                .await
+                .expect("seed cooldown rows");
+            library
+                .checkpoint_truncate(false)
+                .expect("checkpoint seeded cooldown rows");
+            library
+                .write_async(|conn| {
+                    conn.execute("DELETE FROM chat_backups", [])
+                        .map_err(|e| map_sqlite_error("delete cooldown rows", e))?;
+                    Ok(())
+                })
+                .await
+                .expect("delete cooldown rows");
+            library
+                .checkpoint_truncate(false)
+                .expect("checkpoint deleted cooldown rows");
+        }
+
+        // First round compacts and arms the 60s cooldown.
+        seed_and_delete_round(&library, "round1").await;
+        assert!(
+            library
+                .compact_if_reclaimable(64 * 1024, 15, 0)
+                .await
+                .expect("first compaction")
+        );
+        let recorded_ms = library.last_auto_compact_ms.load(Ordering::Acquire);
+        assert!(recorded_ms > 0);
+
+        // Immediate second round is skipped by cooldown despite reclaimable pages.
+        seed_and_delete_round(&library, "round2").await;
+        assert!(
+            !library
+                .compact_if_reclaimable(64 * 1024, 15, 0)
+                .await
+                .expect("second compaction skipped by cooldown"),
+            "second back-to-back compaction within 60s must be skipped"
+        );
+
+        // Once cooldown has elapsed, compaction runs again.
+        library.last_auto_compact_ms.store(
+            recorded_ms.saturating_sub(AUTO_COMPACT_COOLDOWN_MS + 1),
+            Ordering::Release,
+        );
+        assert!(
+            library
+                .compact_if_reclaimable(64 * 1024, 15, 0)
+                .await
+                .expect("compaction after cooldown expires")
+        );
+    }
+
+    #[test]
+    fn free_space_guardrail_for_vacuum_enforces_safety_margin() {
+        const MIB: u64 = 1024 * 1024;
+        let total = 200 * MIB;
+        let required = total + COMPACT_FREE_SPACE_MARGIN_BYTES;
+
+        assert!(has_enough_disk_space_for_vacuum(total, Some(required)));
+        assert!(has_enough_disk_space_for_vacuum(total, Some(required + 1)));
+        assert!(!has_enough_disk_space_for_vacuum(total, Some(required - 1)));
+        assert!(!has_enough_disk_space_for_vacuum(total, Some(total)));
+        assert!(has_enough_disk_space_for_vacuum(total, None));
+        assert!(!has_enough_disk_space_for_vacuum(
+            u64::MAX,
+            Some(u64::MAX - 1)
+        ));
+
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().expect("create temp dir");
+            let probe_path = temp.path().join("library.db");
+            let avail = available_disk_space_bytes(&probe_path);
+            assert!(
+                avail.is_some_and(|bytes| bytes > 0),
+                "expected positive available disk space on unix, got {avail:?}"
+            );
+        }
     }
 
     #[test]

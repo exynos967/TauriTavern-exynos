@@ -1117,8 +1117,7 @@ pub fn list_compiled_dependencies_for_sources_conn(
 /// Loads up to `limit` compiled outbound dependency edges for `source_keys`, filtering
 /// `(scope_hash = '' OR scope_hash = ?scope_hash)` (or each book's active scope when `scope_hash`
 /// is empty) AND optionally restricting `source_unit_id` to `''` or a member of `source_unit_ids`
-/// **BEFORE SQL `LIMIT`** using `idx_world_ir_dependencies_source_unit_scope` /
-/// `idx_world_ir_dependencies_source_scope`.
+/// **BEFORE SQL `LIMIT`** using `idx_world_ir_dependencies_source_unit_scope`.
 pub fn list_compiled_dependencies_for_sources_in_scope_conn(
     conn: &Connection,
     source_keys: &[(String, i64)],
@@ -1628,7 +1627,7 @@ pub fn list_books_with_graph_scope_referencing_conn(
 
 fn build_dependencies_for_targets_sql(target_placeholders: &str) -> String {
     // Unary `+source_book` acts as SQLite's documented ordering barrier so the planner never
-    // chooses a full index scan on `idx_world_ir_dependencies_source` merely to avoid sorting,
+    // chooses a full index scan on `idx_world_ir_dependencies_source_unit_scope` merely to avoid sorting,
     // preserving exact lexicographical `source_book ASC` order while guaranteeing indexed lookup
     // via `idx_world_ir_dependencies_target (target_book=?)`.
     format!(
@@ -6186,7 +6185,7 @@ mod tests {
         assert_eq!(top2[0], deps_a[0]); // 0.96
         assert_eq!(top2[1], deps_b[0]); // 0.85
 
-        // Verify EXPLAIN QUERY PLAN uses `idx_world_ir_dependencies_source` (zero full-table scan).
+        // Verify EXPLAIN QUERY PLAN uses `idx_world_ir_dependencies_source_unit_scope` (zero full-table scan).
         let uid_placeholders = sql_numbered_placeholders(2, 2);
         let explain_sql = format!(
             "EXPLAIN QUERY PLAN {}",
@@ -6204,8 +6203,8 @@ mod tests {
         assert!(
             plans
                 .iter()
-                .any(|d| d.contains("idx_world_ir_dependencies_source")),
-            "list_compiled_dependencies_for_sources must use idx_world_ir_dependencies_source, got: {plans:?}"
+                .any(|d| d.contains("idx_world_ir_dependencies_source_unit_scope")),
+            "list_compiled_dependencies_for_sources must use idx_world_ir_dependencies_source_unit_scope, got: {plans:?}"
         );
         assert!(
             !plans
@@ -7683,8 +7682,8 @@ mod tests {
         assert!(
             scope_plans
                 .iter()
-                .any(|d| d.contains("idx_world_ir_dependencies_source_scope")),
-            "expected idx_world_ir_dependencies_source_scope, got {scope_plans:?}"
+                .any(|d| d.contains("idx_world_ir_dependencies_source_unit_scope")),
+            "expected idx_world_ir_dependencies_source_unit_scope, got {scope_plans:?}"
         );
         assert!(
             !scope_plans

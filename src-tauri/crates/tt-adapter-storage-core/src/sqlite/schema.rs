@@ -12,7 +12,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
@@ -431,12 +431,8 @@ CREATE TABLE IF NOT EXISTS world_ir_book_scope_views (
 const WORLD_IR_V15_INDEXES_DDL: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_world_ir_entity_aliases_norm
     ON world_ir_entity_aliases(alias_norm, book_name, uid, unit_id);
-CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_source
-    ON world_ir_dependencies(source_book, source_uid, confidence DESC, target_book ASC, target_uid ASC);
-CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_source_scope
-    ON world_ir_dependencies(source_book, source_uid, scope_hash, confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC);
 CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_source_unit_scope
-    ON world_ir_dependencies(source_book, source_uid, source_unit_id, scope_hash, confidence DESC, target_book ASC, target_uid ASC);
+    ON world_ir_dependencies(source_book, source_uid, source_unit_id, scope_hash);
 CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_target
     ON world_ir_dependencies(target_book, target_uid);
 CREATE INDEX IF NOT EXISTS idx_world_ir_book_scope_views_lru
@@ -1030,7 +1026,8 @@ pub(super) fn apply_migrations(
         ensure_v13_world_ir_schema(conn)?;
         ensure_v15_world_ir_schema(conn)?;
         ensure_v16_mcp_headers_clock(conn)?;
-        return Ok(dropped_retired);
+        let v17_vacuum = ensure_v17_world_ir_dependency_indexes(conn)?;
+        return Ok(dropped_retired || v17_vacuum);
     }
 
     let migration_started = std::time::Instant::now();
@@ -1071,6 +1068,7 @@ pub(super) fn apply_migrations(
         ensure_v13_world_ir_schema_in_tx(&tx)?;
         ensure_v15_world_ir_schema_in_tx(&tx)?;
         ensure_v16_mcp_headers_clock_in_tx(&tx)?;
+        let _ = ensure_v17_world_ir_dependency_indexes_in_tx(&tx, false)?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
                 map_sqlite_error("Failed to create chat_messages FTS triggers", error)
@@ -1172,6 +1170,11 @@ pub(super) fn apply_migrations(
 
     if (1..16).contains(&current_version) {
         ensure_v16_mcp_headers_clock_in_tx(&tx)?;
+    }
+
+    if (1..17).contains(&current_version) {
+        let v17_vacuum = ensure_v17_world_ir_dependency_indexes_in_tx(&tx, true)?;
+        dropped_legacy_tables |= v17_vacuum;
     }
 
     tx.execute(
@@ -1781,7 +1784,7 @@ fn v14_world_ir_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
     }
     for index in [
         "idx_world_ir_entity_aliases_norm",
-        "idx_world_ir_dependencies_source",
+        "idx_world_ir_dependencies_source_unit_scope",
         "idx_world_ir_dependencies_target",
     ] {
         if !sqlite_object_exists(conn, "index", index)? {
@@ -1970,8 +1973,6 @@ fn v15_world_ir_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
         return Ok(false);
     }
     for index in [
-        "idx_world_ir_dependencies_source",
-        "idx_world_ir_dependencies_source_scope",
         "idx_world_ir_dependencies_source_unit_scope",
         "idx_world_ir_dependencies_target",
         "idx_world_ir_book_scope_views_lru",
@@ -2384,6 +2385,243 @@ fn ensure_v16_mcp_headers_clock(conn: &mut Connection) -> Result<(), DomainError
     tx.commit()
         .map_err(|e| map_sqlite_error("Commit v16 mcp_servers headers clock self-heal tx", e))?;
     Ok(())
+}
+
+const V17_DEP_SOURCE_INDEX_COLS: [&str; 4] =
+    ["source_book", "source_uid", "source_unit_id", "scope_hash"];
+const V17_DEP_TARGET_INDEX_COLS: [&str; 2] = ["target_book", "target_uid"];
+
+fn index_columns(conn: &Connection, index_name: &str) -> Result<Vec<String>, DomainError> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno ASC")
+        .map_err(|e| map_sqlite_error(&format!("Prepare pragma_index_info({index_name})"), e))?;
+    let rows = stmt
+        .query_map([index_name], |r| {
+            Ok(r.get::<_, Option<String>>(0)?.unwrap_or_default())
+        })
+        .map_err(|e| map_sqlite_error(&format!("Query pragma_index_info({index_name})"), e))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| map_sqlite_error(&format!("Read pragma_index_info({index_name})"), e))
+}
+
+fn v17_world_ir_dependency_indexes_healthy(conn: &Connection) -> Result<bool, DomainError> {
+    if !sqlite_object_exists(conn, "table", "world_ir_dependencies")? {
+        return Ok(false);
+    }
+    if sqlite_object_exists(conn, "index", "idx_world_ir_dependencies_source")?
+        || sqlite_object_exists(conn, "index", "idx_world_ir_dependencies_source_scope")?
+    {
+        return Ok(false);
+    }
+    if !sqlite_object_exists(conn, "index", "idx_world_ir_dependencies_source_unit_scope")?
+        || index_columns(conn, "idx_world_ir_dependencies_source_unit_scope")?
+            != V17_DEP_SOURCE_INDEX_COLS
+    {
+        return Ok(false);
+    }
+    if !sqlite_object_exists(conn, "index", "idx_world_ir_dependencies_target")?
+        || index_columns(conn, "idx_world_ir_dependencies_target")? != V17_DEP_TARGET_INDEX_COLS
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Drops redundant wide v15/v16 `world_ir_dependencies` source indexes, optionally prunes excess
+/// rows per `(source_book, source_uid, source_unit_id, scope_hash)` during the one-time v16 -> v17
+/// upgrade using the 4-tier closure priority (Tier 0: explicit suppression `negated` /
+/// `deprecated_or_superseded` / `supersedes`; Tier 1: other non-positive such as `uncertain`;
+/// Tier 2: high-confidence positive `>= 0.72`; Tier 3: low-confidence positive ambiguous `< 0.72`
+/// capped at `<= 8`, overall group capped at `<= 32`), and ensures only the 2 lean dependency
+/// indexes exist. Returns `Ok(true)` when compaction should be evaluated (legacy/wide index
+/// dropped or rebuilt, or excess rows pruned).
+fn ensure_v17_world_ir_dependency_indexes_in_tx(
+    conn: &Connection,
+    prune_excess_rows: bool,
+) -> Result<bool, DomainError> {
+    if !sqlite_object_exists(conn, "table", "world_ir_dependencies")? {
+        return Ok(false);
+    }
+
+    let mut dropped_or_rebuilt = false;
+
+    for legacy_index in [
+        "idx_world_ir_dependencies_source",
+        "idx_world_ir_dependencies_source_scope",
+    ] {
+        if sqlite_object_exists(conn, "index", legacy_index)? {
+            conn.execute_batch(&format!("DROP INDEX IF EXISTS {legacy_index};"))
+                .map_err(|error| {
+                    map_sqlite_error(&format!("Drop legacy {legacy_index} index"), error)
+                })?;
+            dropped_or_rebuilt = true;
+        }
+    }
+
+    let source_unit_scope_exists =
+        sqlite_object_exists(conn, "index", "idx_world_ir_dependencies_source_unit_scope")?;
+    let source_unit_scope_needs_create = if source_unit_scope_exists {
+        if index_columns(conn, "idx_world_ir_dependencies_source_unit_scope")?
+            != V17_DEP_SOURCE_INDEX_COLS
+        {
+            conn.execute_batch("DROP INDEX idx_world_ir_dependencies_source_unit_scope;")
+                .map_err(|error| {
+                    map_sqlite_error(
+                        "Drop wide idx_world_ir_dependencies_source_unit_scope index",
+                        error,
+                    )
+                })?;
+            dropped_or_rebuilt = true;
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+
+    let target_exists = sqlite_object_exists(conn, "index", "idx_world_ir_dependencies_target")?;
+    let target_needs_create = if target_exists {
+        if index_columns(conn, "idx_world_ir_dependencies_target")? != V17_DEP_TARGET_INDEX_COLS {
+            conn.execute_batch("DROP INDEX idx_world_ir_dependencies_target;")
+                .map_err(|error| {
+                    map_sqlite_error(
+                        "Drop non-lean idx_world_ir_dependencies_target index",
+                        error,
+                    )
+                })?;
+            dropped_or_rebuilt = true;
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+
+    let mut pruned_rows = 0usize;
+    if prune_excess_rows {
+        pruned_rows = conn
+            .execute(
+                "WITH classified AS (
+                    SELECT
+                        id,
+                        source_book,
+                        source_uid,
+                        source_unit_id,
+                        scope_hash,
+                        confidence,
+                        activation_confidence,
+                        target_book,
+                        target_uid,
+                        target_unit_id,
+                        CASE
+                            WHEN polarity = 'positive'
+                                AND relation != 'supersedes'
+                                AND confidence < 0.72
+                            THEN 1
+                            ELSE 0
+                        END AS is_ambiguous,
+                        CASE
+                            WHEN polarity IN ('negated', 'deprecated_or_superseded')
+                                OR relation = 'supersedes'
+                            THEN 0
+                            WHEN polarity != 'positive' THEN 1
+                            WHEN confidence >= 0.72 THEN 2
+                            ELSE 3
+                        END AS priority_tier
+                    FROM world_ir_dependencies
+                ),
+                ranked AS (
+                    SELECT
+                        id,
+                        is_ambiguous,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY source_book, source_uid, source_unit_id, scope_hash
+                            ORDER BY
+                                priority_tier ASC,
+                                confidence DESC,
+                                activation_confidence DESC,
+                                target_book ASC,
+                                target_uid ASC,
+                                target_unit_id ASC,
+                                id ASC
+                        ) AS total_rn,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY
+                                source_book,
+                                source_uid,
+                                source_unit_id,
+                                scope_hash,
+                                is_ambiguous
+                            ORDER BY
+                                priority_tier ASC,
+                                confidence DESC,
+                                activation_confidence DESC,
+                                target_book ASC,
+                                target_uid ASC,
+                                target_unit_id ASC,
+                                id ASC
+                        ) AS bucket_rn
+                    FROM classified
+                )
+                DELETE FROM world_ir_dependencies
+                WHERE id IN (
+                    SELECT id FROM ranked
+                    WHERE total_rn > 32 OR (is_ambiguous = 1 AND bucket_rn > 8)
+                )",
+                [],
+            )
+            .map_err(|error| {
+                map_sqlite_error("Prune excess v17 world_ir_dependencies rows", error)
+            })?;
+    }
+
+    if source_unit_scope_needs_create {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_source_unit_scope
+                ON world_ir_dependencies(source_book, source_uid, source_unit_id, scope_hash);",
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Create lean idx_world_ir_dependencies_source_unit_scope index",
+                error,
+            )
+        })?;
+    }
+
+    if target_needs_create {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_target
+                ON world_ir_dependencies(target_book, target_uid);",
+        )
+        .map_err(|error| {
+            map_sqlite_error("Create lean idx_world_ir_dependencies_target index", error)
+        })?;
+    }
+
+    if !v17_world_ir_dependency_indexes_healthy(conn)? {
+        return Err(DomainError::InternalError(
+            "v17 world_ir_dependencies indexes remain unhealthy after migration/self-heal"
+                .to_string(),
+        ));
+    }
+
+    Ok(dropped_or_rebuilt || pruned_rows > 0)
+}
+
+/// Self-heals v17 lean `world_ir_dependencies` indexes with zero write locks when healthy.
+fn ensure_v17_world_ir_dependency_indexes(conn: &mut Connection) -> Result<bool, DomainError> {
+    if v17_world_ir_dependency_indexes_healthy(conn)? {
+        return Ok(false);
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_sqlite_error("Begin v17 world_ir_dependencies index self-heal tx", e))?;
+    let needs_vacuum = ensure_v17_world_ir_dependency_indexes_in_tx(&tx, false)?;
+    tx.commit()
+        .map_err(|e| map_sqlite_error("Commit v17 world_ir_dependencies index self-heal tx", e))?;
+    Ok(needs_vacuum)
 }
 
 /// Self-heals early development v6/v7 databases created before `chat_output_side_effects`
@@ -3097,7 +3335,7 @@ mod tests {
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
                 assert_eq!(version, SCHEMA_VERSION);
-                assert_eq!(SCHEMA_VERSION, 16);
+                assert_eq!(SCHEMA_VERSION, 17);
 
                 for (kind, name) in [
                     ("table", "presets"),
@@ -3125,8 +3363,6 @@ mod tests {
                     ("index", "idx_world_ir_triples_book_subject_lower"),
                     ("index", "idx_world_ir_triples_book_object_lower"),
                     ("index", "idx_world_ir_entity_aliases_norm"),
-                    ("index", "idx_world_ir_dependencies_source"),
-                    ("index", "idx_world_ir_dependencies_source_scope"),
                     ("index", "idx_world_ir_dependencies_source_unit_scope"),
                     ("index", "idx_world_ir_dependencies_target"),
                     ("index", "idx_world_ir_book_scope_views_lru"),
@@ -4625,7 +4861,7 @@ mod tests {
                          WHERE source_book = 'V13Book' AND source_uid = 7
                          ORDER BY confidence DESC, target_book ASC, target_uid ASC
                          LIMIT 10",
-                        "idx_world_ir_dependencies_source",
+                        "idx_world_ir_dependencies_source_unit_scope",
                     ),
                     (
                         "EXPLAIN QUERY PLAN
@@ -4675,7 +4911,7 @@ mod tests {
         drop(library);
         {
             let conn = Connection::open(&db_path).expect("reopen raw v14 db");
-            conn.execute_batch("DROP INDEX idx_world_ir_dependencies_source;")
+            conn.execute_batch("DROP INDEX idx_world_ir_dependencies_source_unit_scope;")
                 .expect("drop one v14 index");
         }
         let healed = SqliteLibrary::open(temp.path()).expect("reopen and self-heal v14");
@@ -4931,7 +5167,7 @@ mod tests {
 
         // 2. Opening migrates v14 -> latest cleanly.
         let library = SqliteLibrary::open(temp.path()).expect("upgrade v14 to latest");
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
             Some(SCHEMA_VERSION.to_string())
@@ -5082,7 +5318,7 @@ mod tests {
                          WHERE source_book = 'V14Book' AND source_uid = 11 AND scope_hash IN ('', 'scope-h1')
                          ORDER BY confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC
                          LIMIT 5",
-                        "idx_world_ir_dependencies_source_scope",
+                        "idx_world_ir_dependencies_source_unit_scope",
                     ),
                     (
                         "EXPLAIN QUERY PLAN
@@ -5130,7 +5366,7 @@ mod tests {
         {
             let conn = Connection::open(&db_path).expect("reopen raw v15 db to drop indexes");
             conn.execute_batch(
-                "DROP INDEX idx_world_ir_dependencies_source_scope;
+                "DROP INDEX idx_world_ir_dependencies_source_unit_scope;
                  DROP INDEX idx_world_ir_book_scope_views_lru;",
             )
             .expect("drop two v15 indexes");
@@ -5717,5 +5953,446 @@ mod tests {
                 Ok(())
             })
             .expect("verify v15 -> v16 migration");
+    }
+
+    #[test]
+    fn v16_to_v17_migration_prunes_bloated_dependencies_rebuilds_lean_indexes_and_compacts() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        std::fs::create_dir_all(db_path.parent().expect("db parent")).expect("mkdir");
+
+        // 1. Construct an authentic v16 database with all 3 wide legacy source* indexes and
+        //    60 bloated edges on one source unit (20 high-confidence + 40 ambiguous 0.60),
+        //    plus a second group with 5 negative/suppression + 35 high-confidence edges.
+        {
+            let conn = Connection::open(&db_path).expect("open raw v16 db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
+                .expect("apply chat FTS triggers");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(WORLD_ENTRIES_FTS_TRIGGERS_SQL)
+                .expect("apply world FTS triggers");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+                .expect("apply v8");
+            ensure_v9_schema_in_tx(&conn).expect("apply v9");
+            ensure_v10_sync_projection_cache_in_tx(&conn).expect("apply v10");
+            ensure_v12_world_ir_schema_in_tx(&conn).expect("apply v12");
+            ensure_v13_world_ir_schema_in_tx(&conn).expect("apply v13");
+            ensure_v15_world_ir_schema_in_tx(&conn).expect("apply v15");
+            ensure_v16_mcp_headers_clock_in_tx(&conn).expect("apply v16");
+
+            // Recreate exact v16 wide indexes on `world_ir_dependencies`.
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_world_ir_dependencies_source;
+                 DROP INDEX IF EXISTS idx_world_ir_dependencies_source_scope;
+                 DROP INDEX IF EXISTS idx_world_ir_dependencies_source_unit_scope;
+                 CREATE INDEX idx_world_ir_dependencies_source
+                     ON world_ir_dependencies(source_book, source_uid, confidence DESC, target_book ASC, target_uid ASC);
+                 CREATE INDEX idx_world_ir_dependencies_source_scope
+                     ON world_ir_dependencies(source_book, source_uid, scope_hash, confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC);
+                 CREATE INDEX idx_world_ir_dependencies_source_unit_scope
+                     ON world_ir_dependencies(source_book, source_uid, source_unit_id, scope_hash, confidence DESC, target_book ASC, target_uid ASC);
+                 INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '16');
+                 PRAGMA user_version = 16;",
+            )
+            .expect("seed v16 wide dependency indexes");
+
+            // Group A: 20 high-confidence (>= 0.72) + 40 ambiguous (0.60) edges on one unit.
+            for idx in 0..20_i64 {
+                conn.execute(
+                    "INSERT INTO world_ir_dependencies (
+                        source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                        scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                        resolution_source, matched_mention
+                     ) VALUES (
+                        'BookA', 1, 'BookA#1#u00', 'TargetBook', ?1, ?2,
+                        'scope-1', 'references', 'positive', ?3, 0.90, '',
+                        'exact_alias', 'high-mention'
+                     )",
+                    params![
+                        100 + idx,
+                        format!("TargetBook#{}#u00", 100 + idx),
+                        0.95 - (idx as f64) * 0.01,
+                    ],
+                )
+                .expect("insert high-conf edge");
+            }
+            for idx in 0..40_i64 {
+                conn.execute(
+                    "INSERT INTO world_ir_dependencies (
+                        source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                        scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                        resolution_source, matched_mention
+                     ) VALUES (
+                        'BookA', 1, 'BookA#1#u00', 'TargetBook', ?1, ?2,
+                        'scope-1', 'references', 'positive', 0.60, 0.85, '',
+                        'fuzzy_alias', 'ambig-mention'
+                     )",
+                    params![200 + idx, format!("TargetBook#{}#u00", 200 + idx)],
+                )
+                .expect("insert ambiguous edge");
+            }
+
+            // Group B: 5 negative/suppression edges + 35 high-confidence edges -> total capped at 32
+            //          with all 5 negative edges preserved first.
+            for idx in 0..5_i64 {
+                conn.execute(
+                    "INSERT INTO world_ir_dependencies (
+                        source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                        scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                        resolution_source, matched_mention
+                     ) VALUES (
+                        'BookA', 2, 'BookA#2#u00', 'TargetBook', ?1, ?2,
+                        '', 'suppresses', 'negative', 0.50, 0.90, '',
+                        'exact_alias', 'neg-mention'
+                     )",
+                    params![300 + idx, format!("TargetBook#{}#u00", 300 + idx)],
+                )
+                .expect("insert negative edge");
+            }
+            for idx in 0..35_i64 {
+                conn.execute(
+                    "INSERT INTO world_ir_dependencies (
+                        source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                        scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                        resolution_source, matched_mention
+                     ) VALUES (
+                        'BookA', 2, 'BookA#2#u00', 'TargetBook', ?1, ?2,
+                        '', 'references', 'positive', 0.90, 0.90, '',
+                        'exact_alias', 'high-b-mention'
+                     )",
+                    params![400 + idx, format!("TargetBook#{}#u00", 400 + idx)],
+                )
+                .expect("insert group B high-conf edge");
+            }
+
+            // Group C: 1 Tier-0 positive `supersedes` edge (confidence 0.60) + 20 Tier-2 high-conf
+            //          edges + 40 Tier-3 ambiguous edges -> `supersedes` preserved as Tier 0 and
+            //          must NOT consume the 8-edge ambiguous quota (total = 1 + 20 + 8 = 29).
+            conn.execute(
+                "INSERT INTO world_ir_dependencies (
+                    source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                    scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                    resolution_source, matched_mention
+                 ) VALUES (
+                    'BookA', 3, 'BookA#3#u00', 'TargetBook', 600, 'TargetBook#600#u00',
+                    'scope-1', 'supersedes', 'positive', 0.60, 0.90, '',
+                    'exact_alias', 'supersedes-mention'
+                 )",
+                [],
+            )
+            .expect("insert group C supersedes edge");
+            for idx in 0..20_i64 {
+                conn.execute(
+                    "INSERT INTO world_ir_dependencies (
+                        source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                        scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                        resolution_source, matched_mention
+                     ) VALUES (
+                        'BookA', 3, 'BookA#3#u00', 'TargetBook', ?1, ?2,
+                        'scope-1', 'references', 'positive', ?3, 0.90, '',
+                        'exact_alias', 'group-c-high'
+                     )",
+                    params![
+                        610 + idx,
+                        format!("TargetBook#{}#u00", 610 + idx),
+                        0.95 - (idx as f64) * 0.01,
+                    ],
+                )
+                .expect("insert group C high-conf edge");
+            }
+            for idx in 0..40_i64 {
+                conn.execute(
+                    "INSERT INTO world_ir_dependencies (
+                        source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                        scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                        resolution_source, matched_mention
+                     ) VALUES (
+                        'BookA', 3, 'BookA#3#u00', 'TargetBook', ?1, ?2,
+                        'scope-1', 'references', 'positive', 0.60, 0.85, '',
+                        'fuzzy_alias', 'group-c-ambig'
+                     )",
+                    params![700 + idx, format!("TargetBook#{}#u00", 700 + idx)],
+                )
+                .expect("insert group C ambiguous edge");
+            }
+
+            // Group D: 32 Tier-1 `uncertain` (0.96 / 0.58) + 1 Tier-0 `negated` (0.60 / 0.05) ->
+            //          Tier-0 `negated` MUST beat Tier-1 `uncertain`, keeping total capped at 32.
+            for idx in 0..32_i64 {
+                conn.execute(
+                    "INSERT INTO world_ir_dependencies (
+                        source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                        scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                        resolution_source, matched_mention
+                     ) VALUES (
+                        'BookA', 4, 'BookA#4#u00', 'TargetBook', ?1, ?2,
+                        'scope-1', 'references', 'uncertain', 0.96, 0.58, '',
+                        'exact_alias', 'group-d-uncertain'
+                     )",
+                    params![800 + idx, format!("TargetBook#{}#u00", 800 + idx)],
+                )
+                .expect("insert group D uncertain edge");
+            }
+            conn.execute(
+                "INSERT INTO world_ir_dependencies (
+                    source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                    scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                    resolution_source, matched_mention
+                 ) VALUES (
+                    'BookA', 4, 'BookA#4#u00', 'TargetBook', 999, 'TargetBook#999#u00',
+                    'scope-1', 'references', 'negated', 0.60, 0.05, '',
+                    'exact_alias', 'group-d-negated'
+                 )",
+                [],
+            )
+            .expect("insert group D negated edge");
+
+            assert!(
+                !v17_world_ir_dependency_indexes_healthy(&conn).expect("check v16 unhealthy"),
+                "v16 DB with wide indexes must report unhealthy for v17"
+            );
+        }
+
+        // 2. Opening migrates v16 -> v17, prunes excess rows, rebuilds lean indexes, and triggers compaction.
+        let stages = std::sync::Mutex::new(Vec::<String>::new());
+        let library = SqliteLibrary::open_with_progress(temp.path(), &|stage| {
+            stages.lock().unwrap().push(stage.to_string());
+        })
+        .expect("migrate v16 to v17");
+
+        let recorded_stages = stages.lock().unwrap().clone();
+        assert_eq!(
+            recorded_stages,
+            vec!["migrating_schema", "migrating_compact"],
+            "v16 -> v17 migration with pruned rows & dropped indexes must trigger compaction"
+        );
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some(SCHEMA_VERSION.to_string())
+        );
+
+        library
+            .with_read(|conn| {
+                let version: i64 = conn
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read user_version", e))?;
+                assert_eq!(version, 17);
+                assert!(v15_world_ir_schema_healthy(conn)?);
+                assert!(v17_world_ir_dependency_indexes_healthy(conn)?);
+
+                // Legacy wide indexes must be gone; lean indexes must have exact expected columns.
+                assert!(!sqlite_object_exists(
+                    conn,
+                    "index",
+                    "idx_world_ir_dependencies_source"
+                )?);
+                assert!(!sqlite_object_exists(
+                    conn,
+                    "index",
+                    "idx_world_ir_dependencies_source_scope"
+                )?);
+                assert_eq!(
+                    index_columns(conn, "idx_world_ir_dependencies_source_unit_scope")?,
+                    vec!["source_book", "source_uid", "source_unit_id", "scope_hash"]
+                );
+                assert_eq!(
+                    index_columns(conn, "idx_world_ir_dependencies_target")?,
+                    vec!["target_book", "target_uid"]
+                );
+
+                // Group A: 20 high-conf preserved + 8 ambiguous kept = 28 total.
+                let (group_a_total, group_a_high, group_a_ambig): (i64, i64, i64) = conn
+                    .query_row(
+                        "SELECT COUNT(*),
+                                COALESCE(SUM(CASE WHEN confidence >= 0.72 THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN polarity = 'positive' AND confidence < 0.72 THEN 1 ELSE 0 END), 0)
+                         FROM world_ir_dependencies
+                         WHERE source_book = 'BookA' AND source_uid = 1 AND source_unit_id = 'BookA#1#u00' AND scope_hash = 'scope-1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("count group A edges", e))?;
+                assert_eq!(group_a_high, 20, "all 20 high-conf edges must survive");
+                assert_eq!(group_a_ambig, 8, "ambiguous edges must be capped at 8");
+                assert_eq!(group_a_total, 28, "group A total must be 28 <= 32");
+
+                // Group B: all 5 negative edges preserved + top 27 high-conf = 32 total.
+                let (group_b_total, group_b_neg, group_b_pos): (i64, i64, i64) = conn
+                    .query_row(
+                        "SELECT COUNT(*),
+                                COALESCE(SUM(CASE WHEN polarity != 'positive' THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN polarity = 'positive' THEN 1 ELSE 0 END), 0)
+                         FROM world_ir_dependencies
+                         WHERE source_book = 'BookA' AND source_uid = 2 AND source_unit_id = 'BookA#2#u00' AND scope_hash = ''",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("count group B edges", e))?;
+                assert_eq!(group_b_neg, 5, "all 5 negative edges must be prioritized");
+                assert_eq!(group_b_pos, 27);
+                assert_eq!(group_b_total, 32, "group B total must be capped at 32");
+
+                // Group C: Tier-0 positive `supersedes` (0.60) is preserved and does NOT consume
+                // the 8-edge ambiguous quota -> 1 supersedes + 20 high-conf + 8 ambiguous = 29.
+                let (group_c_total, group_c_supersedes, group_c_high, group_c_ambig): (
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                ) = conn
+                    .query_row(
+                        "SELECT COUNT(*),
+                                COALESCE(SUM(CASE WHEN polarity = 'positive' AND relation = 'supersedes' THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN polarity = 'positive' AND relation != 'supersedes' AND confidence >= 0.72 THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN polarity = 'positive' AND relation != 'supersedes' AND confidence < 0.72 THEN 1 ELSE 0 END), 0)
+                         FROM world_ir_dependencies
+                         WHERE source_book = 'BookA' AND source_uid = 3 AND source_unit_id = 'BookA#3#u00' AND scope_hash = 'scope-1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("count group C edges", e))?;
+                assert_eq!(
+                    group_c_supersedes, 1,
+                    "positive supersedes edge must be preserved in Tier 0"
+                );
+                assert_eq!(group_c_high, 20, "all 20 high-conf edges must survive");
+                assert_eq!(
+                    group_c_ambig, 8,
+                    "supersedes edge must NOT consume the 8-edge ambiguous quota"
+                );
+                assert_eq!(group_c_total, 29, "group C total must be 29");
+
+                // Group D: Tier-0 `negated` (0.60 / 0.05) MUST beat Tier-1 `uncertain` (0.96 / 0.58)
+                // while total remains capped at 32 (1 negated + 31 uncertain).
+                let (group_d_total, group_d_negated, group_d_uncertain): (i64, i64, i64) = conn
+                    .query_row(
+                        "SELECT COUNT(*),
+                                COALESCE(SUM(CASE WHEN polarity = 'negated' THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN polarity = 'uncertain' THEN 1 ELSE 0 END), 0)
+                         FROM world_ir_dependencies
+                         WHERE source_book = 'BookA' AND source_uid = 4 AND source_unit_id = 'BookA#4#u00' AND scope_hash = 'scope-1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("count group D edges", e))?;
+                assert_eq!(
+                    group_d_negated, 1,
+                    "Tier-0 negated edge must NEVER be displaced by Tier-1 uncertain edges"
+                );
+                assert_eq!(group_d_uncertain, 31, "31 uncertain edges remain");
+                assert_eq!(group_d_total, 32, "group D total must stay capped at 32");
+
+                // 3. EXPLAIN QUERY PLAN for ALL 4 query shapes must use index SEARCH with ZERO full-table SCAN.
+                for (label, query, expected_index) in [
+                    (
+                        "source_book only",
+                        "EXPLAIN QUERY PLAN
+                         SELECT target_book, target_uid FROM world_ir_dependencies
+                         WHERE source_book = 'BookA'",
+                        "idx_world_ir_dependencies_source_unit_scope",
+                    ),
+                    (
+                        "source_book + source_uid IN",
+                        "EXPLAIN QUERY PLAN
+                         SELECT target_book, target_uid FROM world_ir_dependencies
+                         WHERE source_book = 'BookA' AND source_uid IN (1, 2)
+                         ORDER BY confidence DESC, target_book ASC, target_uid ASC
+                         LIMIT 10",
+                        "idx_world_ir_dependencies_source_unit_scope",
+                    ),
+                    (
+                        "source_book + source_uid + source_unit_id IN + scope_hash IN",
+                        "EXPLAIN QUERY PLAN
+                         SELECT target_book, target_uid FROM world_ir_dependencies
+                         WHERE source_book = 'BookA'
+                           AND source_uid = 1
+                           AND source_unit_id IN ('', 'BookA#1#u00')
+                           AND scope_hash IN ('', 'scope-1')
+                         ORDER BY confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC
+                         LIMIT 10",
+                        "idx_world_ir_dependencies_source_unit_scope",
+                    ),
+                    (
+                        "target_book",
+                        "EXPLAIN QUERY PLAN
+                         SELECT source_book, source_uid FROM world_ir_dependencies
+                         WHERE target_book = 'TargetBook'",
+                        "idx_world_ir_dependencies_target",
+                    ),
+                ] {
+                    let mut stmt = conn
+                        .prepare(query)
+                        .map_err(|e| map_sqlite_error(&format!("prepare explain {label}"), e))?;
+                    let plans: Vec<String> = stmt
+                        .query_map([], |r| r.get::<_, String>(3))
+                        .map_err(|e| map_sqlite_error(&format!("query explain {label}"), e))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| map_sqlite_error(&format!("read explain {label}"), e))?;
+                    assert!(
+                        plans.iter().any(|detail| {
+                            detail.starts_with("SEARCH world_ir_dependencies")
+                                && detail.contains(expected_index)
+                        }),
+                        "query `{label}` must SEARCH using `{expected_index}`, got {plans:?}"
+                    );
+                    assert!(
+                        !plans
+                            .iter()
+                            .any(|detail| detail.starts_with("SCAN world_ir_dependencies")),
+                        "query `{label}` must not full-scan world_ir_dependencies, got {plans:?}"
+                    );
+                }
+
+                Ok(())
+            })
+            .expect("verify v16 -> v17 migration and query plans");
+
+        // 4. Steady-state v17 self-heal drops re-introduced legacy index WITHOUT pruning rows.
+        drop(library);
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw v17 db");
+            conn.execute_batch(
+                "CREATE INDEX idx_world_ir_dependencies_source
+                     ON world_ir_dependencies(source_book, source_uid, confidence DESC);",
+            )
+            .expect("inject legacy index on v17 db");
+            for idx in 0..15_i64 {
+                conn.execute(
+                    "INSERT INTO world_ir_dependencies (
+                        source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                        scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                        resolution_source, matched_mention
+                     ) VALUES (
+                        'BookSelfHeal', 9, 'BookSelfHeal#9#u00', 'TargetBook', ?1, '',
+                        '', 'references', 'positive', 0.60, 0.80, '',
+                        'fuzzy_alias', 'self-heal-ambig'
+                     )",
+                    [500 + idx],
+                )
+                .expect("insert 15 ambiguous rows on v17");
+            }
+        }
+        let healed = SqliteLibrary::open(temp.path()).expect("self-heal v17 indexes");
+        healed
+            .with_read(|conn| {
+                assert!(v17_world_ir_dependency_indexes_healthy(conn)?);
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_ir_dependencies WHERE source_book = 'BookSelfHeal'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count BookSelfHeal rows", e))?;
+                assert_eq!(
+                    count, 15,
+                    "steady-state v17 self-heal must NOT prune existing rows"
+                );
+                Ok(())
+            })
+            .expect("verify steady-state v17 self-heal");
     }
 }

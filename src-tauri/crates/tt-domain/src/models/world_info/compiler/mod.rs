@@ -24,8 +24,10 @@ pub use brief::{
     detect_brief_guide_language, render_scene_brief,
 };
 pub use dependency_graph::{
-    CandidateDependencyMention, InferredDependencySemantics, cjk_variant_similarity,
-    extract_candidate_dependency_mentions, extract_entry_entity_aliases,
+    CandidateDependencyMention, InferredDependencySemantics,
+    MAX_AMBIGUOUS_OUTBOUND_EDGES_PER_SOURCE_UNIT, MAX_DIRECT_SCAN_AMBIGUOUS_TARGETS,
+    MAX_OUTBOUND_EDGES_PER_SOURCE_UNIT, bound_outbound_edges_per_source_unit,
+    cjk_variant_similarity, extract_candidate_dependency_mentions, extract_entry_entity_aliases,
     infer_dependency_semantics, normalize_entity_token, resolve_dependency_edges_locally,
     strip_classical_particles,
 };

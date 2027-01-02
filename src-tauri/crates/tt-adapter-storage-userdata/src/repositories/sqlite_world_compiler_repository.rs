@@ -739,7 +739,7 @@ mod tests {
 
         // Opening via SqliteLibrary must migrate v11 -> current schema automatically.
         let lib = SqliteLibrary::open(temp.path()).expect("migrate v11 -> current schema");
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         assert_eq!(
             lib.get_meta("schema_version").expect("schema_version"),
             Some(SCHEMA_VERSION.to_string())
@@ -769,8 +769,6 @@ mod tests {
                 ("index", "idx_world_ir_triples_book_subject_lower"),
                 ("index", "idx_world_ir_triples_book_object_lower"),
                 ("index", "idx_world_ir_entity_aliases_norm"),
-                ("index", "idx_world_ir_dependencies_source"),
-                ("index", "idx_world_ir_dependencies_source_scope"),
                 ("index", "idx_world_ir_dependencies_source_unit_scope"),
                 ("index", "idx_world_ir_dependencies_target"),
                 ("index", "idx_world_ir_book_scope_views_lru"),
@@ -2414,7 +2412,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_direct_lore_policy_roundtrips_through_real_sqlite() {
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
 
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = SqliteLibrary::open(temp.path()).expect("open isolated sqlite");
@@ -2578,7 +2576,7 @@ mod tests {
 
         // 2. Reopening migrates v13 -> current schema automatically.
         let lib = SqliteLibrary::open(temp.path()).expect("migrate v13 -> current schema");
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         assert_eq!(
             lib.get_meta("schema_version").expect("schema_version"),
             Some(SCHEMA_VERSION.to_string())
@@ -2716,8 +2714,8 @@ mod tests {
             assert!(
                 plans
                     .iter()
-                    .any(|detail| detail.contains("idx_world_ir_dependencies_source")),
-                "expected idx_world_ir_dependencies_source in plan, got {plans:?}"
+                    .any(|detail| detail.contains("idx_world_ir_dependencies_source_unit_scope")),
+                "expected idx_world_ir_dependencies_source_unit_scope in plan, got {plans:?}"
             );
             assert!(
                 !plans

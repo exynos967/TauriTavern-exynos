@@ -328,7 +328,8 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
     ) -> Result<(), DomainError> {
         let db_name = Self::normalize_world_db_name(name)?;
         let file_name = format!("{db_name}.json");
-        self.library
+        let deleted = self
+            .library
             .tx_async(move |tx| {
                 let existing_revision: Option<i64> = tx
                     .query_row(
@@ -375,9 +376,22 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
                         "World info file {file_name} doesn't exist"
                     )));
                 }
-                Ok(())
+                Ok(affected)
             })
-            .await
+            .await?;
+
+        if deleted > 0
+            && let Err(error) = self
+                .library
+                .compact_if_reclaimable(16 * 1024 * 1024, 15, 64 * 1024 * 1024)
+                .await
+        {
+            tracing::warn!(
+                book = name,
+                "Best-effort SQLite compaction after world book deletion failed: {error}"
+            );
+        }
+        Ok(())
     }
 
     async fn import_world_info(

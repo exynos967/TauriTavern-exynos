@@ -18,6 +18,9 @@ use crate::repositories::VecByteReader;
 
 const CHAT_BACKUP_ZSTD_LEVEL: i32 = 3;
 const MAX_CHAT_BACKUP_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+const BACKUP_COMPACT_MIN_RECLAIM_BYTES: u64 = 16 * 1024 * 1024;
+const BACKUP_COMPACT_MIN_RATIO_PERCENT: u64 = 15;
+const BACKUP_COMPACT_ABSOLUTE_BYTES: u64 = 64 * 1024 * 1024;
 
 fn validate_backup_raw_size_with_limit(
     logical: &str,
@@ -183,7 +186,7 @@ impl SqliteChatRepository {
                 )
                 .map_err(|e| map_sqlite_error("Insert chat_backup", e))?;
 
-                prune_backups_in_tx(tx, &policy)?;
+                let _ = prune_backups_in_tx(tx, &policy)?;
                 Ok(())
             })
             .await
@@ -334,6 +337,23 @@ impl SqliteChatRepository {
             .await
     }
 
+    async fn compact_backups_if_reclaimable(&self, reason: &'static str) {
+        if let Err(error) = self
+            .library
+            .compact_if_reclaimable(
+                BACKUP_COMPACT_MIN_RECLAIM_BYTES,
+                BACKUP_COMPACT_MIN_RATIO_PERCENT,
+                BACKUP_COMPACT_ABSOLUTE_BYTES,
+            )
+            .await
+        {
+            tracing::warn!(
+                reason,
+                "Best-effort SQLite compaction after chat backup cleanup failed: {error}"
+            );
+        }
+    }
+
     pub(super) async fn delete_chat_backup_internal(
         &self,
         backup_file_name: &str,
@@ -354,46 +374,54 @@ impl SqliteChatRepository {
                 }
                 Ok(())
             })
-            .await
+            .await?;
+        self.compact_backups_if_reclaimable("delete_chat_backup")
+            .await;
+        Ok(())
     }
 }
 
 fn prune_backups_in_tx(
     tx: &Transaction<'_>,
     policy: &ChatBackupSettings,
-) -> Result<(), DomainError> {
+) -> Result<usize, DomainError> {
     if policy.history_disabled() {
-        tx.execute("DELETE FROM chat_backups", [])
+        let deleted = tx
+            .execute("DELETE FROM chat_backups", [])
             .map_err(|e| map_sqlite_error("Purge backups when history is disabled", e))?;
-        return Ok(());
+        return Ok(deleted);
     }
+
+    let mut total_deleted = 0usize;
 
     if policy.max_files_per_prefix > 0 {
         let limit = policy.max_files_per_prefix;
-        tx.execute(
-            "DELETE FROM chat_backups WHERE file_name IN (
-                SELECT file_name FROM (
-                    SELECT file_name,
-                           ROW_NUMBER() OVER (PARTITION BY prefix ORDER BY created_at_ms DESC, file_name DESC) AS rn
-                    FROM chat_backups
-                ) WHERE rn > ?1
-            )",
-            [limit],
-        )
-        .map_err(|e| map_sqlite_error("Prune backups per prefix", e))?;
+        total_deleted += tx
+            .execute(
+                "DELETE FROM chat_backups WHERE file_name IN (
+                    SELECT file_name FROM (
+                        SELECT file_name,
+                               ROW_NUMBER() OVER (PARTITION BY prefix ORDER BY created_at_ms DESC, file_name DESC) AS rn
+                        FROM chat_backups
+                    ) WHERE rn > ?1
+                )",
+                [limit],
+            )
+            .map_err(|e| map_sqlite_error("Prune backups per prefix", e))?;
     }
 
     if policy.max_total_files > 0 {
         let limit = policy.max_total_files;
-        tx.execute(
-            "DELETE FROM chat_backups WHERE file_name NOT IN (
-                SELECT file_name FROM chat_backups
-                ORDER BY created_at_ms DESC, file_name DESC
-                LIMIT ?1
-            )",
-            [limit],
-        )
-        .map_err(|e| map_sqlite_error("Prune backups max_total_files", e))?;
+        total_deleted += tx
+            .execute(
+                "DELETE FROM chat_backups WHERE file_name NOT IN (
+                    SELECT file_name FROM chat_backups
+                    ORDER BY created_at_ms DESC, file_name DESC
+                    LIMIT ?1
+                )",
+                [limit],
+            )
+            .map_err(|e| map_sqlite_error("Prune backups max_total_files", e))?;
     }
 
     if policy.max_total_bytes > 0 {
@@ -420,11 +448,12 @@ fn prune_backups_in_tx(
             }
         }
         for name in to_delete {
-            tx.execute("DELETE FROM chat_backups WHERE file_name = ?1", [name])
+            total_deleted += tx
+                .execute("DELETE FROM chat_backups WHERE file_name = ?1", [name])
                 .map_err(|e| map_sqlite_error("Evict backup exceeding byte quota", e))?;
         }
     }
-    Ok(())
+    Ok(total_deleted)
 }
 
 #[async_trait]
@@ -450,9 +479,15 @@ impl ChatBackupRuntime for SqliteChatRepository {
 
     async fn reconcile_chat_backups(&self) -> Result<(), DomainError> {
         let policy = *self.backup_policy.read().await;
-        self.library
+        let deleted = self
+            .library
             .tx_async(move |tx| prune_backups_in_tx(tx, &policy))
-            .await
+            .await?;
+        if deleted > 0 {
+            self.compact_backups_if_reclaimable("reconcile_chat_backups")
+                .await;
+        }
+        Ok(())
     }
 
     async fn get_chat_backup_storage_stats(
@@ -1187,5 +1222,59 @@ mod tests {
         .await
         .expect("backup within raw size budget must succeed");
         assert_eq!(repo.list_chat_backup_catalog().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_chat_backups_zero_limit_deletes_all_and_reclaims_space() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = make_repo(Arc::clone(&lib), ChatBackupSettings::default());
+
+        let payload = vec![0x42u8; 64 * 1024];
+        lib.with_tx(|tx| {
+            for idx in 0..16_i64 {
+                tx.execute(
+                    "INSERT INTO chat_backups (
+                        file_name, backup_kind, prefix, source_name, content_sig, format,
+                        byte_size, compressed_size, message_count, last_message_preview,
+                        last_message_date, created_at_ms, payload
+                     ) VALUES (?1, 'character', 'chat_Reclaim', 'Reclaim/c1', ?1, 'plain', ?2, ?2, 1, 'hi', '', ?3, ?4)",
+                    params![
+                        format!("reclaim_{idx}.jsonl"),
+                        payload.len() as i64,
+                        idx,
+                        payload.as_slice(),
+                    ],
+                )
+                .map_err(|e| map_sqlite_error("seed reclaim backup", e))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        lib.checkpoint_truncate(false).unwrap();
+        let size_before = std::fs::metadata(lib.db_path()).unwrap().len();
+
+        // Setting max_total_files = 0 purges all backups and returns cleanly.
+        repo.set_chat_backup_settings(ChatBackupSettings {
+            max_total_files: 0,
+            ..ChatBackupSettings::default()
+        })
+        .await
+        .unwrap();
+        repo.reconcile_chat_backups().await.unwrap();
+        assert!(repo.list_chat_backup_catalog().await.unwrap().is_empty());
+
+        // Reclaiming the freed backup pages shrinks the physical DB file.
+        assert!(
+            lib.compact_if_reclaimable(64 * 1024, 15, 0)
+                .await
+                .expect("compact freed backup pages")
+        );
+        let size_after = std::fs::metadata(lib.db_path()).unwrap().len();
+        assert!(
+            size_after < size_before / 2,
+            "expected compacted DB to shrink ({size_after} < {} / 2)",
+            size_before
+        );
     }
 }
