@@ -913,7 +913,7 @@
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALID_ARCHS = arm64;
-				DEVELOPMENT_TEAM = "Y82Q3U47CB";
+				DEVELOPMENT_TEAM = "";
 			};
 			name = release;
 		};
@@ -1008,7 +1008,7 @@
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALID_ARCHS = arm64;
-				DEVELOPMENT_TEAM = "Y82Q3U47CB";
+				DEVELOPMENT_TEAM = "";
 			};
 			name = debug;
 		};

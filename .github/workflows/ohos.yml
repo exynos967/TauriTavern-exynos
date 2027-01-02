@@ -81,6 +81,6 @@ jobs:
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.release_id && format('TauriTavern-{0}-ohos-{1}-hap', inputs.release_id, matrix.arch) || format('TauriTavern-ohos-{0}-run{1}-hap', matrix.arch, github.run_number) }}
+          name: ${{ inputs.release_id && format('LumenTavern-{0}-ohos-{1}-hap', inputs.release_id, matrix.arch) || format('LumenTavern-ohos-{0}-run{1}-hap', matrix.arch, github.run_number) }}
           path: src-tauri/crates/tauritavern/gen/ohos/entry/build/default/outputs/default/*.hap
           if-no-files-found: error

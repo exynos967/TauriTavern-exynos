@@ -94,8 +94,7 @@
       "infoPlist": "Info.macos.plist"
     },
     "iOS": {
-      "minimumSystemVersion": "15.0",
-      "developmentTeam": "Y82Q3U47CB"
+      "minimumSystemVersion": "15.0"
     },
     "android": {
       "minSdkVersion": 26
