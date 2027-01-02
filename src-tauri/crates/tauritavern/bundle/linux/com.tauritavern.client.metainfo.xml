@@ -3,17 +3,17 @@
   <id>com.tauritavern.client</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>AGPL-3.0-only</project_license>
-  <name>TauriTavern</name>
+  <name>LumenTavern</name>
   <summary>The classic SillyTavern, rewritten in Tauri/Rust</summary>
   <description>
-    <p>TauriTavern ports the SillyTavern experience to a native Tauri and Rust desktop application while preserving compatibility with the upstream frontend and ecosystem.</p>
+    <p>LumenTavern ports the SillyTavern experience to a native Tauri and Rust desktop application while preserving compatibility with the upstream frontend and ecosystem.</p>
     <p>It provides local data storage, character and chat management, and Chat Completion integrations without requiring a Node.js runtime.</p>
   </description>
   <launchable type="desktop-id">TauriTavern.desktop</launchable>
-  <url type="homepage">https://github.com/Darkatse/TauriTavern</url>
-  <url type="bugtracker">https://github.com/Darkatse/TauriTavern/issues</url>
+  <url type="homepage">https://github.com/exynos967/LumenTavern</url>
+  <url type="bugtracker">https://github.com/exynos967/LumenTavern/issues</url>
   <developer id="com.tauritavern">
-    <name>TauriTavern Team</name>
+    <name>LumenTavern Team</name>
   </developer>
   <content_rating type="oars-1.1" />
 </component>

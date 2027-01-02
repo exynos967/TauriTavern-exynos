@@ -397,7 +397,7 @@ LumenTavern 第一方功能在所有平台直接使用同一个原生剪贴板�
 
 工程约定（Project）：
 
-- 显式外链打开统一使用 `src/tauri-bridge.js` 的 `openExternalUrl()`；例如 `tauritavern-version` 扩展与自动更新弹窗。
+- 显式外链打开统一使用 `src/tauri-bridge.js` 的 `openExternalUrl()`；例如 `lumentavern-version` 扩展与自动更新弹窗。
 
 ### 5.5 桌面全屏快捷键（Project）
 

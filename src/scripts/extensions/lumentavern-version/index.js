@@ -16,12 +16,10 @@ import { githubRateLimitStopper } from '../../util/github-rate-limit-stopper.js'
 import { extractErrorText, toUserFacingErrorText } from '../../util/user-facing-error.js';
 import { getActiveIosPolicyCapabilities } from '../../tauritavern/ios-policy.js';
 
-const MODULE_NAME = 'tauritavern-version';
+const MODULE_NAME = 'lumentavern-version';
 const LINKS = Object.freeze({
-    authorName: 'Darkatse',
-    repositoryUrl: 'https://github.com/Darkatse/TauriTavern',
-    discordUrl: 'https://discord.gg/hn57aFGe8h',
-    telegramUrl: 'https://t.me/TauriTavern',
+    authorName: 'exynos967',
+    repositoryUrl: 'https://github.com/exynos967/LumenTavern',
 });
 
 const UNKNOWN_VALUE = 'UNKNOWN';
@@ -71,7 +69,7 @@ function extractCompatVersion(agent) {
 
 function getFallbackVersion() {
     const normalized = String(displayVersion || '')
-        .replace(/^TauriTavern\s*/i, '')
+        .replace(/^(?:LumenTavern|TauriTavern)\s*/i, '')
         .trim();
 
     return normalized || UNKNOWN_VALUE;
@@ -80,7 +78,7 @@ function getFallbackVersion() {
 function buildVersionInfo(payload = null) {
     const agent = typeof payload?.agent === 'string' && payload.agent.trim()
         ? payload.agent.trim()
-        : (String(CLIENT_VERSION || '').trim() || 'SillyTavern:UNKNOWN:TauriTavern');
+        : (String(CLIENT_VERSION || '').trim() || 'SillyTavern:UNKNOWN:LumenTavern');
 
     const packageVersion = typeof payload?.tauriVersion === 'string' && payload.tauriVersion.trim()
         ? payload.tauriVersion.trim()
@@ -116,7 +114,7 @@ async function resolveVersionInfo() {
         versionInfoPromise = getBridgeClientVersion()
             .then(buildVersionInfo)
             .catch((error) => {
-                console.warn('TauriTavern version extension fallback:', error);
+                console.warn('LumenTavern version extension fallback:', error);
                 return buildVersionInfo();
             })
             .then((info) => {
@@ -151,14 +149,14 @@ async function onExportDebugBundleClick() {
     try {
         const devApi = window.__TAURITAVERN__?.api?.dev;
         if (!devApi || typeof devApi.exportBundle !== 'function') {
-            throw new Error('TauriTavern host dev API exportBundle is unavailable');
+            throw new Error('LumenTavern host dev API exportBundle is unavailable');
         }
 
         if (await devApi.exportBundle()) {
             globalThis.toastr?.success?.(localize('ttv_version.export_success', 'Export completed.'));
         }
     } catch (error) {
-        console.error('TauriTavern debug bundle export failed:', error);
+        console.error('LumenTavern debug bundle export failed:', error);
         globalThis.toastr?.error?.(
             localizeTemplate(
                 'ttv_version.export_failed',
@@ -366,7 +364,7 @@ function buildStartupUpdatePopupContent(result) {
     title.className = 'ttv-update-popup-title';
     title.textContent = localizeTemplate(
         'ttv_version.popup_title',
-        'TauriTavern update available: ${0}',
+        'LumenTavern update available: ${0}',
         releaseLabel,
     );
     header.appendChild(title);
@@ -375,7 +373,7 @@ function buildStartupUpdatePopupContent(result) {
     meta.className = 'ttv-update-popup-meta';
     meta.textContent = result.channel === 'canary'
         ? localize('ttv_version.canary_channel', 'Canary channel')
-        : `TauriTavern ${result.current_version}  \u2192  ${release.version}`;
+        : `LumenTavern ${result.current_version}  \u2192  ${release.version}`;
     header.appendChild(meta);
 
     const note = document.createElement('p');
@@ -601,7 +599,7 @@ async function onUpdatePopupEnabledChange(event) {
 }
 
 jQuery(async () => {
-    const container = $('#tauritavern_version_container');
+    const container = $('#lumentavern_version_container');
     if (!container.length) {
         return;
     }
@@ -645,18 +643,6 @@ jQuery(async () => {
             throw new Error('[TauriTavern][iOSPolicy] ttv-compat-row not found');
         }
         compatRow.hidden = true;
-
-        const discordLink = document.getElementById('ttv-discord-link');
-        if (!(discordLink instanceof HTMLElement)) {
-            throw new Error('[TauriTavern][iOSPolicy] ttv-discord-link not found');
-        }
-        discordLink.hidden = true;
-
-        const telegramLink = document.getElementById('ttv-telegram-link');
-        if (!(telegramLink instanceof HTMLElement)) {
-            throw new Error('[TauriTavern][iOSPolicy] ttv-telegram-link not found');
-        }
-        telegramLink.hidden = true;
     } else {
         $('#tauritavern_check_update').on('click', onCheckUpdateClick);
     }

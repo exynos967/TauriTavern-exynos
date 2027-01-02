@@ -2286,6 +2286,8 @@ export async function installExtension(url, global, branch = '') {
 }
 
 let codeRenderMigrationPending = false;
+let lumentavernVersionMigrationPending = false;
+let lumentavernVersionMigrationPromise = null;
 
 export async function persistCodeRenderMigration() {
     if (!codeRenderMigrationPending) return false;
@@ -2301,6 +2303,30 @@ export async function persistCodeRenderMigration() {
         console.warn('Failed to persist code_render migration; will retry later:', error);
         return false;
     }
+}
+
+export async function persistExtensionMigrations() {
+    if (!lumentavernVersionMigrationPending) return false;
+    if (lumentavernVersionMigrationPromise) return lumentavernVersionMigrationPromise;
+
+    lumentavernVersionMigrationPromise = (async () => {
+        try {
+            const saved = await saveSettings();
+            if (saved === false) {
+                console.warn('Failed to persist lumentavern_version migration; will retry later.');
+                return false;
+            }
+            lumentavernVersionMigrationPending = false;
+            return true;
+        } catch (error) {
+            console.warn('Failed to persist lumentavern_version migration; will retry later:', error);
+            return false;
+        } finally {
+            lumentavernVersionMigrationPromise = null;
+        }
+    })();
+
+    return lumentavernVersionMigrationPromise;
 }
 
 /**
@@ -2322,6 +2348,30 @@ export function applyExtensionSettings(settings) {
             } else {
                 codeRenderMigrationPending = false;
             }
+        }
+
+        const incomingLumenVersion = settings.extension_settings.lumentavern_version;
+        const isLumenVersionMigrated = Boolean(
+            incomingLumenVersion
+            && typeof incomingLumenVersion === 'object'
+            && incomingLumenVersion.default_disabled_migrated,
+        );
+        if (isLumenVersionMigrated) {
+            lumentavernVersionMigrationPending = false;
+        } else if (Array.isArray(extension_settings.disabledExtensions)) {
+            const nextDisabled = extension_settings.disabledExtensions.filter(
+                name => name !== 'tauritavern-version',
+            );
+            if (!nextDisabled.includes('lumentavern-version')) {
+                nextDisabled.push('lumentavern-version');
+            }
+            extension_settings.disabledExtensions = nextDisabled;
+            const currentLumenVersion = extension_settings.lumentavern_version;
+            extension_settings.lumentavern_version = {
+                ...(currentLumenVersion && typeof currentLumenVersion === 'object' ? currentLumenVersion : {}),
+                default_disabled_migrated: true,
+            };
+            lumentavernVersionMigrationPending = true;
         }
     }
 
@@ -2965,7 +3015,26 @@ export async function initExtensions() {
     eventSource.once(event_types.APP_READY, () => {
         void (async () => {
             await delay(0);
-            await ensureExtensionsUiReady();
+            try {
+                await ensureExtensionsUiReady();
+            } finally {
+                const persisted = await persistExtensionMigrations();
+                if (!persisted && lumentavernVersionMigrationPending && typeof eventSource.on === 'function') {
+                    const retryPersist = () => {
+                        if (!lumentavernVersionMigrationPending || lumentavernVersionMigrationPromise) {
+                            return;
+                        }
+                        void persistExtensionMigrations().then((done) => {
+                            if (done && typeof eventSource.removeListener === 'function') {
+                                eventSource.removeListener(event_types.SETTINGS_UPDATED, retryPersist);
+                                eventSource.removeListener(event_types.EXTENSION_SETTINGS_LOADED, retryPersist);
+                            }
+                        });
+                    };
+                    eventSource.on(event_types.SETTINGS_UPDATED, retryPersist);
+                    eventSource.on(event_types.EXTENSION_SETTINGS_LOADED, retryPersist);
+                }
+            }
         })();
     });
 }

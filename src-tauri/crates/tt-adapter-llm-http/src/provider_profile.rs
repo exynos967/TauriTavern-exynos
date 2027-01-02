@@ -116,9 +116,9 @@ impl OpenAiCompatProviderProfile {
 }
 
 const OPENROUTER_EXTRA_HEADERS: &[(&str, &str)] = &[
-    ("HTTP-Referer", "https://tauritavern.github.io"),
-    ("X-Title", "TauriTavern"),
-    ("X-OpenRouter-Title", "TauriTavern"),
+    ("HTTP-Referer", "https://github.com/exynos967/LumenTavern"),
+    ("X-Title", "LumenTavern"),
+    ("X-OpenRouter-Title", "LumenTavern"),
     ("X-OpenRouter-Categories", "roleplay,general-chat"),
 ];
 

@@ -364,7 +364,7 @@ impl IosPolicyCapabilities {
                         "data-migration".to_string(),
                         "regex".to_string(),
                         "quick-reply".to_string(),
-                        "tauritavern-version".to_string(),
+                        "lumentavern-version".to_string(),
                         "tauritavern-world-compiler".to_string(),
                         "token-counter".to_string(),
                     ]),

@@ -790,3 +790,147 @@ test('showExtensionsDetails cancelled close skips bulk toggle commit and does no
     assert.ok(saveCalls >= 1);
     assert.equal(reloads, 1);
 });
+
+test('lumentavern-version default-disabled migration disables upgraded configs, cleans legacy tauritavern-version, skips startup activation, and retries failed persist', async () => {
+    const activated = [];
+    const listeners = new Map();
+    let saves = 0;
+    let saveMode = 'throw';
+
+    const eventSource = {
+        emit: async (type) => {
+            const list = [...(listeners.get(type) ?? [])];
+            for (const entry of list) {
+                if (entry.once) {
+                    listeners.get(type)?.delete(entry);
+                }
+                await entry.fn();
+            }
+        },
+        once: (type, fn) => {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type).add({ fn, once: true });
+        },
+        on: (type, fn) => {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type).add({ fn, once: false });
+        },
+        removeListener: (type, fn) => {
+            const set = listeners.get(type);
+            if (!set) return;
+            for (const entry of set) {
+                if (entry.fn === fn) set.delete(entry);
+            }
+        },
+    };
+
+    const ext = await loadExtensionsHarness({
+        discoveredExtensions: [
+            { name: 'code-render', type: 'system' },
+            { name: 'lumentavern-version', type: 'system' },
+        ],
+        manifestResponses: {
+            [resourceUrl('code-render', 'manifest.json')]: { ok: true, json: async () => ({ display_name: 'Code Render', js: 'index.js' }) },
+            [resourceUrl('lumentavern-version', 'manifest.json')]: { ok: true, json: async () => ({ display_name: 'LumenTavern Version', js: 'index.js' }) },
+        },
+        onScriptLoad: async (name) => { activated.push(name); },
+        moduleExports: {
+            '../script.js': {
+                saveSettings: async () => {
+                    saves++;
+                    if (saveMode === 'throw') throw new Error('disk busy');
+                    if (saveMode === 'false') return false;
+                    return true;
+                },
+                CLIENT_VERSION: 'SillyTavern:1.18.0:LumenTavern',
+                eventSource,
+                event_types: {
+                    APP_READY: 'app_ready',
+                    EXTENSIONS_FIRST_LOAD: 'extensions_first_load',
+                    EXTENSION_SETTINGS_LOADED: 'extension_settings_loaded',
+                    SETTINGS_UPDATED: 'settings_updated',
+                },
+            },
+        },
+    });
+
+    // Legacy user without default_disabled_migrated and without tauritavern-version in disabledExtensions.
+    ext.applyExtensionSettings({
+        extension_settings: {
+            disabledExtensions: ['caption'],
+        },
+    });
+    assert.deepEqual([...ext.extension_settings.disabledExtensions], ['caption', 'lumentavern-version']);
+    assert.deepEqual({ ...ext.extension_settings.lumentavern_version }, { default_disabled_migrated: true });
+
+    // Legacy user with retired tauritavern-version in disabledExtensions -> replaced with lumentavern-version.
+    ext.applyExtensionSettings({
+        extension_settings: {
+            disabledExtensions: ['caption', 'tauritavern-version'],
+        },
+    });
+    assert.deepEqual([...ext.extension_settings.disabledExtensions], ['caption', 'lumentavern-version']);
+    assert.deepEqual({ ...ext.extension_settings.lumentavern_version }, { default_disabled_migrated: true });
+
+    await ext.startOfflineExtensionsDiscovery();
+    await ext.activateStartupSystemExtensions({ parallelism: 1 });
+    assert.deepEqual(activated, ['code-render']);
+
+    // APP_READY triggers migration persist; throwing saveSettings fails silently and stays pending for retry.
+    await ext.initExtensions();
+    await eventSource.emit('app_ready');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(saves, 1);
+
+    // Returning false also keeps migration pending.
+    saveMode = 'false';
+    assert.equal(await ext.persistExtensionMigrations(), false);
+    assert.equal(saves, 2);
+
+    // Succeeding save clears pending flag so subsequent calls are no-ops.
+    saveMode = 'ok';
+    assert.equal(await ext.persistExtensionMigrations(), true);
+    assert.equal(saves, 3);
+    assert.equal(await ext.persistExtensionMigrations(), false);
+    assert.equal(saves, 3);
+});
+
+test('lumentavern-version remains enabled after migration when user re-enables it', async () => {
+    const activated = [];
+    let saves = 0;
+
+    const ext = await loadExtensionsHarness({
+        discoveredExtensions: [
+            { name: 'lumentavern-version', type: 'system' },
+        ],
+        manifestResponses: {
+            [resourceUrl('lumentavern-version', 'manifest.json')]: { ok: true, json: async () => ({ display_name: 'LumenTavern Version', js: 'index.js' }) },
+        },
+        onScriptLoad: async (name) => { activated.push(name); },
+        moduleExports: {
+            '../script.js': {
+                saveSettings: async () => {
+                    saves++;
+                    return true;
+                },
+                CLIENT_VERSION: 'SillyTavern:1.18.0:LumenTavern',
+                eventSource: { emit: () => {} },
+                event_types: { EXTENSIONS_FIRST_LOAD: 'extensions_first_load' },
+            },
+        },
+    });
+
+    ext.applyExtensionSettings({
+        extension_settings: {
+            disabledExtensions: ['caption'],
+            lumentavern_version: { default_disabled_migrated: true },
+        },
+    });
+    assert.deepEqual([...ext.extension_settings.disabledExtensions], ['caption']);
+    assert.equal(await ext.persistExtensionMigrations(), false);
+    assert.equal(saves, 0);
+
+    await ext.startOfflineExtensionsDiscovery();
+    await ext.activateStartupSystemExtensions({ parallelism: 1 });
+    assert.deepEqual(activated, ['lumentavern-version']);
+});

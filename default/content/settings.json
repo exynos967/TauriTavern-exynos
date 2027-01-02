@@ -113,12 +113,16 @@
             "caption",
             "expressions",
             "gallery",
+            "lumentavern-version",
             "memory",
             "token-counter",
             "vectors",
             "translate",
             "tts"
         ],
+        "lumentavern_version": {
+            "default_disabled_migrated": true
+        },
         "expressionOverrides": [],
         "memory": {
             "minLongMemory": 16,

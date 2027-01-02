@@ -38,7 +38,7 @@ pub struct FileExtensionRepository {
     source_store: ExtensionSourceStore,
 }
 
-/// Built-in extensions shipped by TauriTavern.
+/// Built-in extensions shipped by LumenTavern.
 const SYSTEM_EXTENSIONS: &[&str] = &[
     "regex",
     "code-render",
@@ -53,7 +53,7 @@ const SYSTEM_EXTENSIONS: &[&str] = &[
     "quick-reply",
     "token-counter",
     "vectors",
-    "tauritavern-version",
+    "lumentavern-version",
     "tauritavern-world-compiler",
     "agent-system",
     "in-app-agent",

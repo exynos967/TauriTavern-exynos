@@ -36,7 +36,7 @@ test('manifest, locale key parity (en/zh-cn/zh-tw), container wiring, and legacy
         optional: [],
         js: 'index.js',
         css: 'style.css',
-        author: 'TauriTavern',
+        author: 'LumenTavern',
         version: '1.0.0',
         i18n: {
             en: 'locales/en.json',
@@ -93,7 +93,7 @@ test('manifest, locale key parity (en/zh-cn/zh-tw), container wiring, and legacy
     expect(extensionsSettings2).not.toBeNull();
     const container = extensionsSettings2.querySelector('#tauritavern_world_compiler_container.extension_container');
     expect(container).not.toBeNull();
-    const versionContainer = extensionsSettings2.querySelector('#tauritavern_version_container');
+    const versionContainer = extensionsSettings2.querySelector('#lumentavern_version_container');
     expect(versionContainer?.nextElementSibling).toBe(container);
 
     // Temporary #world_info_compiler_mode dropdown is cleanly removed from SillyTavern World Info drawer.

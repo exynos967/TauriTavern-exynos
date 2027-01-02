@@ -43,7 +43,7 @@ The code you read from the page is the code the user is running.
   - `/scripts/extensions/in-app-agent/` (this assistant);
   - `/scripts/extensions/agent-system/` (Agent profiles, Skills, runs);
   - `/scripts/extensions/mcp-manager/`;
-  - `/scripts/extensions/tauritavern-version/`, `/scripts/extensions/data-migration/` and `/scripts/extensions/code-render/`.
+  - `/scripts/extensions/lumentavern-version/`, `/scripts/extensions/data-migration/` and `/scripts/extensions/code-render/`.
 - **Extension loading helpers**, used for every extension: `/scripts/extensions/runtime/`.
 - **What the backend does**: the tt-docs skill. How the pieces fit together: `references/FrontendGuide.md` in that skill.
 

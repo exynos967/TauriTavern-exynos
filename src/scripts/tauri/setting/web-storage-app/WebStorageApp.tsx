@@ -42,7 +42,7 @@ export type WebStorageHandle = {
 
 type ListItem = { id: string; label: string; size?: string; meta?: string };
 
-const EXTENSION_STORE_DOCS_URL = 'https://github.com/Darkatse/TauriTavern/blob/main/docs/API/Extension.md';
+const EXTENSION_STORE_DOCS_URL = 'https://github.com/exynos967/LumenTavern/blob/dev/docs/API/Extension.md';
 
 const EXTENSION_STORE_EXAMPLE = `const tt = window.__TAURITAVERN__;
 const store = tt?.api?.extension?.store;

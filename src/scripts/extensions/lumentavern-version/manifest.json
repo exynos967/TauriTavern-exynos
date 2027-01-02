@@ -1,5 +1,5 @@
 {
-    "display_name": "TauriTavern Version",
+    "display_name": "LumenTavern Version",
     "loading_order": 24,
     "requires": [],
     "optional": [],
@@ -10,8 +10,8 @@
         "zh-cn": "locales/zh-cn.json",
         "zh-tw": "locales/zh-tw.json"
     },
-    "author": "Darkatse",
+    "author": "exynos967",
     "version": "1.0.0",
-    "description": "Built-in information panel for TauriTavern metadata, repository, and update channels.",
-    "homePage": "https://github.com/Darkatse/TauriTavern"
+    "description": "Built-in information panel for LumenTavern metadata, repository, and update channels.",
+    "homePage": "https://github.com/exynos967/LumenTavern"
 }

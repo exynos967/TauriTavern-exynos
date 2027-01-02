@@ -138,7 +138,7 @@ Stable 与 Canary 的普通自签 IPA 注入 `full`；额外生成、带 `-TestF
 |---|---:|---:|---:|
 | `extensions.third_party_management` | ✅ | ✅ | ❌ |
 | `extensions.third_party_execution` | ✅ | ✅ | ❌ |
-| `extensions.system_allowlist` | `"all"` | `"all"` | `["data-migration","regex","quick-reply","tauritavern-version","token-counter"]` |
+| `extensions.system_allowlist` | `"all"` | `"all"` | `["data-migration","regex","quick-reply","lumentavern-version","token-counter"]` |
 | `content.external_import` | ✅ | ✅ | ❌ |
 | `updates.startup_check` | ✅ | ❌ | ❌ |
 | `updates.manual_check` | ✅ | ✅ | ❌ |
@@ -197,8 +197,8 @@ Stable 与 Canary 的普通自签 IPA 注入 `full`；额外生成、带 `-TestF
 ### 4.2 启动关键路径裁剪（避免外测默认自爆）
 
 - `updates.startup_check`
-  - 前端系统扩展 `tauritavern-version` 在 `APP_READY` 时检查 capability 并跳过启动更新检查
-  - 实现：`src/scripts/extensions/tauritavern-version/index.js`
+  - 前端系统扩展 `lumentavern-version` 在 `APP_READY` 时检查 capability 并跳过启动更新检查
+  - 实现：`src/scripts/extensions/lumentavern-version/index.js`
 - `llm.chat_completion_sources.allowlist` / `llm.endpoint_overrides`
   - bootstrap 的 `available_chat_completion_sources` 列出宿主已实现且策略允许的来源；前端删去其余 `#chat_completion_source` 选项，设置或预设指向不可用来源时切到列表中的第一个来源并提示；`/api`、`/custom-api-format` 与 Connection Manager 的请求服务按同一判断拒绝不可用的来源
   - 实现：`src/tauri/main/adapters/st/host-availability.js` 的 `chatCompletionSources`
@@ -231,11 +231,11 @@ Stable 与 Canary 的普通自签 IPA 注入 `full`；额外生成、带 `-TestF
     - `src/scripts/slash-commands.js`
   - `scripting.tool_registration=false`：不注册 `/tools-register` 等注册类命令
     - `src/scripts/tool-calling.js`
-- `tauritavern-version` 扩展（更新能力 UI）：
-  - `updates.manual_check=false`：移除 “Check for Updates” 按钮、隐藏更新渠道选择，并隐藏兼容性信息/Discord/Telegram 链接
+- `lumentavern-version` 扩展（更新能力 UI）：
+  - `updates.manual_check=false`：移除 “Check for Updates” 按钮、隐藏更新渠道选择，并隐藏兼容性信息
   - `updates.startup_check=false`：隐藏“更新弹窗”开关并跳过启动检查更新（两者均为 `false` 时隐藏整个“更新设置”折叠项）
   - `about.git_info=false`：隐藏 Git Info
-  - `src/scripts/extensions/tauritavern-version/index.js`
+  - `src/scripts/extensions/lumentavern-version/index.js`
 
 > 当前仍存在少量按 `profile` 的 UI 差异（如外测隐藏 Discord 链接/兼容信息、data-migration 文案替换）；新增功能应优先以 `capabilities.*` 为唯一判断条件，避免 profile 分支扩散。
 
