@@ -138,7 +138,7 @@ tauri-pilot logs --level error
 
 ## 致谢与许可
 
-特别感谢开源项目 [TauriTavern](https://github.com/Darkatse/TauriTavern) 的奠基性工作，同时也感谢 [SillyTavern](https://github.com/SillyTavern/SillyTavern) 与 [Tauri](https://tauri.app/) 及其生态项目 [Cocktail](https://github.com/Lianues/cocktail)、[Tavern-Helper](https://github.com/N0VI028/JS-Slash-Runner)、[LittleWhiteBox](https://github.com/RT15548/LittleWhiteBox)、[MikTik](https://github.com/Darkatse/MikTik)，以及完成鸿蒙移植的 [@LeenHawk](https://github.com/LeenHawk)。
+特别感谢开源项目 [TauriTavern](https://github.com/Darkatse/TauriTavern) 的奠基性工作，同时也感谢 [SillyTavern](https://github.com/SillyTavern/SillyTavern) 与 [Tauri](https://tauri.app/) 及其生态项目 [Cocktail](https://github.com/Lianues/cocktail)、[Tavern-Helper](https://github.com/N0VI028/JS-Slash-Runner)、[LittleWhiteBox](https://github.com/RT15548/LittleWhiteBox)、[MikTik](https://github.com/Darkatse/MikTik)。
 
 以 [AGPL-3.0](LICENSE) 许可发布（与 SillyTavern 同系列许可协议）。
 
