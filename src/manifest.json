@@ -1,6 +1,6 @@
 {
-    "name": "TauriTavern",
-    "short_name": "TauriTavern",
+    "name": "LumenTavern",
+    "short_name": "LumenTavern",
     "start_url": "/",
     "display": "standalone",
     "theme_color": "#202124",
