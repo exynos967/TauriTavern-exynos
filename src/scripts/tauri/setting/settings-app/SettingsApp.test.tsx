@@ -46,10 +46,9 @@ function createValues(overrides: ValuesOverrides = {}): SettingsValues {
         codeMirrorEditorEnabled: false,
         chatBackups: {
             automaticEnabled: true,
-            zstdCompressionEnabled: false,
-            maxFilesPerPrefix: 20,
-            maxTotalFiles: 500,
-            maxTotalBytes: 1536 * 1024 * 1024,
+            maxFilesPerPrefix: 10,
+            maxTotalFiles: 200,
+            maxTotalBytes: 256 * 1024 * 1024,
             ...overrides.chatBackups,
         },
         closeToTrayOnClose: false,
@@ -185,7 +184,7 @@ test('draft preserves stored emptiness and exposes synchronous isolated edits', 
     expect(options.viewModel.values.oledBackgroundEnabled).toBe(false);
 
     snapshot.chatBackups.maxTotalFiles = 'mutated';
-    expect(handle.getDraft().chatBackups.maxTotalFiles).toBe('500');
+    expect(handle.getDraft().chatBackups.maxTotalFiles).toBe('200');
 });
 
 test('number inputs keep raw edit strings and the unit switch stays byte-equivalent', async () => {
@@ -193,11 +192,13 @@ test('number inputs keep raw edit strings and the unit switch stays byte-equival
     const { container, handle } = mountApp();
     const view = within(container);
 
-    // 1536 MiB renders as 1.5 GiB.
-    expect(handle.getDraft().chatBackups.maxTotalUnit).toBe('GiB');
-    expect(handle.getDraft().chatBackups.maxTotalValue).toBe('1.5');
+    // 256 MiB starts in MiB and converts cleanly to 0.25 GiB and back.
+    expect(handle.getDraft().chatBackups.maxTotalUnit).toBe('MiB');
+    expect(handle.getDraft().chatBackups.maxTotalValue).toBe('256');
+    await user.selectOptions(view.getByRole('combobox', { name: 'Storage unit' }), 'GiB');
+    expect(handle.getDraft().chatBackups.maxTotalValue).toBe('0.25');
     await user.selectOptions(view.getByRole('combobox', { name: 'Storage unit' }), 'MiB');
-    expect(handle.getDraft().chatBackups.maxTotalValue).toBe('1536');
+    expect(handle.getDraft().chatBackups.maxTotalValue).toBe('256');
 
     // Clearing a limit keeps the empty string; it must never collapse to 0.
     const totalFiles = view.getByRole('spinbutton', { name: 'Total backup files' });
@@ -205,16 +206,24 @@ test('number inputs keep raw edit strings and the unit switch stays byte-equival
     expect(handle.getDraft().chatBackups.maxTotalFiles).toBe('');
 });
 
-test('injected storage stats update the compression hint; late stats after unmount are ignored', () => {
-    const options = createOptions();
-    options.viewModel.values = createValues({ chatBackups: { zstdCompressionEnabled: true } });
-    const { container, handle } = mountApp(options);
-    const hint = () => container.querySelector('.tt-settings-hint-accent');
+test('built-in zstd compression stats render unconditionally under Automatic Chat Backups; late stats after unmount are ignored', () => {
+    const { container, handle } = mountApp();
+    const view = within(container);
+    expect(view.queryByRole('checkbox', { name: 'zstd Compression' })).toBeNull();
+
+    const automaticBackupToggle = view.getByRole('checkbox', { name: 'Automatic Chat Backups' });
+    const automaticBackupRow = automaticBackupToggle.closest('.tt-settings-row');
+    expect(automaticBackupRow).not.toBeNull();
+    expect(automaticBackupRow?.textContent).toContain(
+        'All chat backups are automatically compressed with zstd inside SQLite.',
+    );
+
+    const hint = () => automaticBackupRow?.querySelector('.tt-settings-hint-accent') ?? null;
     expect(hint()).toBeNull();
 
     act(() => handle.setChatBackupStorageStats({ originalBytes: 2048 * 1024, storedBytes: 512 * 1024 }));
     expect(hint()?.textContent).toBe('1.5 MB');
-    expect(container.textContent).toContain('25%');
+    expect(automaticBackupRow?.textContent).toContain('25%');
 
     close(handle);
     act(() => handle.setChatBackupStorageStats({ originalBytes: 1, storedBytes: 0 }));

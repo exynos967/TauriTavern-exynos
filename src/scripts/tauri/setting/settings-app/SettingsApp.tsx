@@ -26,7 +26,7 @@ import {
 } from './SettingsComponents';
 import { createSettingsController, type SettingsController } from './SettingsController';
 import { SettingsSystemSection } from './SettingsSystemSection';
-import { translateOptions, zstdCompressionHint } from './SettingsText';
+import { chatBackupCompressionHint, translateOptions } from './SettingsText';
 
 const PROMPT_CACHE_OPTIONS = [
     { value: 'off', labelKey: 'Off' },
@@ -65,7 +65,7 @@ function SettingsApp({
     const chatBackupHistoryDisabled = isZeroLimit(draft.chatBackups.maxFilesPerPrefix)
         || isZeroLimit(draft.chatBackups.maxTotalFiles)
         || isZeroLimit(draft.chatBackups.maxTotalValue);
-    const zstdHint = zstdCompressionHint(tr, draft.chatBackups.zstdCompressionEnabled, chatBackupStorageStats);
+    const backupCompressionHint = chatBackupCompressionHint(tr, chatBackupStorageStats);
 
     const showHelp = (topic: string) => {
         void actions.showHelp(topic);
@@ -184,33 +184,22 @@ function SettingsApp({
                     helpTopic="automaticChatBackups"
                     helpTitle={tr('Create a backup automatically when an eligible chat save completes.')}
                     onHelp={showHelp}
+                    hint={(
+                        <>
+                            {backupCompressionHint.summary}
+                            {backupCompressionHint.saved && <br />}
+                            {backupCompressionHint.before}
+                            {backupCompressionHint.saved && (
+                                <strong className="tt-settings-hint-accent">{backupCompressionHint.saved}</strong>
+                            )}
+                            {backupCompressionHint.after}
+                        </>
+                    )}
                 >
                     <ToggleSwitch
                         checked={draft.chatBackups.automaticEnabled}
                         ariaLabel={tr('Automatic Chat Backups')}
                         onChange={checked => controller.patchChatBackups({ automaticEnabled: checked })}
-                    />
-                </SettingRow>
-
-                <SettingRow
-                    label={tr('zstd Compression')}
-                    helpTopic="zstdCompression"
-                    helpTitle={tr('Learn more')}
-                    onHelp={showHelp}
-                    hint={(
-                        <>
-                            {zstdHint.summary}
-                            {zstdHint.saved && <br />}
-                            {zstdHint.before}
-                            {zstdHint.saved && <strong className="tt-settings-hint-accent">{zstdHint.saved}</strong>}
-                            {zstdHint.after}
-                        </>
-                    )}
-                >
-                    <ToggleSwitch
-                        checked={draft.chatBackups.zstdCompressionEnabled}
-                        ariaLabel={tr('zstd Compression')}
-                        onChange={checked => controller.patchChatBackups({ zstdCompressionEnabled: checked })}
                     />
                 </SettingRow>
 

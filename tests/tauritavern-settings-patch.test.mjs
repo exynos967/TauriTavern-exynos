@@ -19,10 +19,9 @@ function createSettings(overrides = {}) {
         codemirror_editor_enabled: false,
         chat_backups: {
             automatic_enabled: true,
-            zstd_compression_enabled: false,
-            max_files_per_prefix: 20,
-            max_total_files: 500,
-            max_total_bytes: 1024 * 1024 * 1024,
+            max_files_per_prefix: 10,
+            max_total_files: 200,
+            max_total_bytes: 256 * MEBIBYTE_BYTES,
         },
         close_to_tray_on_close: false,
         generation_notifications_enabled: true,
@@ -59,7 +58,6 @@ function createDraft(initial, overrides = {}) {
         ...overrides,
         chatBackups: {
             automaticEnabled: initial.chatBackups.automaticEnabled,
-            zstdCompressionEnabled: initial.chatBackups.zstdCompressionEnabled,
             maxFilesPerPrefix: initial.chatBackups.maxFilesPerPrefix,
             maxTotalFiles: initial.chatBackups.maxTotalFiles,
             maxTotalValue: maxTotalBytes > 0
@@ -124,9 +122,8 @@ test('unchanged storage display does not rewrite a non-MiB-aligned byte limit', 
     const initial = createTauriTavernSettingsState(createSettings({
         chat_backups: {
             automatic_enabled: true,
-            zstd_compression_enabled: false,
-            max_files_per_prefix: 20,
-            max_total_files: 500,
+            max_files_per_prefix: 10,
+            max_total_files: 200,
             max_total_bytes: 1024 * 1024 + 1,
         },
     }));
@@ -136,6 +133,44 @@ test('unchanged storage display does not rewrite a non-MiB-aligned byte limit', 
     assert.equal(update.hasChanges, false);
     assert.deepEqual(update.patch, {});
     assert.equal(update.next.chatBackups.maxTotalBytes, 1024 * 1024 + 1);
+});
+
+test('chat backup settings accept omitted or legacy zstd_compression_enabled without emitting it in patches', () => {
+    for (const legacyField of [undefined, false, true]) {
+        const chatBackups = {
+            automatic_enabled: true,
+            max_files_per_prefix: 10,
+            max_total_files: 200,
+            max_total_bytes: 256 * MEBIBYTE_BYTES,
+            ...(legacyField === undefined ? {} : { zstd_compression_enabled: legacyField }),
+        };
+        const initial = createTauriTavernSettingsState(createSettings({ chat_backups: chatBackups }));
+
+        assert.equal(Object.hasOwn(initial.chatBackups, 'zstdCompressionEnabled'), false);
+        assert.deepEqual(initial.chatBackups, {
+            automaticEnabled: true,
+            maxFilesPerPrefix: 10,
+            maxTotalFiles: 200,
+            maxTotalBytes: 256 * MEBIBYTE_BYTES,
+        });
+
+        const unchanged = buildTauriTavernSettingsUpdate(initial, createDraft(initial));
+        assert.equal(unchanged.hasChanges, false);
+        assert.deepEqual(unchanged.patch, {});
+
+        const updated = buildTauriTavernSettingsUpdate(initial, createDraft(initial, {
+            chatBackups: {
+                automaticEnabled: false,
+            },
+        }));
+        assert.equal(updated.hasChanges, true);
+        assert.deepEqual(updated.patch, {
+            chat_backups: {
+                automatic_enabled: false,
+            },
+        });
+        assert.equal(Object.hasOwn(updated.next.chatBackups, 'zstdCompressionEnabled'), false);
+    }
 });
 
 test('buildTauriTavernSettingsUpdate flags the destructive zero limit transition', () => {

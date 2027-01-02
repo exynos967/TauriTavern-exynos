@@ -37,9 +37,9 @@ pub const MIN_LLM_API_KEEP: u32 = 1;
 pub const DEFAULT_AGENT_RETENTION_KEEP_RECENT_TERMINAL_RUNS: u32 = 100;
 pub const DEFAULT_AGENT_RETENTION_KEEP_FULL_RECENT_RUNS: u32 = 20;
 pub const MAX_AGENT_RETENTION_KEEP_RUNS: u32 = 10_000;
-pub const DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX: i64 = 20;
-pub const DEFAULT_CHAT_BACKUP_MAX_TOTAL_FILES: i64 = 500;
-pub const DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES: i64 = 1024 * 1024 * 1024;
+pub const DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX: i64 = 10;
+pub const DEFAULT_CHAT_BACKUP_MAX_TOTAL_FILES: i64 = 200;
+pub const DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES: i64 = 256 * 1024 * 1024;
 pub const DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL: &str = "Qwen/Qwen3-Embedding-0.6B";
 pub const DEFAULT_WORLD_COMPILER_OFFLINE_LLM_COMPILE_ENABLED: bool = true;
 pub const DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS: u8 = 3;
@@ -330,7 +330,7 @@ impl AgentRunRetentionSettings {
 pub struct ChatBackupSettings {
     #[serde(default = "default_chat_backup_automatic_enabled")]
     pub automatic_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_chat_backup_zstd_compression_enabled")]
     pub zstd_compression_enabled: bool,
     #[serde(default = "default_chat_backup_max_files_per_prefix")]
     pub max_files_per_prefix: i64,
@@ -344,7 +344,7 @@ impl Default for ChatBackupSettings {
     fn default() -> Self {
         Self {
             automatic_enabled: default_chat_backup_automatic_enabled(),
-            zstd_compression_enabled: false,
+            zstd_compression_enabled: default_chat_backup_zstd_compression_enabled(),
             max_files_per_prefix: default_chat_backup_max_files_per_prefix(),
             max_total_files: default_chat_backup_max_total_files(),
             max_total_bytes: default_chat_backup_max_total_bytes(),
@@ -387,6 +387,10 @@ impl ChatBackupSettingsValidationError {
 }
 
 fn default_chat_backup_automatic_enabled() -> bool {
+    true
+}
+
+fn default_chat_backup_zstd_compression_enabled() -> bool {
     true
 }
 
@@ -723,8 +727,9 @@ mod tests {
         AgentRunRetentionSettings, DEFAULT_AGENT_RETENTION_KEEP_FULL_RECENT_RUNS,
         DEFAULT_AGENT_RETENTION_KEEP_RECENT_TERMINAL_RUNS,
         DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX, DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES,
-        DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS, DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS,
-        DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS, DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL,
+        DEFAULT_CHAT_BACKUP_MAX_TOTAL_FILES, DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS,
+        DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS, DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS,
+        DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL,
         DEFAULT_WORLD_COMPILER_OFFLINE_LLM_COMPILE_ENABLED,
         DEFAULT_WORLD_COMPILER_VECTOR_MIN_SCORE, DEFAULT_WORLD_COMPILER_VECTOR_TOP_K,
         MAX_AGENT_RETENTION_KEEP_RUNS, MAX_WORLD_COMPILER_AGENT_MAX_STEPS,
@@ -769,13 +774,32 @@ mod tests {
 
     #[test]
     fn chat_backup_settings_default_missing_nested_fields() {
+        let defaults = TauriTavernSettings::default().chat_backups;
+        assert!(defaults.automatic_enabled);
+        assert!(defaults.zstd_compression_enabled);
+        assert_eq!(defaults.max_files_per_prefix, 10);
+        assert_eq!(defaults.max_total_files, 200);
+        assert_eq!(defaults.max_total_bytes, 256 * 1024 * 1024);
+        assert_eq!(
+            defaults.max_files_per_prefix,
+            DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX
+        );
+        assert_eq!(
+            defaults.max_total_files,
+            DEFAULT_CHAT_BACKUP_MAX_TOTAL_FILES
+        );
+        assert_eq!(
+            defaults.max_total_bytes,
+            DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES
+        );
+
         let settings = TauriTavernSettings::from_json_value_with_compat(serde_json::json!({
             "chat_backups":{"max_total_files":12}
         }))
         .expect("parse settings");
 
         assert!(settings.chat_backups.automatic_enabled);
-        assert!(!settings.chat_backups.zstd_compression_enabled);
+        assert!(settings.chat_backups.zstd_compression_enabled);
         assert_eq!(
             settings.chat_backups.max_files_per_prefix,
             DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX
@@ -783,6 +807,25 @@ mod tests {
         assert_eq!(settings.chat_backups.max_total_files, 12);
         assert_eq!(
             settings.chat_backups.max_total_bytes,
+            DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES
+        );
+
+        let legacy_disabled_zstd =
+            TauriTavernSettings::from_json_value_with_compat(serde_json::json!({
+                "chat_backups":{"zstd_compression_enabled":false}
+            }))
+            .expect("parse legacy settings with zstd_compression_enabled=false");
+        assert!(!legacy_disabled_zstd.chat_backups.zstd_compression_enabled);
+        assert_eq!(
+            legacy_disabled_zstd.chat_backups.max_files_per_prefix,
+            DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX
+        );
+        assert_eq!(
+            legacy_disabled_zstd.chat_backups.max_total_files,
+            DEFAULT_CHAT_BACKUP_MAX_TOTAL_FILES
+        );
+        assert_eq!(
+            legacy_disabled_zstd.chat_backups.max_total_bytes,
             DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES
         );
     }

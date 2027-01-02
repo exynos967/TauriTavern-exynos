@@ -41,7 +41,6 @@ export type SettingsValues = {
     codeMirrorEditorEnabled: boolean;
     chatBackups: {
         automaticEnabled: boolean;
-        zstdCompressionEnabled: boolean;
         maxFilesPerPrefix: number;
         maxTotalFiles: number;
         maxTotalBytes: number;
@@ -105,7 +104,6 @@ export const CHAT_BACKUP_STORAGE_UNITS: ChatBackupStorageUnit[] = ['MiB', 'GiB']
 export type SettingsDraft = Omit<SettingsValues, 'allowKeysExposure' | 'chatBackups' | 'requestProxy'> & {
     chatBackups: {
         automaticEnabled: boolean;
-        zstdCompressionEnabled: boolean;
         maxFilesPerPrefix: string;
         maxTotalFiles: string;
         maxTotalValue: string;
@@ -137,7 +135,6 @@ export function createSettingsDraft(values: SettingsValues): SettingsDraft {
         codeMirrorEditorEnabled: values.codeMirrorEditorEnabled,
         chatBackups: {
             automaticEnabled: values.chatBackups.automaticEnabled,
-            zstdCompressionEnabled: values.chatBackups.zstdCompressionEnabled,
             maxFilesPerPrefix: String(values.chatBackups.maxFilesPerPrefix),
             maxTotalFiles: String(values.chatBackups.maxTotalFiles),
             maxTotalValue: String(maxTotalValue),

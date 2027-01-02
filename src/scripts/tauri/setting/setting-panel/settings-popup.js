@@ -45,15 +45,8 @@ const HELP_TOPICS = {
     automaticChatBackups: {
         title: 'Automatic Chat Backups',
         lines: [
-            'Create a backup automatically when an eligible chat save completes.',
-        ],
-    },
-    zstdCompression: {
-        title: 'zstd Compression',
-        lines: [
-            'zstd compression applies to all chat backups.',
-            'When this setting changes, existing backups are converted in the background.',
-            'TauriTavern can read zstd backups directly. SillyTavern does not support this backup format.',
+            'Create a backup automatically in the background after an eligible chat save completes (throttled to at most once every 5 minutes per active chat with content deduplication).',
+            'All chat backups are stored in SQLite with built-in zstd compression and decompressed automatically when exported.',
         ],
     },
     backupsPerCharacterOrGroup: {
@@ -510,11 +503,9 @@ export async function openTauriTavernSettingsPopup() {
             },
         });
         const popupPromise = popup.show();
-        if (viewModel.values.chatBackups.zstdCompressionEnabled) {
-            void loadChatBackupStorageStats()
-                .then(appHandle.setChatBackupStorageStats)
-                .catch(error => console.warn('Chat backup storage stats are unavailable:', error));
-        }
+        void loadChatBackupStorageStats()
+            .then(appHandle.setChatBackupStorageStats)
+            .catch(error => console.warn('Chat backup storage stats are unavailable:', error));
 
         const result = await popupPromise;
 

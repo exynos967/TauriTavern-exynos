@@ -19,17 +19,16 @@ export function translateOptions(
     return options.map(option => ({ value: option.value, label: tr(option.labelKey) }));
 }
 
-export type ZstdCompressionHint = { summary: string; before: string; saved: string; after: string };
+export type ChatBackupCompressionHint = { summary: string; before: string; saved: string; after: string };
 
-export function zstdCompressionHint(
+export function chatBackupCompressionHint(
     tr: SettingsTranslate,
-    enabled: boolean,
     stats: ChatBackupStorageStats | null,
-): ZstdCompressionHint {
-    const summary = tr('Saves substantial space, but SillyTavern cannot read this format.');
+): ChatBackupCompressionHint {
+    const summary = tr('All chat backups are automatically compressed with zstd inside SQLite.');
     const originalBytes = stats?.originalBytes ?? 0;
     const storedBytes = stats?.storedBytes ?? 0;
-    if (!enabled || originalBytes <= storedBytes) {
+    if (originalBytes <= storedBytes) {
         return { summary, before: '', saved: '', after: '' };
     }
 

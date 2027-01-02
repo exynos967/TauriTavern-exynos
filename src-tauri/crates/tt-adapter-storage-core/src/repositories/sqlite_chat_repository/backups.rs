@@ -16,6 +16,8 @@ use tt_ports::settings::ChatBackupRuntime;
 use super::{SqliteChatRepository, next_unique_chat_stem};
 use crate::repositories::VecByteReader;
 
+const CHAT_BACKUP_ZSTD_LEVEL: i32 = 3;
+
 impl SqliteChatRepository {
     pub(super) async fn create_chat_backup_internal(
         &self,
@@ -25,6 +27,9 @@ impl SqliteChatRepository {
         automatic: bool,
     ) -> Result<(), DomainError> {
         let policy = *self.backup_policy.read().await;
+        if policy.history_disabled() {
+            return Ok(());
+        }
         if automatic && !policy.automatic_enabled {
             return Ok(());
         }
@@ -63,9 +68,10 @@ impl SqliteChatRepository {
                 }
 
                 let parsed = parse_chat_jsonl_records(&bytes)?;
-                let compressed = zstd::stream::encode_all(&bytes[..], 1).map_err(|e| {
-                    DomainError::InternalError(format!("Compress chat backup failed: {e}"))
-                })?;
+                let compressed = zstd::stream::encode_all(&bytes[..], CHAT_BACKUP_ZSTD_LEVEL)
+                    .map_err(|e| {
+                        DomainError::InternalError(format!("Compress chat backup failed: {e}"))
+                    })?;
 
                 let now = now_epoch_ms();
                 let ts = Utc::now().format("%Y%m%d-%H%M%S%3f");
@@ -278,6 +284,12 @@ fn prune_backups_in_tx(
     tx: &Transaction<'_>,
     policy: &ChatBackupSettings,
 ) -> Result<(), DomainError> {
+    if policy.history_disabled() {
+        tx.execute("DELETE FROM chat_backups", [])
+            .map_err(|e| map_sqlite_error("Purge backups when history is disabled", e))?;
+        return Ok(());
+    }
+
     if policy.max_files_per_prefix > 0 {
         let limit = policy.max_files_per_prefix;
         tx.execute(
@@ -854,5 +866,99 @@ mod tests {
             .await
             .expect_err("deleting already-removed backup must return NotFound");
         assert!(matches!(err_repeat, DomainError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn history_disabled_purges_existing_skips_new_backups_and_resumes_zstd_l3_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = make_repo(Arc::clone(&lib), ChatBackupSettings::default());
+
+        let cjk_payload = concat!(
+            r#"{"user_name":"用户","character_name":"爱丽丝","chat_metadata":{"integrity":"zh-l3-1"}}"#,
+            "\n",
+            r#"{"name":"用户","is_user":true,"mes":"你好，请确认聊天备份的 Zstd 压缩能够完整保留中文、标点符号与表情 😊。","send_date":"2026-01-01"}"#,
+            "\n",
+            r#"{"name":"爱丽丝","is_user":false,"mes":"收到！这是重复段落用于验证压缩率：备份内容应当无损往返，备份内容应当无损往返，备份内容应当无损往返。","send_date":"2026-01-02"}"#,
+            "\n"
+        );
+        let char_target = ChatTarget::Character {
+            character_id: "Alice".to_string(),
+            file_name: "zh_session".to_string(),
+        };
+        let group_target = ChatTarget::Group {
+            chat_id: "zh_group".to_string(),
+        };
+        seed_chat(&repo, char_target, cjk_payload).await;
+        seed_chat(&repo, group_target, cjk_payload).await;
+
+        let disabled_policies = [
+            ChatBackupSettings {
+                max_files_per_prefix: 0,
+                ..ChatBackupSettings::default()
+            },
+            ChatBackupSettings {
+                max_total_files: 0,
+                ..ChatBackupSettings::default()
+            },
+            ChatBackupSettings {
+                max_total_bytes: 0,
+                ..ChatBackupSettings::default()
+            },
+        ];
+
+        for disabled_policy in disabled_policies {
+            // Seed backups under enabled default quotas first.
+            repo.apply_chat_backup_settings(ChatBackupSettings::default())
+                .await
+                .unwrap();
+            repo.backup_chat("Alice", "zh_session").await.unwrap();
+            repo.backup_group_chat_automatic("zh_group").await.unwrap();
+            assert_eq!(repo.list_chat_backup_catalog().await.unwrap().len(), 2);
+
+            // Setting any quota to 0 purges all existing chat_backups rows immediately.
+            repo.apply_chat_backup_settings(disabled_policy)
+                .await
+                .unwrap();
+            assert!(repo.list_chat_backup_catalog().await.unwrap().is_empty());
+
+            // While history_disabled() is true, neither automatic nor manual backups create rows.
+            repo.backup_chat_automatic("Alice", "zh_session")
+                .await
+                .unwrap();
+            repo.backup_chat("Alice", "zh_session").await.unwrap();
+            repo.backup_group_chat_automatic("zh_group").await.unwrap();
+            assert!(repo.list_chat_backup_catalog().await.unwrap().is_empty());
+        }
+
+        // Re-enabling positive quotas resumes Zstd level 3 backups and round-trips UTF-8/Chinese JSONL losslessly.
+        repo.apply_chat_backup_settings(ChatBackupSettings::default())
+            .await
+            .unwrap();
+        repo.backup_chat("Alice", "zh_session").await.unwrap();
+
+        let catalog = repo.list_chat_backup_catalog().await.unwrap();
+        assert_eq!(catalog.len(), 1);
+        let backup_name = &catalog[0].file_name;
+
+        let (format, byte_size, compressed_size): (String, i64, i64) = lib
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT format, byte_size, compressed_size FROM chat_backups WHERE file_name = ?1",
+                    [backup_name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|e| map_sqlite_error("inspect resumed backup row", e))
+            })
+            .unwrap();
+        assert_eq!(format, "zstd");
+        assert_eq!(byte_size as usize, cjk_payload.len());
+        assert!(
+            compressed_size < byte_size,
+            "expected zstd level {CHAT_BACKUP_ZSTD_LEVEL} to shrink payload ({compressed_size} < {byte_size})"
+        );
+
+        let decoded = repo.read_decoded_backup_bytes(backup_name).await.unwrap();
+        assert_eq!(decoded, cjk_payload.as_bytes());
     }
 }

@@ -1055,7 +1055,7 @@ mod tests {
             &mut settings,
             UpdateChatBackupSettingsDto {
                 automatic_enabled: Some(false),
-                zstd_compression_enabled: Some(true),
+                zstd_compression_enabled: Some(false),
                 max_files_per_prefix: Some(-1),
                 max_total_files: Some(0),
                 max_total_bytes: None,
@@ -1064,7 +1064,7 @@ mod tests {
         .expect("apply chat backup settings");
 
         assert!(!settings.automatic_enabled);
-        assert!(settings.zstd_compression_enabled);
+        assert!(!settings.zstd_compression_enabled);
         assert_eq!(settings.max_files_per_prefix, -1);
         assert_eq!(settings.max_total_files, 0);
 
@@ -1153,6 +1153,16 @@ mod tests {
     #[tokio::test]
     async fn compression_only_update_applies_and_schedules_format_reconciliation() {
         let repository = Arc::new(TestSettingsRepository::default());
+        repository
+            .save_tauritavern_settings(&TauriTavernSettings {
+                chat_backups: ChatBackupSettings {
+                    zstd_compression_enabled: false,
+                    ..ChatBackupSettings::default()
+                },
+                ..TauriTavernSettings::default()
+            })
+            .await
+            .expect("seed legacy compression-disabled settings");
         let backup_runtime = Arc::new(TestChatBackupRuntime::default());
         let service = SettingsService::new(
             Arc::new(TestAvatars),
