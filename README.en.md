@@ -62,6 +62,25 @@ No Node.js to install, no command line — just download and run. Your character
 - 📦 **Smooth migration**: SillyTavern export scripts + in-app import for an easy transition
 - 🔒 **Safe mode & data ownership**: all data stays local on your device, with portable mode and automatic safe-mode recovery on repeated launch failures
 
+## Performance Engineering
+
+LumenTavern is engineered end to end for long chats, large lorebooks, and responsive desktop/mobile interaction:
+
+- **SQLite storage & incremental read/write paths**: transactional local SQLite backed by read-only repository epoch caching, incremental saves, and conflict guards avoids redundant full rewrites, with `O(1)` fast-path skipping of full-table variable scans when state versions are absent.
+- **Fast cold startup & asset streaming**: phased startup, lazy BPE tokenizer warmup, and backgrounded disk maintenance keep launch times snappy; character cards use single-pass streaming decoding, and built-in template sanitization/localization results are cached.
+- **Virtual scrolling & incremental streaming render**: virtualized long-chat rendering avoids forced layout thrashing and redundant height re-measurements; streaming replies combine incremental Markdown block caching, single-pass DOM sanitization, and adaptive frame scheduling.
+- **Jank-free large editors & panels**: incremental world info persistence and deferred DOM rendering for hidden panels cut down synchronous reflows and redundant deep clones on large inputs.
+- **Regex compilation cache & timeout safety**: backend regex caching speeds up repeated scans, while catastrophic-backtracking timeouts automatically fall back to a time-bounded QuickJS sandbox so the UI never freezes.
+
+## Smart World Info Compiler
+
+Traditional keyword-triggered lorebooks struggle at scale with missed triggers, tedious synonym maintenance, and heavy token overhead. LumenTavern ships a native Rust **Smart World Info Compiler** that stays 100% compatible with existing SillyTavern lorebooks and can be toggled or inspected anytime in the World Info engine panel:
+
+- **Offline incremental compilation & derived IR tables**: compiles lorebooks incrementally into persistent IR (entity aliases, categories, conditional dependency edges, and layered summaries) atomically persisted in SQLite derived tables with per-book concurrency leases, staying in sync across edits, deletions, and multi-device sync.
+- **Parallel hybrid retrieval & graph propagation**: runs **scoped SQLite FTS full-text search**, **unit-level batch vector recall** (supporting local or dedicated remote embedding endpoints with query-embedding caching), and **dependency-graph propagation / bounded local closure (PPR)** in parallel — accurately surfacing lore even through aliases, metaphors, or indirect references.
+- **AI RP retrieval planner (auxiliary API)**: optionally pairs a fast auxiliary LLM to plan targeted multi-step lookups from recent dialogue, governed by **dynamic time budgets, conditional cancellation rollback, and live retrieval status indicators** to balance recall quality with low latency.
+- **Level-of-Detail (LoD) & token budget control**: dynamically balances concise briefs against full entry text under token budgets, handling polarity/exclusion edges, core constant-entry visibility, and active-rule guidance to minimize wasted context tokens.
+
 ## Architecture at a Glance
 
 The Rust backend is a Clean Architecture Cargo workspace (`src-tauri/crates/`):

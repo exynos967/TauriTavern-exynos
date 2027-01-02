@@ -62,6 +62,25 @@ Não é preciso instalar o Node.js nem usar a linha de comando: basta baixar e e
 - 📦 **Migração facilitada**: scripts de exportação do SillyTavern e importação direta dentro do aplicativo
 - 🔒 **Modo seguro e autonomia de dados**: tudo fica salvo localmente no seu dispositivo, com modo portátil e recuperação automática em modo seguro após falhas consecutivas de inicialização
 
+## Engenharia de Desempenho
+
+O LumenTavern foi otimizado de ponta a ponta para conversas muito longas, lorebooks extensos e interações fluidas no desktop e no mobile:
+
+- **SQLite e leitura/escrita incremental**: SQLite local transacional com cache somente leitura por época de repositório, salvamento incremental e proteção contra conflitos evita regravações completas desnecessárias, pulando varreduras completas de variáveis em `O(1)` quando não há versões de estado.
+- **Inicialização rápida e carregamento eficiente**: boot em etapas, aquecimento sob demanda do tokenizador BPE e manutenção de disco em segundo plano aceleram a abertura; cartões de personagem usam decodificação em passagem única e os resultados de sanitização/localização de templates nativos ficam em cache.
+- **Rolagem virtual e renderização incremental em streaming**: a lista virtualizada evita reflows forçados e medições repetidas de altura em chats longos; respostas em streaming combinam cache incremental de blocos Markdown, sanitização DOM em passagem única e agendamento adaptativo de quadros.
+- **Editores grandes sem engasgos**: persistência incremental de Informações do Mundo e renderização DOM adiada para painéis ocultos reduzem refluxos síncronos e cópias profundas redundantes.
+- **Cache de regex com proteção contra travamentos**: o backend armazena regex compiladas em cache e, em caso de timeout por backtracking excessivo, recorre automaticamente a uma sandbox QuickJS com limite de tempo.
+
+## Compilador Inteligente de Informações do Mundo (World Info Compiler)
+
+Para superar os limites do acionamento tradicional apenas por palavras-chave — falhas de ativação, manutenção trabalhosa de sinônimos e desperdício de tokens — o LumenTavern traz um **Compilador Inteligente de World Info** nativo em Rust (100% compatível com o formato do SillyTavern, com alternância de modo e diagnóstico no painel):
+
+- **Compilação incremental offline e tabelas IR derivadas**: compila lorebooks por entrada/unidade em IR persistente (apelidos de entidades, categorias, arestas condicionais de dependência e resumos em camadas), gravado atomicamente em tabelas derivadas no SQLite com controle de concorrência e consistência automática após edições, exclusões ou sincronização.
+- **Busca híbrida paralela e propagação em grafo**: executa em paralelo **busca textual SQLite FTS com escopo**, **busca vetorial em lote por unidade** (com suporte a embeddings locais ou endpoint remoto dedicado com cache de consulta) e **propagação no grafo de dependências / fecho local limitado (PPR)** — recuperando contexto relevante mesmo com apelidos ou referências indiretas.
+- **Planejador de busca AI RP (API auxiliar)**: permite usar uma API auxiliar rápida para planejar consultas em múltiplas etapas a partir do diálogo recente, com **orçamento dinâmico de tempo, rollback condicional de cancelamento e indicador visual de busca** para equilibrar precisão e latência.
+- **Níveis de Detalhe (LoD) e controle de orçamento de tokens**: equilibra dinamicamente resumos objetivos e texto completo dentro do limite de tokens, tratando arestas de polaridade/exclusão, visibilidade de entradas constantes e diretrizes de regras ativas.
+
 ## Visão geral da arquitetura
 
 O backend em Rust é organizado como um workspace Cargo (`src-tauri/crates/`) baseado em Clean Architecture:
