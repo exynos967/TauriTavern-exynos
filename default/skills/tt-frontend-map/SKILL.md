@@ -1,10 +1,10 @@
 ---
 name: tt-frontend-map
-description: Where TauriTavern's frontend code lives and how to read it from inside the app — the layers (upstream SillyTavern, TauriTavern host, and first-party extensions), which file implements which feature, the event and context entry points, and how to fetch and search the code the user is running. Read it to find how something works in code or where a behavior comes from.
+description: Where LumenTavern's frontend code lives and how to read it from inside the app — the layers (upstream SillyTavern, LumenTavern host, and first-party extensions), which file implements which feature, the event and context entry points, and how to fetch and search the code the user is running. Read it to find how something works in code or where a behavior comes from.
 license: AGPL-3.0
 ---
 
-# TauriTavern frontend map
+# LumenTavern frontend map
 
 The code you read from the page is the code the user is running.
 
@@ -29,16 +29,16 @@ The code you read from the page is the code the user is running.
 
 ## Layers
 
-- **Upstream SillyTavern.** `/script.js` holds the core, generation and chat; `/scripts/` holds the features; `/scripts/extensions/<name>/` holds the built-in extensions. TauriTavern changes some of these files in place.
-- **TauriTavern host**, in `/tauri/main/`:
+- **Upstream SillyTavern.** `/script.js` holds the core, generation and chat; `/scripts/` holds the features; `/scripts/extensions/<name>/` holds the built-in extensions. LumenTavern changes some of these files in place.
+- **LumenTavern host**, in `/tauri/main/`:
   - `bootstrap.js` starts the host and builds `window.__TAURITAVERN__`;
   - `api/` holds the page API modules;
   - `services/`, `adapters/` and `kernel/` hold chat rendering (ChatSurface), the embedded runtime, logging and the rest;
   - `compat/` holds the mobile compatibility code.
-- **TauriTavern frontend.**
-  - `/scripts/tauri/`: TauriTavern settings, log viewers, sync, and chat and regex helpers.
+- **LumenTavern frontend.**
+  - `/scripts/tauri/`: LumenTavern settings, log viewers, sync, and chat and regex helpers.
   - `/scripts/tauritavern/`: the Agent integration, iOS policy and custom endpoints.
-  - TauriTavern files among the upstream ones, such as `/scripts/world-info-persistence.js`.
+  - LumenTavern files among the upstream ones, such as `/scripts/world-info-persistence.js`.
 - **First-party extensions**:
   - `/scripts/extensions/in-app-agent/` (this assistant);
   - `/scripts/extensions/agent-system/` (Agent profiles, Skills, runs);

@@ -4,23 +4,23 @@
 
 ## Linux 一键安装
 
-`install-linux.sh` 为 Debian 12+、Ubuntu 22.04 LTS+、Fedora 与 openSUSE Leap 16.0 配置签名软件源，并安装或更新 TauriTavern：
+`install-linux.sh` 为 Debian 12+、Ubuntu 22.04 LTS+、Fedora 与 openSUSE Leap 16.0 配置签名软件源，并安装或更新 LumenTavern：
 
 ```sh
-curl -fsSL https://get.tauritavern.com/linux.sh | sh
+curl -fsSL https://raw.githubusercontent.com/exynos967/LumenTavern/dev/scripts/install-linux.sh | sh
 ```
 
 使用 Canary 渠道：
 
 ```sh
-curl -fsSL https://get.tauritavern.com/linux.sh \
+curl -fsSL https://raw.githubusercontent.com/exynos967/LumenTavern/dev/scripts/install-linux.sh \
   | sh -s -- --channel canary
 ```
 
 NixOS 会自动使用项目 flake；其他已经安装 Nix 的 Linux 可显式选择 Nix：
 
 ```sh
-curl -fsSL https://get.tauritavern.com/linux.sh \
+curl -fsSL https://raw.githubusercontent.com/exynos967/LumenTavern/dev/scripts/install-linux.sh \
   | sh -s -- --method nix
 ```
 
@@ -28,16 +28,16 @@ Nix 安装进入当前用户 profile，不使用 sudo，也不修改 `/etc/nix/n
 
 ```sh
 curl -fsSL \
-  https://get.tauritavern.com/linux.sh \
-  -o install-tauritavern.sh
-sh install-tauritavern.sh --dry-run
+  https://raw.githubusercontent.com/exynos967/LumenTavern/dev/scripts/install-linux.sh \
+  -o install-linux.sh
+sh install-linux.sh --dry-run
 ```
 
 原生软件源安装会核对完整的 OpenPGP 主密钥和签名子密钥指纹。Nix 安装接受项目 flake 声明的 binary cache；multi-user Nix 仍要求 daemon 预先信任该 cache，否则可能回退到本地构建。
 
 ## SillyTavern 迁移导出
 
-这两个脚本会交互式生成一个可直接导入 TauriTavern `data-migration` 扩展的 zip：
+这两个脚本会交互式生成一个可直接导入 LumenTavern `data-migration` 扩展的 zip：
 
 - 自动检测当前目录是否为 SillyTavern 根目录
 - 可选是否导出 `data/default-user/backups`
@@ -51,13 +51,13 @@ sh install-tauritavern.sh --dry-run
 Unix / macOS / Linux / Termux:
 
 ```sh
-curl -fsSL https://get.tauritavern.com/export.sh | sh
+curl -fsSL https://raw.githubusercontent.com/exynos967/LumenTavern/dev/scripts/export-sillytavern-migration.sh | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-iex (iwr 'https://get.tauritavern.com/export.ps1').Content
+iex (iwr 'https://raw.githubusercontent.com/exynos967/LumenTavern/dev/scripts/export-sillytavern-migration.ps1').Content
 ```
 
 ### 本地执行
@@ -80,7 +80,7 @@ Flatpak 构建配方位于 `packaging/flatpak/`，软件源发布工具位于
 `distribution/`。
 
 - `install-linux.sh`
-  通过受支持的 APT/RPM 软件源或 Nix flake 安装 TauriTavern。
+  通过受支持的 APT/RPM 软件源或 Nix flake 安装 LumenTavern。
 - `export-sillytavern-migration.sh`
   面向 Unix/macOS/Linux/Termux 的 SillyTavern 迁移导出脚本。
 - `export-sillytavern-migration.ps1`

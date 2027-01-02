@@ -1,17 +1,17 @@
-# TauriTavern 技术栈
+# LumenTavern 技术栈
 
-本文档说明 TauriTavern 当前采用的主要技术、架构约束和工程守护。它不是完整依赖清单；精确版本以 `package.json`、`src-tauri/Cargo.toml` 和各 crate 的 `Cargo.toml` 为准。
+本文档说明 LumenTavern 当前采用的主要技术、架构约束和工程守护。它不是完整依赖清单；精确版本以 `package.json`、`src-tauri/Cargo.toml` 和各 crate 的 `Cargo.toml` 为准。
 
 ## 1. 项目定位
 
-TauriTavern 将 SillyTavern 前端移植到 Tauri v2 原生应用中，当前已同步至 1.19.1，并用 Rust 后端替代上游 Node/Express 后端。
+LumenTavern 将 SillyTavern 前端移植到 Tauri v2 原生应用中，当前已同步至 1.19.1，并用 Rust 后端替代上游 Node/Express 后端。
 
 核心取舍：
 
 - 保留上游前端体验、数据格式、资源路径和扩展可观察行为。
 - 后端采用 Rust workspace crate 拆分，Clean Architecture 是最高层架构约束。
 - 前端通过 Tauri 注入层拦截 `fetch` 与 `jQuery.ajax`，把上游同源请求转到本地 Rust 能力。
-- 新的 TauriTavern 扩展能力优先暴露在 `window.__TAURITAVERN__.api.*`，不污染上游 `/api/*` 兼容层。
+- 新的 LumenTavern 扩展能力优先暴露在 `window.__TAURITAVERN__.api.*`，不污染上游 `/api/*` 兼容层。
 
 ## 2. 基础运行栈
 
@@ -90,12 +90,12 @@ TauriTavern 将 SillyTavern 前端移植到 Tauri v2 原生应用中，当前已
 | DOMPurify | HTML 净化 |
 | Highlight.js | 代码高亮 |
 | localForage | 浏览器侧存储 |
-| React / React DOM | TauriTavern first-party 状态型 UI 的统一表示层 |
+| React / React DOM | LumenTavern first-party 状态型 UI 的统一表示层 |
 | strict TypeScript / TSX | React presentation、typed actions 与组件测试 |
 
 first-party React UI 采用 client island，SillyTavern 继续拥有文档与扩展生命周期，Tauri/Rust 与 Host ABI 继续拥有平台能力和数据事实，React 只挂载到独立 extension container。
 
-TauriTavern 自己维护的前端集成层位于 `src/tauri/main/*`，按 `context/kernel/services/adapters/routes` 拆分：
+LumenTavern 自己维护的前端集成层位于 `src/tauri/main/*`，按 `context/kernel/services/adapters/routes` 拆分：
 
 - `context` 暴露稳定 Host Kernel facade 和类型。
 - `kernel` 放纯逻辑，例如策略、追踪、键生成、格式化。
@@ -122,13 +122,13 @@ SillyTavern frontend / extension / script
 维护原则：
 
 - `/api/*` 只承载上游 SillyTavern 兼容行为。
-- TauriTavern 新能力优先走 `window.__TAURITAVERN__.api.*`。
+- LumenTavern 新能力优先走 `window.__TAURITAVERN__.api.*`。
 - Rust command 名是内部实现细节，不是扩展作者的稳定 API。
 - 浏览器子资源使用真实 URL/Response 语义，不用 IPC/base64 伪装资源加载。
 
 ## 7. 数据与兼容性
 
-TauriTavern 的数据兼容目标是浏览器、扩展和用户数据可观察的 SillyTavern 语义，而不是 Node/Express 内部实现。
+LumenTavern 的数据兼容目标是浏览器、扩展和用户数据可观察的 SillyTavern 语义，而不是 Node/Express 内部实现。
 
 必须保持稳定的内容包括：
 

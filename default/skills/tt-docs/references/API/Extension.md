@@ -1,6 +1,6 @@
 # `window.__TAURITAVERN__.api.extension.store` — API 参考
 
-TauriTavern 为第三方扩展提供的**全局**持久化能力，可选KV JSON 与 Blob 两种数据形态。
+LumenTavern 为第三方扩展提供的**全局**持久化能力，可选KV JSON 与 Blob 两种数据形态。
 
 数据存储在 `data_root/_tauritavern/extension-store/` 下，可随数据根目录一起备份/迁移/清理。
 

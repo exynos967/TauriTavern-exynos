@@ -1,4 +1,4 @@
-# TauriTavern iOS 端开发说明
+# LumenTavern iOS 端开发说明
 
 本文档记录 iOS 端已经踩过的关键问题、根因与已落地方案。
 
@@ -148,7 +148,7 @@ Tauri npm CLI 当前会让 `actool` 继承已关闭的 stdin，导致图标编�
 
 ## 7. AI 生成后台执行
 
-iOS 生成的后台租约由 Rust 生成运行时（`GenerationRuntime`）持有，不依赖 WKWebView 的 Promise、Channel 或定时器继续运行。租约在任务开始时带上提示级别（`GenerationNotice`）：请求不是 quiet 时为 `Standard`，quiet 时为 `Quiet`，TauriTavern 设置中关闭“生成通知”时一律为 `Off`。
+iOS 生成的后台租约由 Rust 生成运行时（`GenerationRuntime`）持有，不依赖 WKWebView 的 Promise、Channel 或定时器继续运行。租约在任务开始时带上提示级别（`GenerationNotice`）：请求不是 quiet 时为 `Standard`，quiet 时为 `Quiet`，LumenTavern 设置中关闭“生成通知”时一律为 `Off`。
 
 - 每次生成都用 `beginBackgroundTask` 取得后台时间，它没有系统界面，通常约 30 秒；
 - iOS 26+ 在用户已授予系统通知权限时的 `Standard` 生成另外提交 `BGContinuedProcessingTask`，它启动后接替后台时间，并在系统 Live Activity 中展示；这个界面无法隐藏；

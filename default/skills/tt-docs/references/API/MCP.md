@@ -4,7 +4,7 @@
 
 状态：Manager、Agent 与 Legacy generation 集成已实现，Project Contract（实验性）。
 
-第一方管理 UI 位于 Extensions 抽屉的 MCP 内置扩展中。该扩展只是 `api.mcp` 的 React/strict TSX presentation；TauriTavern Settings 不再提供平行入口。
+第一方管理 UI 位于 Extensions 抽屉的 MCP 内置扩展中。该扩展只是 `api.mcp` 的 React/strict TSX presentation；LumenTavern Settings 不再提供平行入口。
 
 ## 1. 入口
 

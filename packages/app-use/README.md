@@ -74,7 +74,7 @@ save succeeded. The optional third argument lets the host adjust three things:
   action. Route the regions your application scrolls itself, and scroll the rest
   normally.
 
-TauriTavern uses `feedback` for its cursor and the other two for its control
+LumenTavern uses `feedback` for its cursor and the other two for its control
 shell and chat scrolling. The package imports no TT modules and does not check
 which application it runs in.
 
@@ -108,7 +108,7 @@ on `.app-use-cursor`.
 
 ## Development and release
 
-Inside the TauriTavern workspace the package is used as TypeScript source, so the
+Inside the LumenTavern workspace the package is used as TypeScript source, so the
 normal frontend watch picks up its changes. `pnpm --filter @tauritavern/app-use
 build` writes ESM and type declarations to `dist`. Packing runs this build, and
 `publishConfig.exports` points the published package at `dist`.
@@ -117,10 +117,10 @@ build` writes ESM and type declarations to `dist`. Packing runs this build, and
   `tests/webview/app-use-iframe.test.mjs`. `pnpm run test:dom` runs both in
   Chromium and WebKit.
 
-The version is independent of TauriTavern. To release, bump `version` and push
+The version is independent of LumenTavern. To release, bump `version` and push
 the tag `app-use-v<VERSION>`. `.github/workflows/app-use-release.yml` then
 publishes through npm trusted publishing and needs no npm token. On npm, the
-trusted publisher is bound to `Darkatse/TauriTavern` and that workflow file;
+trusted publisher is bound to `exynos967/LumenTavern` and that workflow file;
 renaming the file or moving the repository requires updating the npm setting.
 
 AGPL-3.0-only. Cursor motion keeps its upstream MIT attribution in the source.

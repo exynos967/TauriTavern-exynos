@@ -1,193 +1,85 @@
 <div align="center">
 
-<img src="docs/images/tauritavern-readme-hero.webp" alt="TauriTavern" width="720">
+<img src="docs/images/lumentavern-logo.svg" alt="LumenTavern" width="420">
 
-# TauriTavern
+# LumenTavern
 
-**SillyTavern в виде нативного приложения для компьютеров и мобильных устройств**
+**Нативное приложение для компьютеров и мобильных устройств на Rust (Tauri v2) и экосистеме фронтенда SillyTavern**
 
 [简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · **Русский** · [Português (Brasil)](README.pt-BR.md)
 
-[Скачать](https://tauritavern.github.io/en/downloads/) · [Документация](https://tauritavern.github.io/en/) · [Релизы](https://github.com/Darkatse/TauriTavern/releases) · [Задачи](https://github.com/Darkatse/TauriTavern/issues)
+[GitHub Releases](https://github.com/exynos967/LumenTavern/releases) · [Issues](https://github.com/exynos967/LumenTavern/issues)
 
-[![Release](https://img.shields.io/github/v/release/Darkatse/TauriTavern?style=flat-square&color=1f9d96)](https://github.com/Darkatse/TauriTavern/releases/latest)
-[![License](https://img.shields.io/github/license/Darkatse/TauriTavern?style=flat-square)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/Darkatse/TauriTavern?style=flat-square&labelColor=black&color=ffcb47)](https://github.com/Darkatse/TauriTavern/stargazers)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20Android%20%C2%B7%20iOS-1f9d96?style=flat-square)](https://tauritavern.github.io/en/downloads/)
-<br/>
-[![Telegram](https://img.shields.io/badge/Telegram-Group-26A5E4?style=flat-square&logo=telegram&logoColor=white)](https://t.me/TauriTavern)
-[![Discord](https://img.shields.io/badge/Discord-Community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/hn57aFGe8h)
-[![Issues](https://img.shields.io/github/issues/Darkatse/TauriTavern?style=flat-square&logo=github)](https://github.com/Darkatse/TauriTavern/issues)
-[![Canary](https://img.shields.io/github/actions/workflow/status/Darkatse/TauriTavern/canary-release.yml?style=flat-square&logo=githubactions&label=canary)](https://github.com/Darkatse/TauriTavern/actions/workflows/canary-release.yml)
+[![Release](https://img.shields.io/github/v/release/exynos967/LumenTavern?style=flat-square&color=1f9d96)](https://github.com/exynos967/LumenTavern/releases/latest)
+[![License](https://img.shields.io/github/license/exynos967/LumenTavern?style=flat-square)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/exynos967/LumenTavern?style=flat-square&labelColor=black&color=ffcb47)](https://github.com/exynos967/LumenTavern/stargazers)
+[![Issues](https://img.shields.io/github/issues/exynos967/LumenTavern?style=flat-square&logo=github)](https://github.com/exynos967/LumenTavern/issues)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20Android%20%C2%B7%20iOS-1f9d96?style=flat-square)](https://github.com/exynos967/LumenTavern/releases)
 
 </div>
-
-<p align="center"><sub>Спасибо <a href="https://github.com/shiyue137">@shiyue137</a> за логотип TauriTavern 💛</sub></p>
 
 ## Скачать
 
 <div align="center">
 
-[![⬇ Download TauriTavern](https://img.shields.io/badge/%E2%AC%87_Download-TauriTavern-1f9d96?style=for-the-badge)](https://tauritavern.github.io/en/downloads/)
+[![⬇ Download LumenTavern](https://img.shields.io/badge/%E2%AC%87_Download-LumenTavern-1f9d96?style=for-the-badge)](https://github.com/exynos967/LumenTavern/releases)
 
-**Определяет ваше устройство автоматически · последняя стабильная сборка в один клик**
+**Скачайте готовые сборки в [GitHub Releases](https://github.com/exynos967/LumenTavern/releases) или соберите приложение из исходного кода по инструкции ниже**
 
-[![Windows](https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white&style=flat-square)](https://tauritavern.github.io/en/downloads/platforms/)
-[![macOS](https://img.shields.io/badge/macOS-000000?style=flat-square&logo=apple&logoColor=white)](https://tauritavern.github.io/en/downloads/platforms/)
-[![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black&style=flat-square)](https://tauritavern.github.io/en/downloads/platforms/)
-[![Android](https://img.shields.io/badge/Android-3DDC84?logo=android&logoColor=white&style=flat-square)](https://tauritavern.github.io/en/downloads/platforms/)
-[![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight-0D96F6?logo=apple&logoColor=white&style=flat-square)](https://testflight.apple.com/join/gpqAdeTm)
-[![HarmonyOS Beta](https://img.shields.io/badge/HarmonyOS-Beta-000000?logo=harmonyos&logoColor=white&style=flat-square)](https://tauritavern.github.io/en/downloads/platforms/)
-
-[Все платформы](https://tauritavern.github.io/en/downloads/platforms/) · [Релизы на GitHub](https://github.com/Darkatse/TauriTavern/releases)
+[![Windows](https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white&style=flat-square)](https://github.com/exynos967/LumenTavern/releases)
+[![macOS](https://img.shields.io/badge/macOS-000000?style=flat-square&logo=apple&logoColor=white)](https://github.com/exynos967/LumenTavern/releases)
+[![Linux](https://img.shields.io/badge/Linux-FCC624?style=flat-square&logo=linux&logoColor=black)](https://github.com/exynos967/LumenTavern/releases)
+[![Android](https://img.shields.io/badge/Android-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/exynos967/LumenTavern/releases)
+[![iOS](https://img.shields.io/badge/iOS-0D96F6?style=flat-square&logo=apple&logoColor=white)](https://github.com/exynos967/LumenTavern/releases)
+[![HarmonyOS Beta](https://img.shields.io/badge/HarmonyOS-Beta-000000?style=flat-square&logo=harmonyos&logoColor=white)](https://github.com/exynos967/LumenTavern/releases)
 
 </div>
 
-<details>
-<summary><b>📦 Установка через менеджер пакетов</b> (Windows · macOS · Linux)</summary>
-
-### Windows · WinGet
-
-Выполните в PowerShell:
-
-```powershell
-winget install --id TauriTavern.TauriTavern
-```
-
-### Windows · Scoop
-
-Выполните в PowerShell:
-
-```powershell
-scoop bucket add Darkatse https://github.com/Darkatse/Scoop-Darkatse.git
-scoop install Darkatse/TauriTavern
-```
-
-### macOS · Homebrew
-
-Выполните в терминале:
-
-```sh
-brew install --cask tauritavern
-```
-
-### Linux
-
-**Arch Linux · AUR**
-
-Установите [`tauritavern-bin`](https://aur.archlinux.org/packages/tauritavern-bin) с помощью предпочитаемого AUR-помощника:
-
-```sh
-yay -S tauritavern-bin
-```
-
-Этот пакет поддерживает [@LX2000WASD](https://github.com/LX2000WASD). Благодарим его за постоянную работу над [TauriTavern-aur](https://github.com/LX2000WASD/TauriTavern-aur).
-
-**Debian · Ubuntu · Fedora · openSUSE · NixOS**
-
-Скрипт определит вашу систему и выберет подходящий способ установки. Он также работает в других дистрибутивах Linux, если в них установлен Nix.
-
-**Стабильная версия**
-
-```sh
-curl -fsSL https://get.tauritavern.com/linux.sh | sh
-```
-
-**Nix / NixOS**
-
-Если Nix уже установлен, добавьте TauriTavern прямо в профиль пользователя:
-
-```sh
-nix profile add github:Darkatse/TauriTavern#tauritavern
-```
-
-**Flatpak**
-
-```sh
-flatpak remote-add --user --if-not-exists \
-  tauritavern \
-  https://flatpak.tauritavern.com/tauritavern.flatpakrepo
-flatpak install --user tauritavern com.tauritavern.client
-```
-
-</details>
-
-### Canary
-
-Canary обновляется ежедневно и включает новые функции и исправления, но может быть менее стабильной, чем стабильная версия. Если вы хотите попробовать последнюю сборку или столкнулись с проблемой в стабильной версии, проверьте, исправлена ли эта проблема в Canary.
-
-Сборки для Windows, macOS и мобильных платформ доступны в разделе [Canary Release](https://github.com/Darkatse/TauriTavern/releases/tag/Canary).
-
-<details>
-<summary><b>Установка Canary в Linux</b></summary>
-
-**Linux**
-
-```sh
-curl -fsSL https://get.tauritavern.com/linux.sh \
-  | sh -s -- --channel canary
-```
-
-**Nix / NixOS**
-
-```sh
-nix profile add github:Darkatse/TauriTavern/Canary#canary
-```
-
-</details>
-
 > [!TIP]
-> **iOS**: установите приложение через [открытое тестирование в TestFlight](https://testflight.apple.com/join/gpqAdeTm). Требуется iOS 15.0 или новее. Для iOS 15.0–16.3 предоставляется ограниченная поддержка; полная поддержка начинается с iOS 16.4. На тестовые сборки распространяются правила и ограничения TestFlight.
->
 > **Портативная версия для Windows**: в системе должен быть установлен WebView2 Runtime.
 >
 > **HarmonyOS (бета)**: HAP в релизах предназначен для HarmonyOS NEXT. Перед установкой подпишите его своим сертификатом; рекомендуем [Auto-Installer](https://github.com/likuai2010/auto-installer/). Пока он тестировался только на эмуляторе.
 >
-> **Если приложение не открывается**: закройте и снова откройте TauriTavern 5 раз подряд в течение 3 минут — приложение спросит, включить ли безопасный режим.
+> **Восстановление через безопасный режим**: если приложение не открывается, закройте и снова откройте LumenTavern 5 раз подряд в течение 3 минут — приложение спросит, включить ли безопасный режим.
 
-## Что такое TauriTavern
+## Что такое LumenTavern
 
-TauriTavern переносит [SillyTavern](https://github.com/SillyTavern/SillyTavern) в нативное приложение. Фронтенд сохраняет возможности исходного проекта и синхронизирован с версией 1.19.1, а бэкенд переписан с Node.js на Rust с использованием Tauri v2.
+LumenTavern — это нативное настольное и мобильное приложение на базе **Rust (Tauri v2)** и экосистемы фронтенда [SillyTavern](https://github.com/SillyTavern/SillyTavern). Оно сохраняет привычный интерфейс SillyTavern и заменяет серверную часть высокопроизводительным бэкендом на Rust с локальной базой данных SQLite, интеллектуальным компилятором книг мира и современными инженерными возможностями.
 
-Устанавливать Node.js и работать с командной строкой не нужно: достаточно скачать и запустить приложение. Карточки персонажей, чаты, пресеты, информация о мире и расширения фронтенда совместимы с SillyTavern.
+Устанавливать Node.js и работать с командной строкой не нужно: достаточно скачать и запустить приложение. Карточки персонажей, чаты, пресеты, информация о мире и расширения фронтенда остаются совместимыми с SillyTavern.
 
-> Примечание: TauriTavern — независимо поддерживаемый проект с открытым исходным кодом, а не официальный клиент SillyTavern. Он распространяется бесплатно по лицензии AGPL-3.0. Перед использованием ознакомьтесь с условиями лицензии.
+> Примечание: LumenTavern — независимо поддерживаемый проект с открытым исходным кодом, а не официальный клиент SillyTavern. Он распространяется бесплатно по лицензии AGPL-3.0. Перед использованием ознакомьтесь с условиями лицензии.
 
 ## Основные возможности
 
-- 🖥️ **Пять нативных платформ**: Windows, macOS, Linux, Android и iOS с единым пользовательским интерфейсом; нативная поддержка HarmonyOS пока в бета-версии
-- 🎭 **Совместимость с SillyTavern**: фронтенд синхронизирован с версией 1.19.1, форматы данных и структура каталогов совместимы с исходным проектом
-- 🧩 **Расширения фронтенда**: встроенный нативный Git позволяет устанавливать и обновлять расширения, а также переключать ветки прямо в интерфейсе (плагины бэкенда, рассчитанные только на Node.js, не поддерживаются)
-- 🔄 **Синхронизация между устройствами**: зашифрованное сопряжение по локальной сети или автоматическая отправка через удалённый TT-Sync v2
-- 🤖 **Agent Framework**: вызов инструментов, Skills, субагенты и временная шкала выполнения; разработка продолжается
-- 📦 **Перенос данных**: скрипты экспорта из SillyTavern и импорт внутри приложения
-- ⚡ **Работа с длинными чатами**: поэтапный запуск и виртуализация DOM чата сохраняют плавную работу интерфейса даже в очень длинных беседах
-- 🔒 **Данные остаются у вас**: всё хранится на устройстве; при необходимости доступен портативный режим
-
-## Снимки экрана
-
-<div align="center">
-<img src="docs/images/tauritavern-multidevice-cutout.webp" alt="TauriTavern на компьютере и мобильном устройстве" width="760">
-</div>
+- 🖥️ **Нативная работа на всех платформах**: Windows, macOS, Linux, Android и iOS с единым интерфейсом; нативная поддержка HarmonyOS NEXT в бета-версии
+- 🗄️ **Локальное хранилище SQLite**: встроенный движок SQLite обеспечивает высокую скорость чтения и записи, транзакционную целостность и надёжное хранение данных
+- 🧠 **Умный компилятор книг мира (World Info)**: офлайн-компиляция в IR (промежуточное представление), анализ графа зависимостей записей и гибридный поиск для высокой точности и скорости срабатывания
+- 🎭 **Совместимость с экосистемой SillyTavern**: поддержка карточек персонажей, чатов, пресетов и книг мира; встроенный нативный Git позволяет устанавливать, обновлять и переключать ветки расширений прямо в интерфейсе (плагины бэкенда только для Node.js не поддерживаются)
+- 🔄 **Встроенная синхронизация между устройствами**: зашифрованное сопряжение по локальной сети и автоматическая удалённая синхронизация
+- 🤖 **Agent Framework**: вызов инструментов, Skills, субагенты и временная шкала выполнения; активно развивается
+- ⚡ **Виртуальная прокрутка длинных чатов**: поэтапный запуск и виртуализация длинных переписок сохраняют плавность даже при огромной истории сообщений
+- 📦 **Удобный перенос данных**: скрипты экспорта из SillyTavern и импорт прямо в приложении
+- 🔒 **Безопасный режим и полный контроль над данными**: всё хранится локально на устройстве, доступны портативный режим и автоматическое восстановление через безопасный режим
 
 ## Кратко об архитектуре
 
 Бэкенд на Rust организован как рабочее пространство Cargo (`src-tauri/crates/`) по принципам Clean Architecture:
 
-- `tauritavern`: оболочка Tauri, слой команд и корень композиции
+- **Rust-хост и корень композиции**: оболочка Tauri, слой диспетчеризации команд и корень композиции зависимостей
 - `tt-application` · `tt-ports` · `tt-domain` · `tt-contracts`: сценарии использования, порты, доменные модели и контракты между crate
-- `tt-adapter-*`: реализации хранилища, HTTP, мультимедиа, синхронизации, расширений и токенизации
+- `tt-adapter-*`: реализации хранилища SQLite, компилятора книг мира и гибридного поиска, HTTP, мультимедиа, синхронизации, расширений и токенизации
 
-Фронтенд состоит из исходного SillyTavern и модульного слоя интеграции с Tauri (`src/tauri/main/`). Он взаимодействует с бэкендом на Rust через платформенный ABI `window.__TAURITAVERN__`. Подробнее см. в [docs/BackendStructure.md](docs/BackendStructure.md) и [docs/FrontendGuide.md](docs/FrontendGuide.md).
+Фронтенд объединяет экосистему SillyTavern и модульный слой интеграции с Tauri (`src/tauri/main/`), взаимодействуя с бэкендом на Rust через платформенный ABI-мост хоста фронтенда. Подробнее см. в [docs/BackendStructure.md](docs/BackendStructure.md) и [docs/FrontendGuide.md](docs/FrontendGuide.md).
 
 <details>
-<summary><b>🛠 Разработка</b> (требования · основные команды · Tauri Pilot · портативные сборки · FasTools)</summary>
+<summary><b>🛠 Сборка из исходного кода и разработка</b> (требования · основные команды · Tauri Pilot · портативные сборки · FasTools)</summary>
 
 **Требования**: Rust stable (edition 2024) · Node.js 22.13+ · pnpm 11 · Tauri CLI
 
 ```bash
-git clone https://github.com/Darkatse/TauriTavern.git
-cd TauriTavern
+git clone https://github.com/exynos967/LumenTavern.git
+cd LumenTavern
 pnpm install
 ```
 
@@ -225,7 +117,7 @@ tauri-pilot logs --level error
 
 Перед взаимодействием сделайте снимок и выполняйте по одному действию за раз. После асинхронных обновлений используйте `wait`, а для проверки отдавайте предпочтение `assert`. Агент с поддержкой MCP может зарегистрировать `tauri-pilot mcp` как stdio-сервер.
 
-**Портативные сборки**: `pnpm run tauri:build:portable` (результат сохраняется в `release/`). Чтобы принудительно включить портативный режим, задайте `TAURITAVERN_RUNTIME_MODE=portable` или создайте файл `portable.flag`.
+**Портативные сборки**: `pnpm run tauri:build:portable` (результат сохраняется в `release/`). Чтобы включить портативный режим, создайте файл `portable.flag` рядом с исполняемым файлом.
 
 **FasTools**: рекомендуемый набор инструментов для разработки и диагностики развёртывания. Сборка выполняется командой `pnpm run fastools:build`, запуск — `pnpm run fastools:run`.
 
@@ -235,7 +127,6 @@ tauri-pilot logs --level error
 
 ## Документация
 
-- 📖 [Документация на сайте](https://tauritavern.github.io/en/): руководства на китайском и английском языках по использованию, Agent, архитектуре, API и загрузке
 - [docs/FrontendGuide.md](docs/FrontendGuide.md): архитектура фронтенда и руководство по расширениям
 - [docs/FrontendHostContract.md](docs/FrontendHostContract.md): публичный контракт слоя хоста
 - [docs/BackendStructure.md](docs/BackendStructure.md): Clean Architecture бэкенда и границы crate
@@ -247,10 +138,10 @@ tauri-pilot logs --level error
 
 ## Благодарности и лицензия
 
-Проект основан на [SillyTavern](https://github.com/SillyTavern/SillyTavern) и [Tauri](https://tauri.app/). Благодарим авторов [Cocktail](https://github.com/Lianues/cocktail), [Tavern-Helper](https://github.com/N0VI028/JS-Slash-Runner), [LittleWhiteBox](https://github.com/RT15548/LittleWhiteBox), [MikTik](https://github.com/Darkatse/MikTik), а также [@LX2000WASD](https://github.com/LX2000WASD) за поддержку [пакета TauriTavern для AUR](https://github.com/LX2000WASD/TauriTavern-aur) и [@LeenHawk](https://github.com/LeenHawk) за порт на HarmonyOS.
+Особая благодарность проекту с открытым исходным кодом [TauriTavern](https://github.com/Darkatse/TauriTavern) за его основополагающий вклад, а также [SillyTavern](https://github.com/SillyTavern/SillyTavern), [Tauri](https://tauri.app/) и проектам экосистемы — [Cocktail](https://github.com/Lianues/cocktail), [Tavern-Helper](https://github.com/N0VI028/JS-Slash-Runner), [LittleWhiteBox](https://github.com/RT15548/LittleWhiteBox), [MikTik](https://github.com/Darkatse/MikTik) и [@LeenHawk](https://github.com/LeenHawk) за порт на HarmonyOS.
 
 Проект распространяется по лицензии [AGPL-3.0](LICENSE), которая относится к тому же семейству лицензий, что и лицензия SillyTavern.
 
-[![Contributors](https://contrib.rocks/image?repo=Darkatse/TauriTavern)](https://github.com/Darkatse/TauriTavern/graphs/contributors)
+[![Contributors](https://contrib.rocks/image?repo=exynos967/LumenTavern)](https://github.com/exynos967/LumenTavern/graphs/contributors)
 
-<p align="center"><sub><em>Сделано командой TauriTavern с вниманием к деталям ❤️</em></sub></p>
+<p align="center"><sub><em>Сделано с вниманием к деталям ❤️ — LumenTavern</em></sub></p>

@@ -1,6 +1,6 @@
 # `window.__TAURITAVERN__.api.dev` — API 参考
 
-TauriTavern 为开发者工具、调试面板与扩展作者提供的规范化调试 API。
+LumenTavern 为开发者工具、调试面板与扩展作者提供的规范化调试 API。
 
 > 设计目标：让调用方依赖稳定宿主 ABI，而不是直接依赖 Tauri 事件名、Rust 命令名或某个 Settings 面板的内部实现。
 

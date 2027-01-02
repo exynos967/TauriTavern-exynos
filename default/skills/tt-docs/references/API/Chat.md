@@ -1,6 +1,6 @@
 # `window.__TAURITAVERN__.api.chat` — API 参考
 
-TauriTavern 为“记忆/数据库/检索类扩展”扩展开发者提供的增强 API。
+LumenTavern 为“记忆/数据库/检索类扩展”扩展开发者提供的增强 API。
 
 > **核心理念**：把 SillyTavern 扩展开发中最常见的脏活累活——找消息、搜内容、存数据——变成一行 API 调用。Rust 后端处理重活，JS 侧只管调接口。
 
@@ -12,7 +12,7 @@ const api = window.__TAURITAVERN__.api.chat;
 const handle = api.current.handle();
 ```
 
-> TauriTavern 遵循 SillyTavern 的完整历史契约：`getContext().chat` 是当前聊天的完整、有序消息数组。下面的增强 API 适合在 Rust 后端执行有界读取、定位、检索与独立状态持久化，避免扩展重复实现重扫描或复制大数据。
+> LumenTavern 遵循 SillyTavern 的完整历史契约：`getContext().chat` 是当前聊天的完整、有序消息数组。下面的增强 API 适合在 Rust 后端执行有界读取、定位、检索与独立状态持久化，避免扩展重复实现重扫描或复制大数据。
 
 ## 1. 核心入口
 
@@ -113,7 +113,7 @@ const hits = await handle.searchMessages({
 
 > 💡 **解决的痛点**：SillyTavern **从未提供** 扩展数据持久化方案。开发者只能把数据塞进消息体（放大 payload、数据耦合），或 hack 写入 `chat_metadata`（容量有限、语义不清）。
 
-TauriTavern 提供每个聊天独立的 KV JSON 存储：
+LumenTavern 提供每个聊天独立的 KV JSON 存储：
 
 ```js
 // 写入

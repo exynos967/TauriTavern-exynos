@@ -1,6 +1,6 @@
 # Host Resource 表示与缓存契约
 
-本文记录 TauriTavern 自有 Host Resource 的当前表示、条件请求和平台交付契约。普通外部 HTTP/HTTPS 资源不属于本模块，由原生 WebView 网络栈处理。
+本文记录 LumenTavern 自有 Host Resource 的当前表示、条件请求和平台交付契约。普通外部 HTTP/HTTPS 资源不属于本模块，由原生 WebView 网络栈处理。
 
 ## 1. 覆盖范围
 

@@ -1,15 +1,15 @@
 ---
 name: tt-extensions
-description: Built-in extensions and native community-card runtimes in TauriTavern — inspecting and enabling system extensions, why unsandboxed third-party SillyTavern JS extensions are retired, and how EJS prompt templates, floor interactive HTML cards, and Tavern Helper / MVU background scripts run natively here. Read it for any question or problem that involves extensions or card scripts.
+description: Built-in extensions and native community-card runtimes in LumenTavern — inspecting and enabling system extensions, why unsandboxed third-party SillyTavern JS extensions are retired, and how EJS prompt templates, floor interactive HTML cards, and Tavern Helper / MVU background scripts run natively here. Read it for any question or problem that involves extensions or card scripts.
 license: AGPL-3.0
 ---
 
-# Extensions and Native Card Runtimes in TauriTavern
+# Extensions and Native Card Runtimes in LumenTavern
 
 ## How extensions run here
 
-- **Built-in (`system`) extensions only.** TauriTavern ships built-in extensions under `/scripts/extensions/<name>/` and loads them in the page via `/scripts/extensions.js`. There is no SillyTavern Node server, so Node server plugins cannot run.
-- **Unsandboxed third-party JS extensions are retired.** Installing or loading arbitrary SillyTavern `third-party/*` JS extensions from Git or user folders is no longer supported. Community card workflows that previously relied on JS-Slash-Runner, LittleWhiteBox, MagVarUpdate (MVU) or ST-Prompt-Template are handled by TauriTavern's native isolated runtimes instead.
+- **Built-in (`system`) extensions only.** LumenTavern ships built-in extensions under `/scripts/extensions/<name>/` and loads them in the page via `/scripts/extensions.js`. There is no SillyTavern Node server, so Node server plugins cannot run.
+- **Unsandboxed third-party JS extensions are retired.** Installing or loading arbitrary SillyTavern `third-party/*` JS extensions from Git or user folders is no longer supported. Community card workflows that previously relied on JS-Slash-Runner, LittleWhiteBox, MagVarUpdate (MVU) or ST-Prompt-Template are handled by LumenTavern's native isolated runtimes instead.
 - **External tools.** External integrations (such as image generation or custom workflows) connect through MCP servers (`references/API/MCP.md` in the tt-docs skill) or Skills (`references/API/Skill.md` in the tt-docs skill).
 
 ## Inspecting built-in extensions
@@ -22,13 +22,13 @@ From the page:
 - **Settings**: `extensionSettings[<key>]`, where each built-in extension chooses its own key.
 - **Enable or disable**: managed in Manage extensions (`#extensions_details`). Changes apply when the dialog closes and reload the page — ask the user first.
 
-## What TauriTavern provides natively
+## What LumenTavern provides natively
 
 - **Prompt templates (replaces ST-Prompt-Template).** EJS templates (`<% %>`), `getvar`/`setvar`, `getwi` and `@INJECT` directives run natively in the Rust QuickJS prompt-template engine without page DOM dependencies.
 - **Floor interactive cards (replaces JS-Slash-Runner / LittleWhiteBox HTML frontends).** Interactive HTML/JS message cards render inside sandboxed iframes (without `allow-same-origin`) bridged over `MessagePort`, coordinated with `ChatSurface` virtualization.
-- **Background scripts & MVU (replaces JS-Slash-Runner global/preset/character scripts).** Scripts imported with character cards or presets run in isolated headless script sandboxes managed in TauriTavern's Script Manager, with explicit per-script hash approval and native script button bars.
+- **Background scripts & MVU (replaces JS-Slash-Runner global/preset/character scripts).** Scripts imported with character cards or presets run in isolated headless script sandboxes managed in LumenTavern's Script Manager, with explicit per-script hash approval and native script button bars.
 - **Compatibility.** lodash as `window._`; polyfills for older mobile WebViews (`window.__TAURITAVERN_MOBILE_RUNTIME_COMPAT__`).
-- **ChatSurface.** TauriTavern owns chat rendering. Chat DOM Virtualization is on by default (`chat_virtualization_enabled` in TauriTavern settings); `ChatSurface` manages message mounting and iframe activation through registered renderer participants.
+- **ChatSurface.** LumenTavern owns chat rendering. Chat DOM Virtualization is on by default (`chat_virtualization_enabled` in LumenTavern settings); `ChatSurface` manages message mounting and iframe activation through registered renderer participants.
 - **Long chats.** Code reading the chat from the page only sees rendered messages; the full chat is `SillyTavern.getContext().chat`.
 - **References** in the tt-docs skill: `references/CurrentState/ThirdPartyExtensions.md`, `references/FrontendHostContract.md` and `references/API/ChatSurface.md`.
 

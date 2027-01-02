@@ -1,12 +1,12 @@
 # Windows 分发现状
 
-TauriTavern 的 Windows Stable Release 以 GitHub Release 为唯一安装包来源。WinGet
+LumenTavern 的 Windows Stable Release 以 GitHub Release（`exynos967/LumenTavern`）为唯一安装包来源。WinGet
 只发布指向该 Release 的元数据，不重新构建或托管二份安装包。
 
 ## WinGet 契约
 
-- Package ID：`TauriTavern.TauriTavern`
-- 安装包：`TauriTavern-<version>-windows-x64-setup.exe`
+- Package ID：`LumenTavern.LumenTavern`
+- 安装包：`LumenTavern-<version>-windows-x64-setup.exe`
 - 类型：NSIS（WinGet manifest 中为 `nullsoft`）
 - 架构与范围：`x64`、`user`
 - 静默参数：`/S`；带进度的无人值守参数：`/P`
@@ -39,7 +39,7 @@ TauriTavern 的 Windows Stable Release 以 GitHub Release 为唯一安装包来�
 自动更新依赖官方 `microsoft/winget-pkgs` 仓库中已有 Package ID。首次启用需要：
 
 1. 以一个已经发布的 Stable 版本提交并合入
-   `TauriTavern.TauriTavern` multi-file seed manifest；
+   `LumenTavern.LumenTavern` multi-file seed manifest；
 2. 确认 seed manifest 满足上面的 installer 契约，并在真实 Windows 用户环境验证
    install、silent install、upgrade 与 uninstall；
 3. 使用完成 Microsoft CLA 的专用 GitHub 账号创建 classic PAT，仅授予
@@ -49,7 +49,7 @@ TauriTavern 的 Windows Stable Release 以 GitHub Release 为唯一安装包来�
 seed manifest 合入并同步到 WinGet source 后，安装命令为：
 
 ```powershell
-winget install --id TauriTavern.TauriTavern --exact
+winget install --id LumenTavern.LumenTavern --exact
 ```
 
 在官方 source 尚未可查询前，不应把该命令加入面向用户的 README。

@@ -1,17 +1,17 @@
 ---
 name: tt-app-guide
-description: Finding your way around TauriTavern and helping a user with it — where each panel and setting lives, how to read chats, settings and other state from the page, how to show or change things in the live interface, and how to take a new user from a fresh install to a first chat. Read it before guiding a user through the app, reading their chat, or changing settings for them.
+description: Finding your way around LumenTavern and helping a user with it — where each panel and setting lives, how to read chats, settings and other state from the page, how to show or change things in the live interface, and how to take a new user from a fresh install to a first chat. Read it before guiding a user through the app, reading their chat, or changing settings for them.
 license: AGPL-3.0
 ---
 
-# TauriTavern app guide
+# LumenTavern app guide
 
-TauriTavern runs the SillyTavern 1.19.1 frontend on a Rust backend, as a native app for desktop, Android, iOS and HarmonyOS. Most of the interface is upstream SillyTavern; TauriTavern adds its own settings, data handling and platform behavior.
+LumenTavern runs the SillyTavern 1.19.1 frontend on a Rust backend, as a native app for desktop, Android, iOS and HarmonyOS. Most of the interface is upstream SillyTavern; LumenTavern adds its own settings, data handling and platform behavior.
 
 ## How it differs from SillyTavern
 
 - **Chat Completion only.** Requests are built from the Chat Completion preset's Prompt Manager.
-- **No Node server or unsandboxed third-party JS extensions.** Server plugins and arbitrary third-party SillyTavern JS extensions do not run here. Built-in extensions run in the page, while community EJS templates, floor HTML cards and background scripts run in TauriTavern's native QuickJS/sandbox runtimes (tt-extensions skill).
+- **No Node server or unsandboxed third-party JS extensions.** Server plugins and arbitrary third-party SillyTavern JS extensions do not run here. Built-in extensions run in the page, while community EJS templates, floor HTML cards and background scripts run in LumenTavern's native QuickJS/sandbox runtimes (tt-extensions skill).
 - **Platform features.** A movable data directory (desktop, needs a restart), LAN Sync and TT-Sync between devices, a one-time native approval for each custom API endpoint, and features turned off by policy in iOS TestFlight builds. The tt-docs skill has a document for each.
 - **This assistant lives in the Advanced Formatting drawer.** The real Advanced Formatting settings sit behind it.
 
@@ -20,16 +20,16 @@ TauriTavern runs the SillyTavern 1.19.1 frontend on a Rust backend, as a native 
 Read state from the page before inspecting the screen. It is exact and does not depend on what is visible.
 
 - **`SillyTavern.getContext()`**:
-  - `chat`: every message of the open chat, indexed from 0. The number shown on a message (`#200`) is its index, so that message is `chat[200]`. Read messages here, because the page renders only part of a long chat. When historical swipes load on demand (TauriTavern settings, Performance), a message's other swipes can be `null` until they are opened.
+  - `chat`: every message of the open chat, indexed from 0. The number shown on a message (`#200`) is its index, so that message is `chat[200]`. Read messages here, because the page renders only part of a long chat. When historical swipes load on demand (LumenTavern settings, Performance), a message's other swipes can be `null` until they are opened.
   - `characterId` (index into `characters`), `groupId`, `getCurrentChatId()`, `name1` (the user's persona), `name2` (the character).
   - `onlineStatus`: `'no_connection'` until a model is connected.
   - `chatCompletionSettings`: the connection source, model fields and active preset values. `getChatCompletionModel()` gives the model in use; `getPresetManager('openai').getSelectedPresetName()` gives the preset.
   - `powerUserSettings`, `extensionSettings`, `chatMetadata`, `getCurrentLocale()`.
   - Each call returns a new object. Plain values such as `characterId` are taken at that moment, so call it again after anything changes. `chat` and the settings objects are the app's live objects: read them freely, but change settings through the interface, because assigning into them neither updates the page nor saves the change.
-- **TauriTavern's page API** is `window.__TAURITAVERN__.api`. What each module does: `references/API/README.md` in the tt-docs skill.
+- **LumenTavern's page API** is `window.__TAURITAVERN__.api`. What each module does: `references/API/README.md` in the tt-docs skill.
 - **Saved settings**, as opposed to what the page holds in memory:
   - SillyTavern settings: `JSON.parse(new TextDecoder().decode(await window.__TAURITAVERN__.invoke.safeInvoke('get_sillytavern_settings')))` (or `(await import('/scripts/tauri/ipc/settings-ipc.js')).getSillyTavernSettingsSnapshot()`) returns JSON whose `settings` field is the saved settings as a JSON string.
-  - TauriTavern settings: `(await import('/tauri-bridge.js')).getTauriTavernSettings()`.
+  - LumenTavern settings: `(await import('/tauri-bridge.js')).getTauriTavernSettings()`.
 
 ## Where things are
 
@@ -41,21 +41,21 @@ Each top bar drawer is a `.drawer` holding a `.drawer-toggle` and a `.drawer-con
 | API Connections | `#sys-settings-button` | `#rm_api_block` | Connection profiles (`#connection_profiles`), source (`#chat_completion_source`), API key, endpoint, model, Connect (`#api_button_openai`), Test (`#test_api_button`) |
 | Advanced Formatting | `#advanced-formatting-button` | `#AdvancedFormatting` | This assistant; behind it the tokenizer, formatting and reasoning settings |
 | World Info | `#WI-SP-button` | `#WorldInfo` | Active global lorebooks (`#world_info`), the lorebook editor (`#world_editor_select`) |
-| User Settings | `#user-settings-button` | `#user-settings-block` | Language (`#ui_language_select`), settings search (`#settingsSearch`), theme and interface options, the TauriTavern settings button (`#tauritavern_settings_button`) |
+| User Settings | `#user-settings-button` | `#user-settings-block` | Language (`#ui_language_select`), settings search (`#settingsSearch`), theme and interface options, the LumenTavern settings button (`#tauritavern_settings_button`) |
 | Backgrounds | `#backgrounds-button` | `#Backgrounds` | Chat backgrounds |
-| Extensions | `#extensions-settings-button` | `#rm_extensions_block` | Manage extensions (`#extensions_details`), each extension's settings, the TauriTavern version panel |
+| Extensions | `#extensions-settings-button` | `#rm_extensions_block` | Manage extensions (`#extensions_details`), each extension's settings, the LumenTavern version panel |
 | Persona Management | `#persona-management-button` | `#PersonaManagement` | The user's personas |
 | Characters | `#rightNavHolder` | `#right-nav-panel` | Character list, create (`#rm_button_create`), import (`#character_import_button`), group chats |
 
 Elsewhere:
 
-- **TauriTavern settings** open as a popup from `#tauritavern_settings_button`.
+- **LumenTavern settings** open as a popup from `#tauritavern_settings_button`.
   - Sections: Interface (generation notifications; Windows adds minimize to tray on close), Performance, Chat Backups, System (data directory, request proxy), Models, Misc and Development (logs, reload frontend). Sync appears when LAN sync is allowed.
   - The controls have no stable ids. Find a section by its `aria-label` and a row by its label, both in the user's language.
   - Most changes take effect when the popup is saved, and some of those reload the page.
   - Some act at once: choosing a data directory (after its own confirmation), the Development buttons and Sync.
   - The data directory and the API key exposure option (Misc) need an app restart.
-- **Updates and the debug bundle.** They are in the TauriTavern version panel in the Extensions drawer, which is collapsed by default.
+- **Updates and the debug bundle.** They are in the LumenTavern version panel in the Extensions drawer, which is collapsed by default.
   - `#ttv-update-settings-toggle` expands Update Settings, which holds the update channel radio group `input[name="tauritavern_update_channel"]` (`stable` or `canary`) and the startup update popup switch `#tauritavern_update_popup_enabled`.
   - The manual update check is `#tauritavern_check_update`, and the debug bundle export is `#tauritavern_export_debug_bundle`.
   - iOS builds may hide the update controls.
@@ -76,7 +76,7 @@ Elsewhere:
 - **Themes.** Appearance settings such as font scale and colors also belong to the current theme. They are saved as settings at once, but the theme file changes only when the theme is updated (`#ui-preset-update-button`), and switching themes brings back the theme's values. Ask whether the change should go into the theme.
 - **Presets.** An edited Chat Completion preset stays unsaved until it is updated (`#update_oai_preset`). Ask whether to overwrite it or save it under a new name.
 - **Saving settings.** SillyTavern settings save about a second after a change; `settings_updated` fires after a successful save. Read the saved settings back to confirm.
-  - On disk, TauriTavern splits them into `default-user/settings.json` and files under `default-user/settings/`. The theme fields, such as font scale and colors, are in `appearance.json`; the others are `presets.json`, `layout.json` and `persona-state.json`.
+  - On disk, LumenTavern splits them into `default-user/settings.json` and files under `default-user/settings/`. The theme fields, such as font scale and colors, are in `appearance.json`; the others are `presets.json`, `layout.json` and `persona-state.json`.
   - `get_sillytavern_settings` (via `window.__TAURITAVERN__.invoke.safeInvoke('get_sillytavern_settings')` or `getSillyTavernSettingsSnapshot()`) returns them merged in SillyTavern's format.
 - **Popups.** A popup is a `dialog.popup`; the one in front is `dialog.popup[open]:not([closing])`. The button with `data-result="1"` confirms and `data-result="0"` cancels.
 - **Things only the user can do.**
@@ -85,7 +85,7 @@ Elsewhere:
 - **Reloads.** These reload the page, so say so before doing them:
   - changing the interface language;
   - enabling or disabling an extension;
-  - saving any TauriTavern Performance setting, or the original avatar images option.
+  - saving any LumenTavern Performance setting, or the original avatar images option.
 - **Phones.** On narrow screens drawers fill the screen, and the pin buttons of the character and AI Response Configuration panels are hidden.
 
 ## From a fresh install to a first chat

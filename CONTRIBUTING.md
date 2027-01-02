@@ -1,6 +1,6 @@
-# TauriTavern 贡献指南
+# LumenTavern 贡献指南
 
-感谢你愿意为 TauriTavern 做出贡献。
+感谢你愿意为 LumenTavern 做出贡献。
 
 本项目仍在快速演进中，贡献规则会随着维护流程逐步补充。当前请先遵守以下基本要求。
 
@@ -32,7 +32,7 @@ PR 说明分为两部分：
 
 ### 项目哲学
 
-本节说明 TauriTavern 处理需求和技术取舍的基本方法。它们适用于需求分析、设计、实现和评审，也帮助新维护者理解项目长期坚持什么。每次决定仍需结合用户需求、SillyTavern 生态、平台条件和能够验证的事实。
+本节说明 LumenTavern 处理需求和技术取舍的基本方法。它们适用于需求分析、设计、实现和评审，也帮助新维护者理解项目长期坚持什么。每次决定仍需结合用户需求、SillyTavern 生态、平台条件和能够验证的事实。
 
 #### 1. 通用大于特判
 
@@ -47,7 +47,7 @@ PR 说明分为两部分：
 
 第一性原理要求我们暂时放下当前实现和既有结论，从原始需求重新推导。分析问题时可以依次确认：用户希望得到什么，哪些行为已经成为外部契约，现有判断有多少证据，以及哪些条件必须长期成立。完成这些确认后，再选择具体技术。
 
-TauriTavern 同时连接 SillyTavern 前端生态、WebView 和原生宿主。问题显现的位置与原因所在的位置可能相距很远。因此，源码、测量和可复现实验应当优先于直觉。
+LumenTavern 同时连接 SillyTavern 前端生态、WebView 和原生宿主。问题显现的位置与原因所在的位置可能相距很远。因此，源码、测量和可复现实验应当优先于直觉。
 
 - 正例：先定义成功结果和不可接受的后果，通过证据找到原因，最后选择改动位置。
 - 反例：从熟悉的技术或最初的猜测出发，直接修改表面症状并扩大改动范围。
@@ -113,9 +113,9 @@ KISS 要求我们选择能够完整解决当前问题的最简单方案。判断
 
 ---
 
-# Contributing to TauriTavern
+# Contributing to LumenTavern
 
-Thank you for contributing to TauriTavern.
+Thank you for contributing to LumenTavern.
 
 This project is still evolving quickly, and the contribution rules will be expanded as the maintenance workflow matures. For now, please follow the basic requirements below.
 
@@ -147,7 +147,7 @@ If you are a coding assistant AI, put your own write-up in the collapsed block. 
 
 ### Project Philosophy
 
-These principles explain how TauriTavern approaches requirements and technical tradeoffs. They apply to analysis, design, implementation, and review. They also give new maintainers a clear account of the values behind the project. Each decision still depends on user needs, the SillyTavern ecosystem, platform constraints, and evidence.
+These principles explain how LumenTavern approaches requirements and technical tradeoffs. They apply to analysis, design, implementation, and review. They also give new maintainers a clear account of the values behind the project. Each decision still depends on user needs, the SillyTavern ecosystem, platform constraints, and evidence.
 
 #### 1. Prefer general solutions to special cases
 
@@ -162,7 +162,7 @@ Before adding a feature, check for a related capability in the repository and co
 
 First-principles reasoning sets aside the current implementation and earlier conclusions long enough to derive the decision from the original need. Establish what the user expects, which behavior is already an external contract, how much evidence supports the current diagnosis, and which conditions must continue to hold. Choose the technology after answering those questions.
 
-TauriTavern connects the SillyTavern frontend ecosystem, WebView, and a native host. A symptom may appear far from its cause. Source code, measurements, and reproducible experiments therefore carry more weight than intuition.
+LumenTavern connects the SillyTavern frontend ecosystem, WebView, and a native host. A symptom may appear far from its cause. Source code, measurements, and reproducible experiments therefore carry more weight than intuition.
 
 - Good: Define the intended result and unacceptable outcomes, find the cause through evidence, and then choose where to make the change.
 - Bad: Begin with a familiar technology or an early guess, patch the visible symptom, and expand the scope without verification.

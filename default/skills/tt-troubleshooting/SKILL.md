@@ -1,10 +1,10 @@
 ---
 name: tt-troubleshooting
-description: Diagnosing problems in TauriTavern and reporting them — error messages, failed or cut-off replies, world info that does not trigger, extensions that fail to load, custom endpoints, sync, the data directory, iOS and mobile limits, and exporting a debug bundle for the developers. Read it when a user reports something broken or unexpected, before guessing at a cause.
+description: Diagnosing problems in LumenTavern and reporting them — error messages, failed or cut-off replies, world info that does not trigger, extensions that fail to load, custom endpoints, sync, the data directory, iOS and mobile limits, and exporting a debug bundle for the developers. Read it when a user reports something broken or unexpected, before guessing at a cause.
 license: AGPL-3.0
 ---
 
-# Troubleshooting TauriTavern
+# Troubleshooting LumenTavern
 
 ## Evidence that disappears
 
@@ -43,7 +43,7 @@ Reproducing a failed reply means generating in the user's chat. If the user has 
 - `… endpoint failed with status 429 …`: rate limit or quota.
 - `Invalid data: model.context_overflow: …`: the prompt is too long for the model's context.
 - Other `Invalid data: …` messages: the provider rejected the request, often because of a parameter.
-- Timeout, DNS, TLS, proxy or connection errors: check the network, VPN, the request proxy (TauriTavern settings, System) and the endpoint address.
+- Timeout, DNS, TLS, proxy or connection errors: check the network, VPN, the request proxy (LumenTavern settings, System) and the endpoint address.
 - Background generations: requests from extensions answer with an error instead of writing a message. When the app is not in front, the user may also get a system notification.
 
 **Cut-off replies.** Compare the reply with the preset's maximum response length (`chatCompletionSettings.openai_max_tokens`, control `#openai_max_tokens`), and look for the provider's finish reason in the raw response.
@@ -65,7 +65,7 @@ Reproducing a failed reply means generating in the user's chat. If the user has 
 - Built-in extension and native card-script details: tt-extensions skill.
 
 **Older mobile WebViews**
-- `… .at is not a function` and similar: TauriTavern adds `at`, `findLast`, `toSorted`, `Object.hasOwn` and a few others. If `window.__TAURITAVERN_MOBILE_RUNTIME_COMPAT__ === true`, the polyfills are in place and the script uses something newer.
+- `… .at is not a function` and similar: LumenTavern adds `at`, `findLast`, `toSorted`, `Object.hasOwn` and a few others. If `window.__TAURITAVERN_MOBILE_RUNTIME_COMPAT__ === true`, the polyfills are in place and the script uses something newer.
 - More notes: the extension and compatibility sections of `references/FrontendGuide.md` in the tt-docs skill.
 
 **Chat rendering**

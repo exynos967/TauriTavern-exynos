@@ -1,6 +1,6 @@
-# TauriTavern 前端指南
+# LumenTavern 前端指南
 
-本文档描述 TauriTavern 当前前端（基于 SillyTavern 1.19.1）在 Tauri 环境下的集成架构与开发方式。
+本文档描述 LumenTavern 当前前端（基于 SillyTavern 1.19.1）在 Tauri 环境下的集成架构与开发方式。
 
 宿主层对外契约清单见：`docs/FrontendHostContract.md`（重构时优先保障其不回归）。
 
@@ -112,7 +112,7 @@ src/
 
 #### 4.2.1 `window.__TAURITAVERN__.api.chat`（扩展/记忆类插件 API）
 
-> 这是 TauriTavern 独有 API 的**唯一入口**（刻意不做 alias），为扩展提供有界历史读取、后端定位、检索与持久化能力；它增强上游完整 `chat[]` 契约，不替代该契约。
+> 这是 LumenTavern 独有 API 的**唯一入口**（刻意不做 alias），为扩展提供有界历史读取、后端定位、检索与持久化能力；它增强上游完整 `chat[]` 契约，不替代该契约。
 
 - 安装位置：`src/tauri/main/api/chat.js`（在 `src/tauri/main/bootstrap.js` 中安装到 `window.__TAURITAVERN__.api.chat`）。
 - 类型声明：`src/types.d.ts`（便于扩展作者用 TS/JSDoc 一键上手）。
@@ -189,7 +189,7 @@ src/
 - mount lease 与 content lease 分离；streaming 中间帧只提交内容，最终帧才恢复 decorator/runtime。
 - streaming 中间帧（含思考中的 reasoning）按顶层块格式化和写入：regex 仍作用于整条文本，切块见 [message-blocks.js](../src/scripts/tauri/message/message-blocks.js)；未变的块沿用 HTML 与节点，变化的块原地 morph。最终帧用 `messageFormatting` 整体写入。
 - 聊天中的流式预览只有一条路径：普通流式与 Agent 实时写入共用 `createStreamingMesTextWriter()`、补齐未闭合标记的 `balanceStreamingMarkup()`，停止串每次生成只算一次。刷新不超过 `streaming_fps`；由推送驱动的预览（Agent 实时写入、Agent Timeline）用 `createStreamingRenderScheduler()` 按同一间隔排到下一帧。
-- `chat_virtualization_enabled=false` 是默认值并保持上游 Show More 语义；TauriTavern Settings 的“聊天 DOM 虚拟化”开关直接绑定这个布尔值并在保存后 reload。用户显式开启后，experimental bounded 使用 TanStack 几何提交 `V ∪ T`，true tail 常驻且 `.mes` 上界为 `32 + 1`。
+- `chat_virtualization_enabled=false` 是默认值并保持上游 Show More 语义；LumenTavern Settings 的“聊天 DOM 虚拟化”开关直接绑定这个布尔值并在保存后 reload。用户显式开启后，experimental bounded 使用 TanStack 几何提交 `V ∪ T`，true tail 常驻且 `.mes` 上界为 `32 + 1`。
 - TanStack symbols 由 `lib.js` vendor facade 在 composition root 注入单一 adapter；原生 ESM 源码不直接解析 bare package。virtualizer 的 `scrollToFn` 也注入既有 ChatScrollAdapter，因此 `#chat` 的物理滚动写入仍只有一个 owner。
 - bounded 的 runtime candidate 由独立 grant lease 管理；viewport 滚动可以 revoke/re-grant，而不会伪造 content commit 或消息业务事件。
 - runtime demand 只按 visible 与 overscan 排序；常驻 true tail 不额外预留 runtime 名额。真实全局 reflow 会保持独立 follow-tail 意图，或以稳定消息 key + clamp 后的楼内 offset 恢复锚点；普通 settings save 与 IME height-only resize 不再清空全部历史测量。
@@ -284,7 +284,7 @@ src/
 
 ### 7.3.2 First-party React extension
 
-TauriTavern 自有的状态型 UI 作为 SillyTavern first-party extension 挂载 React client island。当前 Agent、MCP 与 Settings owned scope 均遵循这一基线：
+LumenTavern 自有的状态型 UI 作为 SillyTavern first-party extension 挂载 React client island。当前 Agent、MCP 与 Settings owned scope 均遵循这一基线：
 
 - manifest、locale 和 SmartTheme CSS 仍遵循现有扩展资源契约；不引入 Next.js、独立页面 shell 或第二套路由。
 - `src/index.tsx` 只负责等待 Host ABI、解析 concrete actions、创建 extension container 与 `createRoot()`。
@@ -328,7 +328,7 @@ TauriTavern 自有的状态型 UI 作为 SillyTavern first-party extension 挂�
   - `Object.hasOwn`
   - `navigator.clipboard.writeText`（仅 Android；保留 Clipboard 对象上的其他方法）
 
-该策略用于修复旧 Android WebView 下出现的 `TypeError: *.at is not a function`，以及 Android WebView 拒绝 Web Clipboard 写入的问题。TauriTavern 第一方代码在所有平台直接使用 `src/tauri-bridge.js` 的原生写入器；宿主只授予 `clipboard-manager:allow-write-text`，不授予剪贴板读取能力，也不需要申请操作系统运行时权限。
+该策略用于修复旧 Android WebView 下出现的 `TypeError: *.at is not a function`，以及 Android WebView 拒绝 Web Clipboard 写入的问题。LumenTavern 第一方代码在所有平台直接使用 `src/tauri-bridge.js` 的原生写入器；宿主只授予 `clipboard-manager:allow-write-text`，不授予剪贴板读取能力，也不需要申请操作系统运行时权限。
 
 #### 7.7.2 原生内容视口与窗口背景
 

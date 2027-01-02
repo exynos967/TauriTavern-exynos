@@ -13,7 +13,7 @@ window.__TAURITAVERN__.api.chatSurface = {
 };
 ```
 
-TauriTavern 不提供第二套 kit 或 wrapper。扩展直接 feature-detect raw API，从而仍可在上游 SillyTavern 中加载：
+LumenTavern 不提供第二套 kit 或 wrapper。扩展直接 feature-detect raw API，从而仍可在上游 SillyTavern 中加载：
 
 ```js
 const api = window.__TAURITAVERN__?.api?.chatSurface;

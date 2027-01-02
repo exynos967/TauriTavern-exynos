@@ -1,12 +1,12 @@
-# TauriTavern 后端结构
+# LumenTavern 后端结构
 
-本文档说明 TauriTavern Rust 后端的 **Clean Architecture 原则、workspace crate 边界、依赖方向和代码落点**。
+本文档说明 LumenTavern Rust 后端的 **Clean Architecture 原则、workspace crate 边界、依赖方向和代码落点**。
 
 它不是 API 命令清单，也不是专题实现百科。具体 API 参考 `docs/API/`，当前实现快照参考 `docs/CurrentState/`，前端宿主契约参考 `docs/FrontendHostContract.md`。
 
 ## 1. 最高约束：Clean Architecture
 
-Clean Architecture 是 TauriTavern 后端最重要的长期约束。它不是一组漂亮的目录名，而是一条依赖规则：
+Clean Architecture 是 LumenTavern 后端最重要的长期约束。它不是一组漂亮的目录名，而是一条依赖规则：
 
 > 越稳定、越靠近业务语义的代码越靠内；越依赖框架、文件系统、网络、平台 API 的代码越靠外；源码依赖只能从外层指向内层。
 
@@ -152,7 +152,7 @@ tt-adapter-prompt-template  -> tt-adapter-quickjs
 
 ## 5. 上游兼容契约
 
-TauriTavern 不复刻 SillyTavern 的 Node/Express 实现细节。它复刻的是上游前端、扩展、脚本和角色卡能观察到的契约：
+LumenTavern 不复刻 SillyTavern 的 Node/Express 实现细节。它复刻的是上游前端、扩展、脚本和角色卡能观察到的契约：
 
 - 同源 URL、HTTP method、状态码、请求体解析、JSON/text/stream 响应形状。
 - 上传字段名和资源路径，例如 `/characters/*`、`/User Avatars/*`、`/backgrounds/*`、`/assets/*`、`/user/images/*`、`/user/files/*`。
@@ -175,7 +175,7 @@ SillyTavern frontend / extension / script
   -> tt-adapter-* concrete implementation
 ```
 
-新的 TauriTavern 能力优先通过 `window.__TAURITAVERN__.api.*` 暴露。只有行为确实对齐上游 SillyTavern 路由时，才进入 `/api/*` 兼容层。
+新的 LumenTavern 能力优先通过 `window.__TAURITAVERN__.api.*` 暴露。只有行为确实对齐上游 SillyTavern 路由时，才进入 `/api/*` 兼容层。
 
 ## 6. Host 边界
 
@@ -315,7 +315,7 @@ adapter 是外层细节，但不是可以任意堆放的 common bucket。一个 
 
 新增能力时，先从契约和变化原因出发，再决定文件位置：
 
-1. 判断这是上游兼容行为，还是 TauriTavern 新能力。
+1. 判断这是上游兼容行为，还是 LumenTavern 新能力。
 2. 上游兼容行为保持 `/api/*`、资源路径、stream 和事件语义。
 3. 新能力优先走 `window.__TAURITAVERN__.api.*`。
 4. 如有新业务概念，先放 `tt-domain`。
@@ -342,7 +342,7 @@ adapter 是外层细节，但不是可以任意堆放的 common bucket。一个 
 - `OpenAI Settings`
 - `TextGen Settings`
 
-TauriTavern 用户数据中的私有状态放在 `_tauritavern` 下，例如 agent workspace、agent profiles、skills、prompt cache、legacy extension source metadata、LLM connections。能够授予宿主权限的安全状态不属于用户数据：自定义端点 grant 存在 `app_root/security`，不会随可切换的 `data_root`、备份或导入迁移。[安全模式](CurrentState/SafeMode.md)的启动记录 `app_root/safe-mode.json` 同样属于安装：setup 在读取任何用户数据之前计入本次启动，由它决定本次启动是询问还是执行安全模式。
+LumenTavern 用户数据中的私有状态放在 `_tauritavern` 下，例如 agent workspace、agent profiles、skills、prompt cache、legacy extension source metadata、LLM connections。能够授予宿主权限的安全状态不属于用户数据：自定义端点 grant 存在 `app_root/security`，不会随可切换的 `data_root`、备份或导入迁移。[安全模式](CurrentState/SafeMode.md)的启动记录 `app_root/safe-mode.json` 同样属于安装：setup 在读取任何用户数据之前计入本次启动，由它决定本次启动是询问还是执行安全模式。
 
 权威代码入口：
 

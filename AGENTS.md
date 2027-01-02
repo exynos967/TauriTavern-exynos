@@ -1,4 +1,4 @@
-# TauriTavern Workspace Guidelines for AI Agent/Chat
+# LumenTavern Workspace Guidelines for AI Agent/Chat
 
 ## 道：项目哲学
 

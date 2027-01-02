@@ -1,14 +1,14 @@
-# 从 SillyTavern 扩展适配到 TauriTavern
+# 从 SillyTavern 扩展适配到 LumenTavern
 
-本指南帮你把现有 SillyTavern 扩展快速适配到 TauriTavern，**解锁 SillyTavern 没有的强大能力**。
+本指南帮你把现有 SillyTavern 扩展快速适配到 LumenTavern，**解锁 SillyTavern 没有的强大能力**。
 
 > **好消息**：大部分适配工作就是把你以前手写的"找消息、搜消息、存数据"逻辑，替换成一行 API 调用。代码通常会变得更短、更清晰。
 
 ## 快速对照表
 
-先看你的代码里有没有这些模式——如果有，TauriTavern 提供了更好的原生替代：
+先看你的代码里有没有这些模式——如果有，LumenTavern 提供了更好的原生替代：
 
-| 你以前的做法 | 问题 | TauriTavern 替代 |
+| 你以前的做法 | 问题 | LumenTavern 替代 |
 | --- | --- | --- |
 | `chat.slice().reverse().find(...)` | 手动复制并遍历长数组 | ✅ `handle.locate.findLastMessage()` |
 | 手写关键词 `filter/includes` | CJK 不友好，无评分排序 | ✅ `handle.searchMessages()` |
@@ -19,7 +19,7 @@
 
 ## 背景：完整历史与增强查询
 
-TauriTavern 与 SillyTavern 一样，保证 **`getContext().chat` 包含当前聊天的完整、有序消息历史**。因此，依赖完整数组与绝对索引的上游扩展无需为了数据窗口做兼容分支。
+LumenTavern 与 SillyTavern 一样，保证 **`getContext().chat` 包含当前聊天的完整、有序消息历史**。因此，依赖完整数组与绝对索引的上游扩展无需为了数据窗口做兼容分支。
 
 增强 API（`findLastMessage`、`searchMessages`、`history.*`）不是修复不完整数组的旁路，而是可选的高效后端能力：它们适合有界扫描、CJK 检索、分页任务或避免在扩展中建立第二份大数组。
 
@@ -36,7 +36,7 @@ const api = window.__TAURITAVERN__.api.chat;
 const handle = api.current.handle();
 ```
 
-> 💡 **两端兼容**：用 `if (window.__TAURITAVERN__)` 判断运行环境，让同一个扩展在 SillyTavern 和 TauriTavern 上都能工作。
+> 💡 **两端兼容**：用 `if (window.__TAURITAVERN__)` 判断运行环境，让同一个扩展在 SillyTavern 和 LumenTavern 上都能工作。
 
 ## 第 2 步：替换"找最后一条消息"
 
@@ -148,7 +148,7 @@ const pages = await handle.history.beforePages(page, { limit: 200, pages: 5 });
 
 ## 移动端性能建议
 
-TauriTavern 运行在桌面和移动端，几条简单规则让你的扩展在低端设备上也流畅：
+LumenTavern 运行在桌面和移动端，几条简单规则让你的扩展在低端设备上也流畅：
 
 - ✅ 用 `findLastMessage` / `searchMessages` 替代 JS 侧遍历
 - ✅ 用 `store.*` 存大数据，不塞消息体

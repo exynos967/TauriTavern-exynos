@@ -1,8 +1,8 @@
-# TauriTavern Extension Development Guide
+# LumenTavern Extension Development Guide
 
-本文档面向 **SillyTavern 扩展开发者**，介绍 TauriTavern 提供的专属 API——让你的扩展更强大、更优雅。
+本文档面向 **SillyTavern 扩展开发者**，介绍 LumenTavern 提供的专属 API——让你的扩展更强大、更优雅。
 
-> **一句话总结**：TauriTavern 为扩展提供了 `findLastMessage()` 精准定位、`searchMessages()` 全文检索、以及 `store.*` 状态持久化——这些都是 SillyTavern 从未内置，而开发者一直在手动造轮子的能力。
+> **一句话总结**：LumenTavern 为扩展提供了 `findLastMessage()` 精准定位、`searchMessages()` 全文检索、以及 `store.*` 状态持久化——这些都是 SillyTavern 从未内置，而开发者一直在手动造轮子的能力。
 
 ---
 
@@ -10,20 +10,20 @@
 
 在 SillyTavern 中，扩展开发者长期面临这些痛点：
 
-| 痛点 | 传统做法 | TauriTavern 方案 |
+| 痛点 | 传统做法 | LumenTavern 方案 |
 | --- | --- | --- |
 | **找最后一条特定消息** | `chat.slice().reverse().find(...)` 手动遍历 | ✅ `findLastMessage()` 一行搞定，后端高效定位 |
 | **搜索历史消息** | 手写关键词扫描，CJK 断词全靠运气 | ✅ `searchMessages()` 内置全文检索，CJK 优化 |
 | **扩展数据持久化** | 塞进消息体、手动 `saveChat()`，数据与消息耦合 | ✅ `store.*` 独立 KV 存储，干净可靠 |
 | **小配置/进度保存** | 各种 hack 写入 `chat_metadata` | ✅ `metadata.*` 标准化接口，语义清晰 |
 
-** TauriTavern，让你的扩展制作更简单。**
+** LumenTavern，让你的扩展制作更简单。**
 
 ---
 
 ## 关于窗口化聊天
 
-TauriTavern 采用**窗口化加载**（windowed payload）的设计：前端只保留最近 N 条消息在内存中，而非一次性加载全部聊天记录。这让长对话和移动端体验更流畅，同时也意味着 `getContext().chat` 只反映当前窗口内的消息。
+LumenTavern 采用**窗口化加载**（windowed payload）的设计：前端只保留最近 N 条消息在内存中，而非一次性加载全部聊天记录。这让长对话和移动端体验更流畅，同时也意味着 `getContext().chat` 只反映当前窗口内的消息。
 
 你**不需要**关心底层细节——上面提到的 `findLastMessage()`、`searchMessages()`、`history.*` 等 API 已经帮你透明地处理了窗口边界，后端会扫描完整历史。只需调用 API，其余交给 Rust。
 
@@ -33,7 +33,7 @@ TauriTavern 采用**窗口化加载**（windowed payload）的设计：前端只
 
 ### 1.1 扩展目录
 
-TauriTavern 的 third-party 扩展目录与 SillyTavern 兼容：
+LumenTavern 的 third-party 扩展目录与 SillyTavern 兼容：
 
 - local：`data/default-user/extensions/<folder>`
 - global：`data/extensions/third-party/<folder>`
@@ -50,13 +50,13 @@ await (window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__);
 const api = window.__TAURITAVERN__.api.chat;
 ```
 
-TauriTavern 在宿主层暴露 `window.__TAURITAVERN__`，你只需等待 `ready` 即可使用所有 API。
+LumenTavern 在宿主层暴露 `window.__TAURITAVERN__`，你只需等待 `ready` 即可使用所有 API。
 
-### 1.3 判断是否在 TauriTavern 中运行
+### 1.3 判断是否在 LumenTavern 中运行
 
 ```js
 if (window.__TAURITAVERN__) {
-  // TauriTavern 环境，可以使用增强 API
+  // LumenTavern 环境，可以使用增强 API
 } else {
   // 标准 SillyTavern 环境，走原有逻辑
 }
@@ -68,7 +68,7 @@ if (window.__TAURITAVERN__) {
 
 ## 2. 核心能力一览
 
-TauriTavern 专属 API 的唯一入口：
+LumenTavern 专属 API 的唯一入口：
 
 ```
 window.__TAURITAVERN__.api.chat
@@ -88,7 +88,7 @@ const hit = context.chat.slice().reverse().find(
 现在只需要：
 
 ```js
-// ✅ TauriTavern
+// ✅ LumenTavern
 const hit = await handle.locate.findLastMessage({
   role: 'assistant',
   hasExtraKeys: ['TavernDB_ACU_IsolatedData'],
@@ -106,7 +106,7 @@ const hit = await handle.locate.findLastMessage({
 现在：
 
 ```js
-// ✅ TauriTavern
+// ✅ LumenTavern
 const hits = await handle.searchMessages({
   query: 'AUV，您吉祥',
   limit: 20,
@@ -132,7 +132,7 @@ saveChat(); // 放大 payload，容易出问题
 现在你有独立的 per-chat KV 存储：
 
 ```js
-// ✅ TauriTavern
+// ✅ LumenTavern
 await handle.store.setJson({ namespace: 'my-ext', key: 'index', value: data });
 const data = await handle.store.getJson({ namespace: 'my-ext', key: 'index' });
 const keys = await handle.store.listKeys({ namespace: 'my-ext' });
@@ -163,7 +163,7 @@ const meta = await handle.metadata.get();
 
 ## 4. 移动端性能建议
 
-TauriTavern 同时运行在桌面和移动端（Android/iOS），以下建议让你的扩展在移动端也流畅运行：
+LumenTavern 同时运行在桌面和移动端（Android/iOS），以下建议让你的扩展在移动端也流畅运行：
 
 - 检索和定位交给后端 API（`findLastMessage` / `searchMessages`），避免在 JS 侧做 O(N) 扫描
 - 大状态用 `store.setJson()` 持久化，不要塞进消息体，小状态优先 `metadata.*`
@@ -173,7 +173,7 @@ TauriTavern 同时运行在桌面和移动端（Android/iOS），以下建议让
 
 ## 5. 移动端布局适配（Safe‑Area / Viewport / IME）
 
-如果你的扩展包含悬浮球、全屏面板、弹窗、同源 iframe 小应用等 UI，推荐接入 TauriTavern 的 Layout ABI：
+如果你的扩展包含悬浮球、全屏面板、弹窗、同源 iframe 小应用等 UI，推荐接入 LumenTavern 的 Layout ABI：
 
 - ✅ **推荐（DX）**：直接使用 `/scripts/tauritavern/layout-kit.js`（减少样板代码、避免字符串 typo）
 - ✅ **硬 ABI（长期稳定）**：`data-tt-mobile-surface` + `--tt-inset-* / --tt-base-viewport-height / --tt-ime-bottom`

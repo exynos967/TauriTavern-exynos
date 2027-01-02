@@ -1,6 +1,6 @@
 # `window.__TAURITAVERN__.api.worldInfo` — API 参考
 
-TauriTavern 为角色卡作者、世界书工具与相关扩展提供的规范化 World Info API。
+LumenTavern 为角色卡作者、世界书工具与相关扩展提供的规范化 World Info API。
 
 > 设计目标：只暴露“最近一次激活结果 / 实时订阅 / 跳转”这三个真正稳定的平台能力，不把上游扫描循环内部态直接变成公共契约。
 

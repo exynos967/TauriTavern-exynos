@@ -1,5 +1,5 @@
 name: 问题报告 / Bug report
-description: 报告可复现的 TauriTavern 故障 / Report a reproducible TauriTavern problem
+description: 报告可复现的 LumenTavern 故障 / Report a reproducible LumenTavern problem
 title: "[Bug] "
 labels: ["type: bug"]
 body:
@@ -35,7 +35,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: TauriTavern 版本 / Version
+      label: LumenTavern 版本 / Version
       description: 可填写发布版本、预发布版本或提交哈希。 / Enter a release, prerelease, or commit hash.
       placeholder: "2.1.1"
     validations:

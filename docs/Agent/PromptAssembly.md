@@ -1,6 +1,6 @@
 # Prompt assembly（Rust 原生 ContextCompiler）
 
-TauriTavern 已将普通聊天生成、RequestInspector 预览、Chat Agent（根 Agent / 子 Agent / 交接）以及持续 Session（启动与上下文压缩重建）的提示词编译**全部收敛至 Rust 进程内唯一的 `ContextCompilerService`**，不再经过前端 `PromptManager` 或跨 WebView 的 `prompt_assembly_requested` 往返。
+LumenTavern 已将普通聊天生成、RequestInspector 预览、Chat Agent（根 Agent / 子 Agent / 交接）以及持续 Session（启动与上下文压缩重建）的提示词编译**全部收敛至 Rust 进程内唯一的 `ContextCompilerService`**，不再经过前端 `PromptManager` 或跨 WebView 的 `prompt_assembly_requested` 往返。
 
 ## 三段式 KV Cache 友好编译
 

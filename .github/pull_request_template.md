@@ -1,7 +1,7 @@
 ## 提交前确认 / Before Opening
 
-- [ ] 我已阅读 [CONTRIBUTING.md](https://github.com/Darkatse/TauriTavern/blob/dev/CONTRIBUTING.md)，并确认此 PR 的目标分支符合贡献指南。
-- [ ] I have read [CONTRIBUTING.md](https://github.com/Darkatse/TauriTavern/blob/dev/CONTRIBUTING.md) and confirmed that this PR targets the appropriate branch.
+- [ ] 我已阅读 [CONTRIBUTING.md](https://github.com/exynos967/LumenTavern/blob/dev/CONTRIBUTING.md)，并确认此 PR 的目标分支符合贡献指南。
+- [ ] I have read [CONTRIBUTING.md](https://github.com/exynos967/LumenTavern/blob/dev/CONTRIBUTING.md) and confirmed that this PR targets the appropriate branch.
 
 ## 变更说明 / Summary
 

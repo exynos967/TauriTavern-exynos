@@ -1,4 +1,4 @@
-# Frontend Host Contract（TauriTavern）
+# Frontend Host Contract（LumenTavern）
 
 > 目的：把“宿主平台层（Host Kernel）对外承诺的行为”显式化，避免重构 `src/tauri/main/*` 时误伤上游 SillyTavern / 第三方扩展 / 重脚本 / 角色卡。  
 > 范围：仅覆盖前端宿主层（WebView 内运行的 Host Kernel）对外可观察的契约；不描述 Rust 后端内部实现。  
@@ -105,7 +105,7 @@
   - SillyTavern 生态中的 third-party 扩展可能把 lodash external 为 `_`，并在 ESM 模块求值阶段直接访问。
   - 该符号必须在 third-party 扩展模块加载前可用；不得依赖 webpack/Rspack 等打包器偶然泄漏全局。
 
-该 ABI 属于 SillyTavern 兼容层，不放入 `window.__TAURITAVERN__.api`。新 TauriTavern 代码仍应从 `src/lib.js` 显式 import `lodash`。
+该 ABI 属于 SillyTavern 兼容层，不放入 `window.__TAURITAVERN__.api`。新 LumenTavern 代码仍应从 `src/lib.js` 显式 import `lodash`。
 
 ESM `/scripts/secrets.js` 的 `writeSecret`、`deleteSecret`、`readSecretState`、`rotateSecret`、`renameSecret` 在请求或随后的状态刷新失败时拒绝 Promise，本身不弹通知，由调用者处理并通知。`writeSecret` 写入成功而刷新失败时密钥已经保存，不应因此重写；未指定 `allowEmpty` 时传入空值等同删除。
 
@@ -121,7 +121,7 @@ ESM `/scripts/secrets.js` 的 `writeSecret`、`deleteSecret`、`readSecretState`
   - `assets.thumbnailUrl` / `assets.backgroundPath`：对 3.1 中稳定 Host Resource URL helper 的统一引用。
   - `iosPolicy`（Project）：iOS 分发策略的启动快照，见 `docs/CurrentState/iOSPolicy.md`。
   - `api.layout`：读取与订阅已排除原生遮挡的内容视口；`capture()` 属于第一方使用的 Project Contract，见 [API/Layout.md](API/Layout.md)。
-  - `api.chat`：TauriTavern 独有的聊天/记忆类扩展 API（聊天摘要、元数据、历史分页、稳定存储、后端定位、纯文本检索）。
+  - `api.chat`：LumenTavern 独有的聊天/记忆类扩展 API（聊天摘要、元数据、历史分页、稳定存储、后端定位、纯文本检索）。
     - 详细签名与示例见：`docs/API/Chat.md`。
   - `api.characterCards`（Project，第一方使用）：把角色卡放进宿主暂存，以及接管卡内的世界书。
     - `pickFiles({ multiple? })`、`stageFromUrl(url)`、`stageSharedFile(uri, name)`（仅 Android）得到 `StagedFile { path, name }`，交给 `processDroppedFiles` 导入，规则见[文件导入与导出](CurrentState/FileTransfer.md)。`pickFiles` 取消时返回 `null`；`stageFromUrl` 只接受角色卡。
@@ -133,7 +133,7 @@ ESM `/scripts/secrets.js` 的 `writeSecret`、`deleteSecret`、`readSecretState`
   - `api.extension.store`：扩展级**全局持久化**（不绑定 chat），提供 KV JSON + Blob，支持多 table 与 Blob 流式读取。
     - 签名、读写边界与示例见 [Extension Store API](API/Extension.md)。
   - `api.db`：本地向量、JSON、文本索引、图和 TQL 数据库。`open` 异步等待可用；NodeId 为整数；签名、索引恢复边界与共享关闭语义见 [Database API](API/Database.md)。
-  - `api.dev`：TauriTavern 规范化的开发调试 API。内置 Settings 开发面板与第三方扩展都应消费这一层，而不是直接依赖 Tauri 事件名或 Rust 命令名。
+  - `api.dev`：LumenTavern 规范化的开发调试 API。内置 Settings 开发面板与第三方扩展都应消费这一层，而不是直接依赖 Tauri 事件名或 Rust 命令名。
     - `api.dev.frontendLogs`
       - `list(options?: { limit?: number }) -> Promise<FrontendLogEntry[]>`
       - `subscribe(handler) -> Promise<unsubscribe>`
@@ -163,7 +163,7 @@ ESM `/scripts/secrets.js` 的 `writeSecret`、`deleteSecret`、`readSecretState`
 - `subscribe()` / `subscribeIndex()` 返回的 `unsubscribe` 必须幂等且可安全延迟调用。
 - Tauri 事件名 `tauritavern-backend-log` / `tauritavern-llm-api-log` 与命令名 `devlog_*` 属于 Internal 实现细节，不是第三方 Public Contract。
 
-- `api.worldInfo`：TauriTavern 规范化的 World Info / Lorebook 激活与导航 API。
+- `api.worldInfo`：LumenTavern 规范化的 World Info / Lorebook 激活与导航 API。
   - `getLastActivation() -> Promise<WorldInfoActivationBatch | null>`
     - 返回最近一次真实生成流程对应的最终激活结果。
     - `null` 仅表示当前会话还没有捕获到任何一次最终激活结果。
@@ -201,7 +201,7 @@ ESM `/scripts/secrets.js` 的 `writeSecret`、`deleteSecret`、`readSecretState`
   - 同一 WebView 内的 vendor/extension scripts 仍按当前平台 trust model 视为用户授权代码；本 ABI 不声称验证物理点击或隔离 hostile extension。
   - server 新建后总是 Paused；工具缺省 Off。discovery annotations 不构成 authority。
   - Agent/Legacy model exposure 都只读取 application persistent snapshot，并在共享 resolver 应用 registration description override；Agent Profile `tools.toolDescriptions` 随后覆盖同一字段。发送前由 Rust 重查 permission；Legacy MCP 不进入全局 SillyTavern ToolManager、slash commands 或 extension enumeration。
-  - 第一方 MCP 管理 UI 是独立内置扩展；它只消费本 API，不把 React 状态升格为平台事实，也不在 TauriTavern Settings 中维护第二入口。
+  - 第一方 MCP 管理 UI 是独立内置扩展；它只消费本 API，不把 React 状态升格为平台事实，也不在 LumenTavern Settings 中维护第二入口。
 
 > 注意：`window.__TAURITAVERN__` 是“平台 ABI”，应保持**小而稳定**；不要把内部实现对象整个暴露出去。
 
@@ -371,7 +371,7 @@ header 名也可从 `window.__TAURITAVERN__?.traceHeader` 获取（用于避免�
 | `data-tt-mobile-surface`；`layout-kit.js` 的 `SURFACE`/`applySurface()` | 保留，无布局作用 |
 | `--tt-ime-bottom`、`--tt-base-viewport-height`、`__TAURITAVERN_INSETS__`、`__TAURITAVERN_MOBILE_OVERLAY_COMPAT__`、`__TAURITAVERN_MOBILE_IFRAME_VIEWPORT_CONTRACT_BRIDGE__`、`__TAURITAVERN_ANDROID_IME_LAYOUT_HOST__` | 已移除 |
 
-TauriTavern 第一方功能在所有平台直接使用同一个原生剪贴板写入器。该契约只授予 `clipboard-manager:allow-write-text`，不包含读取/清空/图片等权限；写入失败必须向调用方传播。
+LumenTavern 第一方功能在所有平台直接使用同一个原生剪贴板写入器。该契约只授予 `clipboard-manager:allow-write-text`，不包含读取/清空/图片等权限；写入失败必须向调用方传播。
 
 ---
 

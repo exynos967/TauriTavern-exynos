@@ -1,4 +1,4 @@
-# TauriTavern Android 端开发说明
+# LumenTavern Android 端开发说明
 
 本文档记录当前移 Android 端开发中已经踩过的关键问题、根因分析、已落地方案，以及对应的架构改动。目标是避免重复踩坑，并为后续替换官方修复留出清晰迁移路径。
 
@@ -135,7 +135,7 @@ Android AI 生成使用任务级 `dataSync` Foreground Service。Rust 生成运�
 
 执行契约：
 
-- 第一个生成任务开始时，由 Rust 通过原生 Tauri plugin 启动 `AiGenerationForegroundService`。TauriTavern 设置中关闭“生成通知”时，任务的提示级别（`GenerationNotice`）为 `Off`，不启动前台服务，因为它必须显示通知；
+- 第一个生成任务开始时，由 Rust 通过原生 Tauri plugin 启动 `AiGenerationForegroundService`。LumenTavern 设置中关闭“生成通知”时，任务的提示级别（`GenerationNotice`）为 `Off`，不启动前台服务，因为它必须显示通知；
 - 并发任务通过稳定 task id 计数，共享一个 FGS；
 - 最后一个任务成功、失败或取消后立即 `stopForeground()` + `stopSelfResult()`；
 - Service 使用 `START_NOT_STICKY`，不会在没有真实生成任务时被系统复活；
@@ -191,7 +191,7 @@ Android AI 生成使用任务级 `dataSync` Foreground Service。Rust 生成运�
 
 #### Web Clipboard 写入被拒绝
 
-Android WebView 可能暴露 `navigator.clipboard.writeText()`，却在调用时以 `NotAllowedError` 拒绝写入。TauriTavern 第一方复制在所有平台统一走 `writeClipboardText()`；Android 兼容层只把上游 Web Clipboard 的 `writeText` 映射到同一原生写入器，并保留 Clipboard 对象上的其他方法。
+Android WebView 可能暴露 `navigator.clipboard.writeText()`，却在调用时以 `NotAllowedError` 拒绝写入。LumenTavern 第一方复制在所有平台统一走 `writeClipboardText()`；Android 兼容层只把上游 Web Clipboard 的 `writeText` 映射到同一原生写入器，并保留 Clipboard 对象上的其他方法。
 
 原生侧只授予 `clipboard-manager:allow-write-text`。写入剪贴板不需要 Android manifest 或运行时权限，也不开放读取能力；失败直接返回调用方，不静默回退。
 

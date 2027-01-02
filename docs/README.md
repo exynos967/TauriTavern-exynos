@@ -1,6 +1,6 @@
-# TauriTavern 项目文档
+# LumenTavern 项目文档
 
-TauriTavern 保留 SillyTavern 的前端体验与扩展生态，用 Tauri 和 Rust 后端提供本地存储、模型调用及平台能力。
+LumenTavern 保留 SillyTavern 的前端体验与扩展生态，用 Tauri 和 Rust 后端提供本地存储、模型调用及平台能力。
 
 ## 开始阅读
 

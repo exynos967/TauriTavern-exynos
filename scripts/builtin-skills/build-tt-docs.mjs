@@ -21,7 +21,7 @@ const GROUPS = [
             ['API/ChatSurface.md', 'ChatSurface: how chat messages are rendered and virtualized, the renderer participants that JS-Slash-Runner and LittleWhiteBox register, and its errors and events.'],
             ['API/Layout.md', '`api.layout`: the content viewport, system bar areas, and screen capture.'],
             ['API/Extension.md', '`api.extension.store`: the key-value and blob storage extensions use for their data; the limits of WebView localStorage and IndexedDB, and where users review and clear them.'],
-            ['API/Migration.md', 'How an extension can use TauriTavern\'s optional chat APIs (finding the last message, search, storage, history) instead of scanning `getContext().chat`.'],
+            ['API/Migration.md', 'How an extension can use LumenTavern\'s optional chat APIs (finding the last message, search, storage, history) instead of scanning `getContext().chat`.'],
             ['API/LlmConnections.md', '`api.llmConnections`: saved model connections that Agent profiles and Model Targets refer to.'],
             ['API/Agent.md', 'The Agent API: runs, Sessions, run history, profiles, tool catalogs, and registering extension tools.'],
             ['API/Skill.md', '`api.skill`: listing, reading, importing and installing Skills, and Skill scopes.'],
@@ -33,7 +33,7 @@ const GROUPS = [
         title: 'How the frontend works',
         documents: [
             ['FrontendGuide.md', 'How the frontend is put together: boot sequence, directory layout, how `/api/*` requests reach the Rust backend, chat payload and DOM boundaries, ChatSurface ownership, theme scope, Chat Completion parameters, and how built-in extensions are loaded.'],
-            ['FrontendHostContract.md', 'What TauriTavern guarantees to pages and extensions: readiness signals, global objects such as `window.__TAURITAVERN__` and lodash `_`, request routing, compatibility patches, and the smoke tests that pin them down.'],
+            ['FrontendHostContract.md', 'What LumenTavern guarantees to pages and extensions: readiness signals, global objects such as `window.__TAURITAVERN__` and lodash `_`, request routing, compatibility patches, and the smoke tests that pin them down.'],
         ],
     },
     {
@@ -61,13 +61,13 @@ function skillText() {
     const lines = [
         '---',
         'name: tt-docs',
-        'description: TauriTavern\'s own documentation for this version — the page API (window.__TAURITAVERN__.api), frontend structure, extension support, chat rendering, logs, custom endpoints, sync, data directory, updates, iOS and mobile limits, and the in-app assistant. Open its index when another TauriTavern skill points here, or when you need the exact behavior of a TauriTavern API or feature.',
+        'description: LumenTavern\'s own documentation for this version — the page API (window.__TAURITAVERN__.api), frontend structure, extension support, chat rendering, logs, custom endpoints, sync, data directory, updates, iOS and mobile limits, and the in-app assistant. Open its index when another LumenTavern skill points here, or when you need the exact behavior of a LumenTavern API or feature.',
         'license: AGPL-3.0',
         '---',
         '',
-        '# TauriTavern documentation',
+        '# LumenTavern documentation',
         '',
-        'These are TauriTavern\'s own documents, from the same source revision as this app. They are written in Chinese. The layout under `references/` mirrors the project\'s `docs/` folder, so links between the documents listed here resolve; links to any other document point to files that are not included.',
+        'These are LumenTavern\'s own documents, from the same source revision as this app. They are written in Chinese. The layout under `references/` mirrors the project\'s `docs/` folder, so links between the documents listed here resolve; links to any other document point to files that are not included.',
     ];
     for (const group of GROUPS) {
         lines.push('', `## ${group.title}`, '');

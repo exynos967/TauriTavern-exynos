@@ -1,6 +1,6 @@
 # 扩展 API
 
-TauriTavern 的宿主 API 位于 `window.__TAURITAVERN__.api`。使用前等待宿主就绪：
+LumenTavern 的宿主 API 位于 `window.__TAURITAVERN__.api`。使用前等待宿主就绪：
 
 ```js
 await (window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__);

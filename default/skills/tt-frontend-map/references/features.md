@@ -1,6 +1,6 @@
 # Feature map
 
-Each feature lists the files that implement it, as served from the app, and the main functions or objects to search for. Upstream SillyTavern code is in `/script.js` and `/scripts/`; TauriTavern's host code is in `/tauri/main/`.
+Each feature lists the files that implement it, as served from the app, and the main functions or objects to search for. Upstream SillyTavern code is in `/script.js` and `/scripts/`; LumenTavern's host code is in `/tauri/main/`.
 
 ## Generation
 
@@ -26,7 +26,7 @@ Each feature lists the files that implement it, as served from the app, and the 
 - **Scanning and placement**, in `/scripts/world-info.js`:
   - `checkWorldInfo` scans for entries, and `getWorldInfoPrompt` produces the text that goes into the prompt;
   - `getSortedEntries` gives the entries in order, `world_info_position` the positions and `world_info_logic` the key logic.
-- **Loading and saving lorebooks**: `/scripts/world-info-persistence.js` (`loadWorldInfo`, `saveWorldInfo`), a TauriTavern file.
+- **Loading and saving lorebooks**: `/scripts/world-info-persistence.js` (`loadWorldInfo`, `saveWorldInfo`), a LumenTavern file.
 - **Last generation's activated entries**: `api.worldInfo`, documented in `references/API/WorldInfo.md` in the tt-docs skill.
 
 ## Regex
@@ -60,7 +60,7 @@ Each feature lists the files that implement it, as served from the app, and the 
 
 - **SillyTavern settings**: `saveSettings` and `saveSettingsDebounced` in `/script.js`, written through `/scripts/tauri/setting/settings-persistence.js`.
 - **Power-user settings and themes**: `/scripts/power-user.js` (`loadPowerUserSettings`, `applyTheme`).
-- **TauriTavern settings**: the panel is `/scripts/tauri/setting/settings-app/SettingsApp.tsx`; values are read and saved through `/tauri-bridge.js`. The day and night theme switching is in `/tauri/main/services/dynamic-theme/`.
+- **LumenTavern settings**: the panel is `/scripts/tauri/setting/settings-app/SettingsApp.tsx`; values are read and saved through `/tauri-bridge.js`. The day and night theme switching is in `/tauri/main/services/dynamic-theme/`.
 
 ## Characters, groups and personas
 
@@ -73,7 +73,7 @@ Each feature lists the files that implement it, as served from the app, and the 
 ## Chat display
 
 - **Rendering**: `printMessages`, `addOneMessage` and `messageFormatting` in `/script.js`.
-- **TauriTavern's ChatSurface**, which owns the chat area, bounds and virtualizes it, and hosts renderer extensions: `/tauri/main/services/chat-surface/` and `/tauri/main/adapters/chat-surface/`. Its page API is `/tauri/main/api/chat-surface.js`.
+- **LumenTavern's ChatSurface**, which owns the chat area, bounds and virtualizes it, and hosts renderer extensions: `/tauri/main/services/chat-surface/` and `/tauri/main/adapters/chat-surface/`. Its page API is `/tauri/main/api/chat-surface.js`.
 - **Prompt itemization**, the per-message prompt breakdown: `/scripts/itemized-prompts.js`.
 
 ## Shared pieces

@@ -1,6 +1,6 @@
-# TauriTavern 去酒馆化与原生三件套架构设计方案
+# LumenTavern 去酒馆化与原生三件套架构设计方案
 
-本文档为 TauriTavern 第二轮架构重构的权威设计规范（Spec），确立“**资产兼容、壳子退场**”的长期演进方向，并定义原生三件套（提示词模板 EJS、楼层交互卡片沙箱、后台脚本运行时）、Rust 后端纯化、Native React 19 Shell 与五阶段拆壳路线图。
+本文档为 LumenTavern 第二轮架构重构的权威设计规范（Spec），确立“**资产兼容、壳子退场**”的长期演进方向，并定义原生三件套（提示词模板 EJS、楼层交互卡片沙箱、后台脚本运行时）、Rust 后端纯化、Native React 19 Shell 与五阶段拆壳路线图。
 
 > **已确认策略**：
 > - 推进节奏：按 **Phase 0 → Phase 1 → Phase 2 → Phase 3 → Phase 4** 顺序稳健推进；
@@ -211,7 +211,7 @@ flowchart LR
 - 以独立入口并行落地全套原生 React 19 UI（聊天流/分支树/角色/世界书/预设/脚本/Agent/Assistant/MCP/设置），复跑 Phase 1 全部社区实卡测试集与多端实机体验验收。
 
 ### Phase 4：正式切壳、清旧与领域模型解绑（已转向独立分叉「留皮换骨」路线，历史切壳提交保留于 `a613a0e5`）
-- **最终落地决策（独立分叉「留皮换骨」路线：保留完整 TauriTavern 前端壳 + 全量 Rust 后端与 React 岛屿升级）**：
-  - 鉴于 TauriTavern 既有前端包含更完整的多抽屉能力（人设管理、群聊、高级格式化、主题/壁纸、扩展、TT-Sync v2 / LAN 同步、Agent / MCP、移动与 OLED 适配等），主干工作区保留完整 TauriTavern 前端（唯一入口 `src/index.html`），同时完整交付 **Phase 0–2 全部 Rust 原生后端升级**（SQLite v8 统一存储、`CanonicalMessage` IR、Rust 原生 Prompt 编译器、QuickJS 异步 EJS、隔离楼层沙箱、`vectors-v2.redb`、4 路混合世界书召回）与 **Phase 4 后端安全强化**（单 SQLite 事务原子保存 LLM 连接与密钥、`create_only` 冲突保护、角色导入契约测试与重命名回滚确定性测试）。
+- **最终落地决策（独立分叉「留皮换骨」路线：保留完整 LumenTavern 前端壳 + 全量 Rust 后端与 React 岛屿升级）**：
+  - 鉴于 LumenTavern 既有前端包含更完整的多抽屉能力（人设管理、群聊、高级格式化、主题/壁纸、扩展、TT-Sync v2 / LAN 同步、Agent / MCP、移动与 OLED 适配等），主干工作区保留完整 LumenTavern 前端（唯一入口 `src/index.html`），同时完整交付 **Phase 0–2 全部 Rust 原生后端升级**（SQLite v8 统一存储、`CanonicalMessage` IR、Rust 原生 Prompt 编译器、QuickJS 异步 EJS、隔离楼层沙箱、`vectors-v2.redb`、4 路混合世界书召回）与 **Phase 4 后端安全强化**（单 SQLite 事务原子保存 LLM 连接与密钥、`create_only` 冲突保护、角色导入契约测试与重命名回滚确定性测试）。
   - 在 Phase A 已按「留皮换骨」路线彻底退役双壳残余 `native-shell`（移除 `src/native.html`、`src/scripts/tauri/ui/native-shell/` 与对应 `native_shell` Rust 命令/契约测试；历史切壳参考仍保留于 Git 提交 `a613a0e5`），并将脚本管理器迁入第一方 React 岛屿 `src/scripts/tauri/setting/script-manager-app/`（由 `tauritavern-settings` 统一构建为 `script-manager.bundle.js`）。
   - 后续收敛决策进一步退役原生 TavernHelper（`TavernHelperService`）、`ScriptService`、`Scoped Script Runtime` 与内置 `script-manager-app` / `ScriptActionBar`，避免与第三方 `JS-Slash-Runner` 长期并行维护；保留内置 `code-render`（`tt-sandbox` 隔离代码块预览）与轻量原生 Rust `PromptTemplateService`。

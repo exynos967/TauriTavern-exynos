@@ -1,4 +1,4 @@
-# TauriTavern OpenHarmony 端开发说明
+# LumenTavern OpenHarmony 端开发说明
 
 本文档记录 OpenHarmony / HarmonyOS NEXT 端的实验性支持：产物与构建方式、宿主契约、踩过的坑，以及当前限制与验收清单。鸿蒙端复用现有的 Rust 后端与前端，原生宿主来自实验性的 Tauri OpenHarmony 分支及其 fork。
 
