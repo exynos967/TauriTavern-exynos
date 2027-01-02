@@ -42,11 +42,11 @@ sha2 = { version = "0.11", default-features = false }
 tauri = "2.12.3"
 tempfile = "3"
 thiserror = "2"
-ttsync-fs = { git = "https://github.com/exynos967/LT-Sync.git", rev = "d81d418bbde3466306651324523a42bacc6f7fa8" }
-ttsync-contract = { git = "https://github.com/exynos967/LT-Sync.git", rev = "d81d418bbde3466306651324523a42bacc6f7fa8" }
-ttsync-core = { git = "https://github.com/exynos967/LT-Sync.git", rev = "d81d418bbde3466306651324523a42bacc6f7fa8", default-features = false }
-ttsync-http = { git = "https://github.com/exynos967/LT-Sync.git", rev = "d81d418bbde3466306651324523a42bacc6f7fa8" }
-ttsync-client = { git = "https://github.com/exynos967/LT-Sync.git", rev = "d81d418bbde3466306651324523a42bacc6f7fa8" }
+ttsync-fs = { git = "https://github.com/exynos967/LT-Sync.git", rev = "59693aa1a31d6bb9cdf15e47658fdb5df6191994" }
+ttsync-contract = { git = "https://github.com/exynos967/LT-Sync.git", rev = "59693aa1a31d6bb9cdf15e47658fdb5df6191994" }
+ttsync-core = { git = "https://github.com/exynos967/LT-Sync.git", rev = "59693aa1a31d6bb9cdf15e47658fdb5df6191994", default-features = false }
+ttsync-http = { git = "https://github.com/exynos967/LT-Sync.git", rev = "59693aa1a31d6bb9cdf15e47658fdb5df6191994" }
+ttsync-client = { git = "https://github.com/exynos967/LT-Sync.git", rev = "59693aa1a31d6bb9cdf15e47658fdb5df6191994" }
 uuid = { version = "1.4", default-features = false, features = ["serde", "std", "v4"] }
 url = "2.5.8"
 # Keep bundled libzstd target SIMD/assembly auto-detection; `no_asm` and `thin` disable fast paths.

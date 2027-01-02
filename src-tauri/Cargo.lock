@@ -9500,7 +9500,7 @@ dependencies = [
 [[package]]
 name = "ttsync-client"
 version = "3.0.0"
-source = "git+https://github.com/exynos967/LT-Sync.git?rev=d81d418bbde3466306651324523a42bacc6f7fa8#d81d418bbde3466306651324523a42bacc6f7fa8"
+source = "git+https://github.com/exynos967/LT-Sync.git?rev=59693aa1a31d6bb9cdf15e47658fdb5df6191994#59693aa1a31d6bb9cdf15e47658fdb5df6191994"
 dependencies = [
  "async-compression",
  "futures-util",
@@ -9516,7 +9516,7 @@ dependencies = [
 [[package]]
 name = "ttsync-contract"
 version = "3.0.0"
-source = "git+https://github.com/exynos967/LT-Sync.git?rev=d81d418bbde3466306651324523a42bacc6f7fa8#d81d418bbde3466306651324523a42bacc6f7fa8"
+source = "git+https://github.com/exynos967/LT-Sync.git?rev=59693aa1a31d6bb9cdf15e47658fdb5df6191994#59693aa1a31d6bb9cdf15e47658fdb5df6191994"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -9527,7 +9527,7 @@ dependencies = [
 [[package]]
 name = "ttsync-core"
 version = "3.0.0"
-source = "git+https://github.com/exynos967/LT-Sync.git?rev=d81d418bbde3466306651324523a42bacc6f7fa8#d81d418bbde3466306651324523a42bacc6f7fa8"
+source = "git+https://github.com/exynos967/LT-Sync.git?rev=59693aa1a31d6bb9cdf15e47658fdb5df6191994#59693aa1a31d6bb9cdf15e47658fdb5df6191994"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -9545,7 +9545,7 @@ dependencies = [
 [[package]]
 name = "ttsync-fs"
 version = "3.0.0"
-source = "git+https://github.com/exynos967/LT-Sync.git?rev=d81d418bbde3466306651324523a42bacc6f7fa8#d81d418bbde3466306651324523a42bacc6f7fa8"
+source = "git+https://github.com/exynos967/LT-Sync.git?rev=59693aa1a31d6bb9cdf15e47658fdb5df6191994#59693aa1a31d6bb9cdf15e47658fdb5df6191994"
 dependencies = [
  "filetime",
  "serde",
@@ -9561,7 +9561,7 @@ dependencies = [
 [[package]]
 name = "ttsync-http"
 version = "3.0.0"
-source = "git+https://github.com/exynos967/LT-Sync.git?rev=d81d418bbde3466306651324523a42bacc6f7fa8#d81d418bbde3466306651324523a42bacc6f7fa8"
+source = "git+https://github.com/exynos967/LT-Sync.git?rev=59693aa1a31d6bb9cdf15e47658fdb5df6191994#59693aa1a31d6bb9cdf15e47658fdb5df6191994"
 dependencies = [
  "async-compression",
  "axum",

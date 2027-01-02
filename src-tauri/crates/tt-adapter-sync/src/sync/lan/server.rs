@@ -13,7 +13,7 @@ use axum::{
 use serde_json::json;
 use ttsync_contract::peer::{DeviceId, PeerGrant};
 use ttsync_core::error::SyncError;
-use ttsync_core::ports::PeerStore;
+use ttsync_core::ports::{PeerPatch, PeerStore};
 use ttsync_core::session::{SessionManager, SessionManagerConfig};
 use ttsync_fs::layout::{LayoutMode, WorkspaceMounts};
 use ttsync_fs::manifest_store::FsManifestStore;
@@ -298,6 +298,46 @@ impl PeerStore for LanServerPeerStore {
                         .collect::<Vec<_>>()
                 })
                 .map_err(domain_error_to_sync)
+        }
+    }
+
+    fn update_peer(
+        &self,
+        device_id: &DeviceId,
+        patch: PeerPatch,
+    ) -> impl std::future::Future<Output = Result<PeerGrant, SyncError>> + Send {
+        let store = self.store.clone();
+        let device_id = device_id.clone();
+        async move {
+            store
+                .update_peer_grant(&device_id, patch)
+                .await
+                .map_err(domain_error_to_sync)
+        }
+    }
+
+    fn touch_last_sync(
+        &self,
+        device_id: &DeviceId,
+        timestamp_ms: u64,
+    ) -> impl std::future::Future<Output = Result<bool, SyncError>> + Send {
+        let store = self.store.clone();
+        let device_id = device_id.clone();
+        async move {
+            match store
+                .update_peer_grant(
+                    &device_id,
+                    PeerPatch {
+                        last_sync_ms: Some(timestamp_ms),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => Ok(true),
+                Err(DomainError::NotFound(_)) => Ok(false),
+                Err(error) => Err(domain_error_to_sync(error)),
+            }
         }
     }
 }

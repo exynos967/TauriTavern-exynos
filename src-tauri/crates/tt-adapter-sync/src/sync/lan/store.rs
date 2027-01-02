@@ -193,6 +193,25 @@ impl LanPeerStore {
         .await
     }
 
+    pub async fn update_peer_grant(
+        &self,
+        device_id: &DeviceId,
+        patch: ttsync_core::ports::PeerPatch,
+    ) -> Result<PeerGrant, DomainError> {
+        let _guard = self.paired_devices_lock.lock().await;
+        let mut devices = self.load_paired_devices_unlocked().await?;
+        let device = devices
+            .iter_mut()
+            .find(|device| &device.grant.device_id == device_id)
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("LAN Sync peer not found: {}", device_id))
+            })?;
+        patch.apply(&mut device.grant);
+        let updated = device.grant.clone();
+        self.save_paired_devices_unlocked(&devices).await?;
+        Ok(updated)
+    }
+
     async fn save_paired_devices_unlocked(
         &self,
         devices: &[LanSyncPairedDevice],
