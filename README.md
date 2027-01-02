@@ -142,6 +142,4 @@ tauri-pilot logs --level error
 
 以 [AGPL-3.0](LICENSE) 许可发布（与 SillyTavern 同系列许可协议）。
 
-[![Contributors](https://contrib.rocks/image?repo=exynos967/LumenTavern)](https://github.com/exynos967/LumenTavern/graphs/contributors)
-
 <p align="center"><sub><em>我们尽力用爱打造 ❤️ —— LumenTavern</em></sub></p>
