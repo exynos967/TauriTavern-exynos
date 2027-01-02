@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createTauriTavernSettingsState } from '../src/scripts/tauri/setting/setting-panel/settings-state.js';
 import { buildTauriTavernSettingsUpdate } from '../src/scripts/tauri/setting/setting-panel/settings-patch.js';
+import {
+    commitRequestProxyUpdate,
+    PAGE_PROXY_MESSAGES,
+} from '../src/scripts/tauri/setting/setting-panel/settings-effects.js';
 
 const MEBIBYTE_BYTES = 1024 * 1024;
 const GIBIBYTE_BYTES = 1024 * MEBIBYTE_BYTES;
@@ -191,4 +196,87 @@ test('MiB and GiB chat backup inputs save the same byte limit', () => {
 
     assert.equal(fromMiB.patch.chat_backups.max_total_bytes, 1536 * 1024 * 1024);
     assert.deepEqual(fromGiB.patch, fromMiB.patch);
+});
+
+test('commitRequestProxyUpdate updates stored state and warns on apply_failed and after_restart_unsupported_proxy', async () => {
+    for (const [status, expectedMessage] of [
+        ['apply_failed', PAGE_PROXY_MESSAGES.apply_failed],
+        ['after_restart_unsupported_proxy', PAGE_PROXY_MESSAGES.after_restart_unsupported_proxy],
+    ]) {
+        const initial = createTauriTavernSettingsState(createSettings());
+        const draft = createDraft(initial, {
+            requestProxy: {
+                enabled: true,
+                url: 'http://user:pass@127.0.0.1:7890',
+                bypass: 'localhost',
+            },
+        });
+        const update = buildTauriTavernSettingsUpdate(initial, draft);
+        assert.ok(update.requestProxy);
+
+        const infos = [];
+        const warnings = [];
+        const result = await commitRequestProxyUpdate(initial, update.requestProxy, {
+            invokeSetRequestProxy: async () => status,
+            notifier: {
+                info: (message) => infos.push(message),
+                warning: (message) => warnings.push(message),
+            },
+            tr: (text) => text,
+            isCancelled: () => false,
+        });
+
+        assert.equal(result.saved, true);
+        assert.deepEqual(result.stored.requestProxy, update.requestProxy);
+        assert.deepEqual(infos, []);
+        assert.deepEqual(warnings, [expectedMessage]);
+
+        // Retrying the same draft after stored.requestProxy updated must not re-submit the proxy.
+        const retryUpdate = buildTauriTavernSettingsUpdate(result.stored, draft);
+        assert.equal(retryUpdate.requestProxy, null);
+    }
+});
+
+test('commitRequestProxyUpdate leaves stored state unchanged on cancellation or save failure', async () => {
+    const initial = createTauriTavernSettingsState(createSettings());
+    const nextProxy = {
+        enabled: true,
+        url: 'http://127.0.0.1:7890',
+        bypass: ['localhost'],
+    };
+
+    const cancelled = await commitRequestProxyUpdate(initial, nextProxy, {
+        invokeSetRequestProxy: async () => {
+            throw new Error('cancelled');
+        },
+        notifier: { info: () => {}, warning: () => {} },
+        tr: (text) => text,
+        isCancelled: () => true,
+    });
+    assert.equal(cancelled.saved, false);
+    assert.deepEqual(cancelled.stored.requestProxy, initial.requestProxy);
+
+    await assert.rejects(
+        () => commitRequestProxyUpdate(initial, nextProxy, {
+            invokeSetRequestProxy: async () => {
+                throw new Error('save failed');
+            },
+            notifier: { info: () => {}, warning: () => {} },
+            tr: (text) => text,
+            isCancelled: () => false,
+        }),
+        /save failed/,
+    );
+});
+
+test('zh-cn and zh-tw locales translate all page proxy status messages', () => {
+    const zhCn = JSON.parse(readFileSync(new URL('../src/locales/zh-cn.json', import.meta.url), 'utf8'));
+    const zhTw = JSON.parse(readFileSync(new URL('../src/locales/zh-tw.json', import.meta.url), 'utf8'));
+
+    for (const message of Object.values(PAGE_PROXY_MESSAGES)) {
+        assert.equal(typeof zhCn[message], 'string', `Missing zh-cn translation for: ${message}`);
+        assert.ok(zhCn[message].trim().length > 0);
+        assert.equal(typeof zhTw[message], 'string', `Missing zh-tw translation for: ${message}`);
+        assert.ok(zhTw[message].trim().length > 0);
+    }
 });

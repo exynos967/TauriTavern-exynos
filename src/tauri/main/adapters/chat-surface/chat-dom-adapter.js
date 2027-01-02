@@ -2,8 +2,13 @@
 
 /** @typedef {{ messageId: number; element: HTMLElement }} DomProjectionEntry */
 
-// Sending and deleting bring these last messages into view; style.css keeps them rendered.
+// Sending and deleting bring these last messages into view, so they stay rendered and their images are not lazy.
 const CHAT_END_MESSAGES = 3;
+
+/** @param {number} messageId @param {number} finalMessageId */
+export function isAtChatEnd(messageId, finalMessageId) {
+    return messageId > finalMessageId - CHAT_END_MESSAGES;
+}
 
 /** @param {HTMLElement} root */
 function directMessages(root) {
@@ -131,13 +136,15 @@ export function createChatDomAdapter({
 
     /** @param {HTMLElement} element @param {number} messageId */
     function setMessageId(element, messageId) {
-        const id = String(messageId);
-        if (element.getAttribute('mesid') !== id) {
-            element.setAttribute('mesid', id);
+        const mesid = String(messageId);
+        // Differs only after an extension renumbered a mounted message.
+        if (element.getAttribute('mesid') === mesid) {
+            return;
         }
+        element.setAttribute('mesid', mesid);
         const display = element.querySelector('.mesIDDisplay');
-        if (display instanceof HTMLElement && display.textContent !== `#${id}`) {
-            display.textContent = `#${id}`;
+        if (display instanceof HTMLElement) {
+            display.textContent = `#${mesid}`;
         }
     }
 
@@ -284,7 +291,7 @@ export function createChatDomAdapter({
         for (const element of directMessages(root)) {
             const messageId = Number(element.getAttribute('mesid'));
             element.classList.toggle('last_mes', messageId === finalMessageId);
-            element.toggleAttribute('data-tt-chat-end', messageId > finalMessageId - CHAT_END_MESSAGES);
+            element.toggleAttribute('data-tt-chat-end', isAtChatEnd(messageId, finalMessageId));
         }
     }
 

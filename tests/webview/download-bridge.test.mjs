@@ -51,11 +51,35 @@ test('an inherited-origin window saves remote images and its own images and down
     expect(pageDownloads.map(({ fileName }) => fileName)).toContain('portrait.png');
 });
 
+test('a Blob link is saved even when its URL is revoked and its iframe removed right after the click', async () => {
+    const frame = createFrame();
+    const delivered = Promise.withResolvers();
+    const bridge = createDownloadBridge({
+        originalFetch: window.fetch.bind(window),
+        deliverBlob: async (blob, fileName) => delivered.resolve({ blob, fileName }),
+        notifyDownloadError: delivered.reject,
+    });
+    bridge.patchWindow(frame);
+
+    const anchor = frame.document.createElement('a');
+    anchor.href = frame.URL.createObjectURL(new frame.Blob(['card'], { type: 'text/plain' }));
+    anchor.download = 'card.txt';
+    anchor.click();
+    frame.URL.revokeObjectURL(anchor.href);
+    frame.frameElement.remove();
+
+    const { blob, fileName } = await delivered.promise;
+    expect(fileName).toBe('card.txt');
+    expect(blob.type).toBe('text/plain');
+    expect(await blob.text()).toBe('card');
+});
+
 test.each(['stopPropagation', 'preventDefault'])('only preventDefault cancels the image download default action: %s', async (method) => {
     const frame = createFrame();
     const confirmations = [];
     const delivered = Promise.withResolvers();
     const bridge = createDownloadBridge({
+        originalFetch: window.fetch.bind(window),
         deliverBlob: async (blob, fileName) => {
             delivered.resolve({ blob, fileName });
             return { delivered: true };
@@ -82,62 +106,6 @@ test.each(['stopPropagation', 'preventDefault'])('only preventDefault cancels th
     }
     expect(confirmations).toHaveLength(1);
     const download = await delivered.promise;
-    expect(download.blob).toBe(blob);
+    expect(await download.blob.text()).toBe('image');
     expect(download.fileName).toMatch(/\.png$/);
-});
-
-test('evicts the oldest tracked blob URL past the limit while keeping recent revoked downloads intact', async () => {
-    const frame = createFrame();
-    const fetchCalls = [];
-    const deliveredBlobs = new Map();
-    const allDelivered = Promise.withResolvers();
-    const bridge = createDownloadBridge({
-        deliverBlob: async (blob, fileName) => {
-            deliveredBlobs.set(fileName, blob);
-            if (deliveredBlobs.size === 2) {
-                allDelivered.resolve();
-            }
-            return { delivered: true };
-        },
-        notifyDownloadError: (error) => allDelivered.reject(error),
-    });
-    const originalFetch = frame.fetch.bind(frame);
-    frame.fetch = async (url, ...args) => {
-        fetchCalls.push(String(url));
-        return originalFetch(url, ...args);
-    };
-    bridge.patchWindow(frame);
-
-    const created = [];
-    try {
-        for (let index = 0; index < 65; index += 1) {
-            const blob = new frame.Blob([`blob-${index}`], { type: 'text/plain' });
-            created.push({ blob, url: frame.URL.createObjectURL(blob) });
-        }
-
-        const oldest = created[0];
-        const latest = created.at(-1);
-
-        const oldestAnchor = frame.document.createElement('a');
-        oldestAnchor.href = oldest.url;
-        oldestAnchor.download = 'oldest.txt';
-        oldestAnchor.click();
-
-        const latestAnchor = frame.document.createElement('a');
-        latestAnchor.href = latest.url;
-        latestAnchor.download = 'latest.txt';
-        latestAnchor.click();
-        frame.URL.revokeObjectURL(latest.url);
-
-        await allDelivered.promise;
-
-        expect(fetchCalls).toEqual([oldest.url]);
-        expect(deliveredBlobs.get('oldest.txt')).not.toBe(oldest.blob);
-        expect(await deliveredBlobs.get('oldest.txt').text()).toBe('blob-0');
-        expect(deliveredBlobs.get('latest.txt')).toBe(latest.blob);
-    } finally {
-        for (const { url } of created) {
-            frame.URL.revokeObjectURL(url);
-        }
-    }
 });

@@ -12,6 +12,7 @@ pub mod host;
 pub mod lan_discovery;
 pub mod llm_ir;
 pub mod observability;
+pub mod page_proxy;
 pub mod prompt_template;
 pub mod provider_metadata;
 pub mod range;

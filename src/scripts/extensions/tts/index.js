@@ -225,7 +225,9 @@ function syncQueueTimer() {
 async function moduleWorker() {
     try {
         if (!extension_settings.tts.enabled) return;
-        await Promise.all([processTtsQueue(), processAudioJobQueue()]);
+        // Not awaited: the wrapper drops updates while busy, and ready audio must play during synthesis.
+        processTtsQueue();
+        processAudioJobQueue();
         updateUiAudioPlayState();
     } finally {
         syncQueueTimer();
@@ -485,17 +487,24 @@ function completeCurrentAudioJob(audioJob) {
 
 /**
  * Accepts an HTTP response containing audio/mpeg data, and puts the data as a Blob() on the queue for playback
+ * @param {object} ttsJob
  * @param {Response} response
  * @param {string} char
- * @returns {Promise<{audioBlob: Blob|string, mimeType: string}>}
+ * @returns {Promise<{audioBlob: Blob|string, mimeType: string}|null>} Null if the TTS job was cancelled
  */
-async function addAudioJob(response, char) {
+async function addAudioJob(ttsJob, response, char) {
+    if (currentTtsJob !== ttsJob) {
+        return null;
+    }
     let audioBlob, mimeType;
     if (typeof response === 'string') {
         audioBlob = response;
         mimeType = '';
     } else {
         audioBlob = await response.blob();
+        if (currentTtsJob !== ttsJob) {
+            return null;
+        }
         if (!audioBlob.type.startsWith('audio/')) {
             throw `TTS received HTTP response with invalid data format. Expecting audio/*, got ${audioBlob.type}`;
         }
@@ -519,8 +528,10 @@ async function processAudioJobQueue() {
         currentAudioJob = audioJob;
         await playAudioData(audioJob);
     } catch (error) {
-        handleTtsProviderError(error);
-        completeCurrentAudioJob(audioJob);
+        if (currentAudioJob === audioJob) {
+            handleTtsProviderError(error);
+            completeCurrentAudioJob(audioJob);
+        }
     }
 }
 
@@ -531,22 +542,35 @@ async function processAudioJobQueue() {
 let ttsJobQueue = [];
 let currentTtsJob; // Null if nothing is currently being processed
 
-function completeTtsJob() {
-    console.info(`Current TTS job for ${currentTtsJob?.name} completed.`);
-    currentTtsJob = null;
-}
+async function tts(ttsJob, text, voiceId, char, voiceMapKey = null) {
+    if (currentTtsJob !== ttsJob) {
+        return;
+    }
 
-async function tts(text, voiceId, char, voiceMapKey = null) {
-    const messageId = currentTtsJob?.id ?? null;
+    const messageId = ttsJob.id ?? null;
 
     await eventSource.emit(event_types.TTS_JOB_STARTED, { messageId, characterName: char, text, voiceId });
+    if (currentTtsJob !== ttsJob) {
+        await eventSource.emit(event_types.TTS_JOB_COMPLETE, { messageId, characterName: char });
+        return;
+    }
 
     async function processResponse(response) {
+        if (currentTtsJob !== ttsJob) {
+            return;
+        }
         // RVC injection
-        if (typeof globalThis.rvcVoiceConversion === 'function' && extension_settings.rvc.enabled)
+        if (typeof globalThis.rvcVoiceConversion === 'function' && extension_settings.rvc.enabled) {
             response = await globalThis.rvcVoiceConversion(response, char, text);
+            if (currentTtsJob !== ttsJob) {
+                return;
+            }
+        }
 
-        const audioResult = await addAudioJob(response, char);
+        const audioResult = await addAudioJob(ttsJob, response, char);
+        if (!audioResult || currentTtsJob !== ttsJob) {
+            return;
+        }
         await eventSource.emit(event_types.TTS_AUDIO_READY, {
             messageId,
             characterName: char,
@@ -558,10 +582,17 @@ async function tts(text, voiceId, char, voiceMapKey = null) {
 
     // voiceMapKey can also include segment qualifiers, e.g. '{char} ("Quotes")'
     let response = await ttsProvider.generateTts(text, voiceId, voiceMapKey);
+    if (currentTtsJob !== ttsJob) {
+        await eventSource.emit(event_types.TTS_JOB_COMPLETE, { messageId, characterName: char });
+        return;
+    }
 
     // If async generator, process every chunk as it comes in
     if (typeof response[Symbol.asyncIterator] === 'function') {
         for await (const chunk of response) {
+            if (currentTtsJob !== ttsJob) {
+                break;
+            }
             await processResponse(chunk);
         }
     } else {
@@ -569,7 +600,6 @@ async function tts(text, voiceId, char, voiceMapKey = null) {
     }
 
     await eventSource.emit(event_types.TTS_JOB_COMPLETE, { messageId, characterName: char });
-    completeTtsJob();
 }
 
 function parseMessageSegments(text) {
@@ -642,14 +672,15 @@ async function processTtsQueue() {
     }
 
     console.debug('New message found, running TTS');
-    currentTtsJob = ttsJobQueue.shift();
+    const ttsJob = ttsJobQueue.shift();
+    currentTtsJob = ttsJob;
 
     try {
         // Handle segmented jobs that already have processed text
-        if (currentTtsJob.segmentType && currentTtsJob.segmentText) {
-            const char = currentTtsJob.name;
-            const segmentText = currentTtsJob.segmentText;
-            const segmentType = currentTtsJob.segmentType;
+        if (ttsJob.segmentType && ttsJob.segmentText) {
+            const char = ttsJob.name;
+            const segmentText = ttsJob.segmentText;
+            const segmentType = ttsJob.segmentType;
 
             console.log(`TTS (${segmentType}): ${segmentText}`);
 
@@ -675,11 +706,10 @@ async function processTtsQueue() {
 
             if (voiceMapEntry === DISABLED_VOICE_MARKER) {
                 const storageKey = `tts_disabled_warned_${char}`;
-                if (!accountStorage.getItem(storageKey) || currentTtsJob.manual) {
+                if (!accountStorage.getItem(storageKey) || ttsJob.manual) {
                     accountStorage.setItem(storageKey, 'true');
                     toastr.info(`TTS voice for ${char} is disabled.`);
                 }
-                currentTtsJob = null;
                 setTimeout(() => wrapper.update(), 0);
                 return;
             }
@@ -689,6 +719,9 @@ async function processTtsQueue() {
             }
 
             const voice = await ttsProvider.getVoice(voiceMapEntry);
+            if (currentTtsJob !== ttsJob) {
+                return;
+            }
             const voiceId = voice.voice_id;
             if (voiceId == null) {
                 toastr.error(`Specified voice for ${char} was not found. Check the TTS extension settings.`);
@@ -696,12 +729,12 @@ async function processTtsQueue() {
             }
 
             // Pass the full voiceMapKey (e.g., "User ("Quotes")") as well with character name
-            await tts(segmentText, voiceId, char, voiceMapKey);
+            await tts(ttsJob, segmentText, voiceId, char, voiceMapKey);
             return;
         }
 
         // Process unsegmented job (first time processing)
-        let text = extension_settings.tts.narrate_translated_only ? (currentTtsJob?.extra?.display_text || currentTtsJob.mes) : currentTtsJob.mes;
+        let text = extension_settings.tts.narrate_translated_only ? (ttsJob.extra?.display_text || ttsJob.mes) : ttsJob.mes;
 
         // Substitute macros
         text = substituteParams(text);
@@ -742,13 +775,16 @@ async function processTtsQueue() {
 
         if (typeof ttsProvider?.processText === 'function') {
             text = await ttsProvider.processText(text);
+            if (currentTtsJob !== ttsJob) {
+                return;
+            }
         }
 
         // Collapse newlines and spaces into single space
         text = text.replace(/\s+/g, ' ').trim();
 
         console.log(`TTS: ${text}`);
-        const char = currentTtsJob.name;
+        const char = ttsJob.name;
 
         // Remove character name from start of the line if power user setting is disabled
         if (char && !power_user.allow_name2_display) {
@@ -758,7 +794,6 @@ async function processTtsQueue() {
 
         if (!text) {
             console.warn('Got empty text in TTS queue job.');
-            completeTtsJob();
             return;
         }
 
@@ -767,7 +802,10 @@ async function processTtsQueue() {
 
         if (segments.length === 0) {
             console.warn('No valid segments found in text.');
-            completeTtsJob();
+            return;
+        }
+
+        if (currentTtsJob !== ttsJob) {
             return;
         }
 
@@ -777,21 +815,23 @@ async function processTtsQueue() {
                 name: char,
                 segmentType: segments[i].type,
                 segmentText: segments[i].text,
-                is_user: currentTtsJob.is_user,
-                mes: currentTtsJob.mes,
-                extra: currentTtsJob.extra,
-                id: currentTtsJob.id,
-                manual: currentTtsJob.manual,
+                is_user: ttsJob.is_user,
+                mes: ttsJob.mes,
+                extra: ttsJob.extra,
+                id: ttsJob.id,
+                manual: ttsJob.manual,
             };
             ttsJobQueue.unshift(segmentJob);
         }
-
-        // Clear current job so the segmented jobs can be processed
-        currentTtsJob = null;
-
     } catch (error) {
-        handleTtsProviderError(error);
-        currentTtsJob = null;
+        if (currentTtsJob === ttsJob) {
+            handleTtsProviderError(error);
+        }
+    } finally {
+        if (currentTtsJob === ttsJob) {
+            currentTtsJob = null;
+        }
+        syncQueueTimer();
     }
 }
 

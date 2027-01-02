@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::infrastructure::paths::RuntimePaths;
@@ -67,6 +68,9 @@ pub struct AppState {
     pub(crate) services: AppServices,
     pub(crate) lifecycle: AppLifecycle,
     pub(crate) ios_policy: IosPolicyActivationReport,
+    /// Serializes request-proxy persistence, HTTP pool switch, and page WebView proxy application
+    /// so concurrent updates never apply out of order.
+    pub(crate) request_proxy_apply_lock: Mutex<()>,
 }
 
 pub(crate) struct AppLifecycle {
@@ -216,6 +220,7 @@ impl AppState {
             services,
             lifecycle: AppLifecycle::new(),
             ios_policy: startup_profile.ios_policy,
+            request_proxy_apply_lock: Mutex::new(()),
         })
     }
 }

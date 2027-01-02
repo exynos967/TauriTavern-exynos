@@ -6,6 +6,8 @@ use serde::{Deserialize, de::value::StrDeserializer};
 use crate::infrastructure::ios_policy_cache::resolve_effective_raw_policy_sync;
 use crate::platform::identity::HOST_IDENTITY;
 use tt_adapter_storage_core::load_tauritavern_settings_for_data_root_with_progress;
+#[cfg(any(test, target_os = "windows"))]
+use tt_adapter_storage_core::read_request_proxy_readonly;
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_contracts::host::HostPlatform;
 use tt_domain::errors::DomainError;
@@ -13,7 +15,7 @@ use tt_domain::ios_policy::{
     IosPolicyActivationReport, IosPolicyProfile, IosPolicyScope, ios_policy_seed,
     resolve_ios_policy_activation_report,
 };
-use tt_domain::models::settings::TauriTavernSettings;
+use tt_domain::models::settings::{RequestProxySettings, TauriTavernSettings};
 
 #[derive(Debug, Clone)]
 pub(crate) struct StartupProfile {
@@ -27,11 +29,22 @@ impl StartupProfile {
         Self::load_with_progress(data_root, &|_| {}).map(|(profile, _)| profile)
     }
 
+    /// Lightweight read-only proxy lookup used before creating the main window on Windows.
+    /// Never runs SQLite migrations, `VACUUM`, interrupted-import recovery, or creates `library.db`.
+    #[cfg(any(test, target_os = "windows"))]
+    pub(crate) fn load_request_proxy_for_window(
+        data_root: &Path,
+    ) -> Result<RequestProxySettings, DomainError> {
+        let mut request_proxy = read_request_proxy_readonly(data_root)?;
+        strip_invalid_request_proxy_bypass(&mut request_proxy);
+        Ok(request_proxy)
+    }
+
     pub(crate) fn load_with_progress(
         data_root: &Path,
         on_stage: &dyn Fn(&str),
     ) -> Result<(Self, Option<Arc<SqliteLibrary>>), DomainError> {
-        let (tauritavern_settings, library) =
+        let (mut tauritavern_settings, library) =
             load_tauritavern_settings_for_data_root_with_progress(
                 data_root,
                 &initial_tauritavern_settings(),
@@ -41,6 +54,7 @@ impl StartupProfile {
             .chat_backups
             .validate()
             .map_err(|error| DomainError::InvalidData(error.message()))?;
+        strip_invalid_request_proxy_bypass(&mut tauritavern_settings.request_proxy);
         let scope = if HOST_IDENTITY.platform == HostPlatform::Ios {
             IosPolicyScope::Ios
         } else {
@@ -64,6 +78,17 @@ impl StartupProfile {
             },
             library,
         ))
+    }
+}
+
+/// Earlier versions saved invalid bypass entries, which must not block every request.
+fn strip_invalid_request_proxy_bypass(request_proxy: &mut RequestProxySettings) {
+    let invalid_bypass = request_proxy.take_invalid_bypass();
+    if !invalid_bypass.is_empty() {
+        tracing::warn!(
+            ?invalid_bypass,
+            "Ignoring invalid request proxy bypass entries"
+        );
     }
 }
 
@@ -164,6 +189,31 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn load_leaves_out_invalid_bypass_entries() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let default_user = temp.path().join("default-user");
+        fs::create_dir_all(&default_user).expect("create default user dir");
+        fs::write(
+            default_user.join("tauritavern-settings.json"),
+            r#"{
+                "request_proxy":{
+                    "enabled":true,
+                    "url":"http://127.0.0.1:7890",
+                    "bypass":["192.168.*","localhost, <local>"]
+                }
+            }"#,
+        )
+        .expect("write settings");
+
+        let profile = StartupProfile::load(temp.path()).expect("load startup profile");
+
+        assert_eq!(
+            profile.tauritavern_settings.request_proxy.bypass,
+            ["localhost"]
+        );
+    }
+
     #[cfg(not(target_os = "ios"))]
     #[test]
     fn load_ignores_invalid_ios_policy_off_ios() {
@@ -179,5 +229,81 @@ mod tests {
         let profile = StartupProfile::load(temp.path()).expect("load startup profile");
 
         assert_eq!(profile.ios_policy.scope, IosPolicyScope::Ignored);
+    }
+
+    #[test]
+    fn load_request_proxy_for_window_reads_without_migrating_or_creating_db() {
+        let empty = tempfile::tempdir().expect("create empty temp dir");
+        let empty_proxy = StartupProfile::load_request_proxy_for_window(empty.path())
+            .expect("load proxy on empty data root");
+        assert!(!empty_proxy.enabled);
+        assert!(
+            !empty.path().join("_tauritavern/library.db").exists(),
+            "empty directory lookup must not create library.db"
+        );
+
+        let temp = tempfile::tempdir().expect("create seeded temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("create seed library");
+        library
+            .with_write(|conn| {
+                let raw = serde_json::json!({
+                    "request_proxy": {
+                        "enabled": true,
+                        "url": "http://127.0.0.1:7890",
+                        "bypass": ["192.168.*", "localhost, <local>"]
+                    }
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms) VALUES ('tauritavern', ?1, 0)",
+                    [raw],
+                )
+                .map_err(|error| {
+                    tt_adapter_storage_core::sqlite::map_sqlite_error("seed native_settings", error)
+                })?;
+                conn.pragma_update(None, "user_version", 5i64)
+                    .map_err(|error| {
+                        tt_adapter_storage_core::sqlite::map_sqlite_error(
+                            "downgrade test schema",
+                            error,
+                        )
+                    })
+            })
+            .expect("seed old schema database");
+        library.close_all_connections().expect("close seed library");
+        drop(library);
+
+        let db_path = temp.path().join("_tauritavern/library.db");
+        let before_bytes = fs::read(&db_path).expect("read db before");
+
+        let proxy = StartupProfile::load_request_proxy_for_window(temp.path())
+            .expect("load request proxy for window");
+        assert!(proxy.enabled);
+        assert_eq!(proxy.url, "http://127.0.0.1:7890");
+        assert_eq!(
+            proxy.bypass,
+            ["localhost"],
+            "invalid bypass entries must be filtered identically to full startup"
+        );
+
+        let after_bytes = fs::read(&db_path).expect("read db after");
+        assert_eq!(
+            before_bytes, after_bytes,
+            "window pre-read must not modify library.db"
+        );
+
+        let conn = tt_adapter_storage_core::sqlite::rusqlite::Connection::open_with_flags(
+            &db_path,
+            tt_adapter_storage_core::sqlite::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | tt_adapter_storage_core::sqlite::rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("reopen read-only");
+        let user_version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("read user_version");
+        assert_eq!(
+            user_version, 5,
+            "window pre-read must not migrate SQLite user_version"
+        );
     }
 }

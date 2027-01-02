@@ -115,7 +115,7 @@ async fn initialize_app_state(
     .await
     .map_err(|error| format!("Startup settings task failed: {error}"))?
     .map_err(|error| format!("Failed to load startup settings: {error}"))?;
-    host::apply_startup_profile(app_handle, &startup_profile);
+    host::apply_startup_profile(app_handle, &startup_profile).await;
 
     let state = AppState::new(environment, runtime_paths, startup_profile, sqlite_library)
         .await

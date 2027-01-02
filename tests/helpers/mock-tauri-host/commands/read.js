@@ -58,6 +58,7 @@ export function createReadCommands(backend, resources, worldInfoState = null) {
             response.tauritavern_settings_revision = settingsRevision(response.settings);
             return new TextEncoder().encode(JSON.stringify(response));
         },
+        get_world_names: () => json('/api/settings/get').world_names,
         get_personas: () => personaRecords(JSON.parse(json('/api/settings/get').settings)),
         secret_handle: ({ request }) => {
             if (request?.action === 'read_state') return json('/api/secrets/read');

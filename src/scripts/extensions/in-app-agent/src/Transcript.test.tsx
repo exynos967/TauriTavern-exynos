@@ -1,5 +1,5 @@
 import '../style.css';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { expect, rs, test } from '@rstest/core';
 import { modelBindingFromTarget } from '../../../tauritavern/agent/model-target-llm-connection.js';
 import { Transcript } from './Transcript';
@@ -70,7 +70,7 @@ test('stale resize scroll anchor does not pull a scrolled reader back on a later
     container.className = 'ttia-root ttia-history-area';
     container.style.height = '240px';
     document.body.append(container);
-    const ui = () => <Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} modelReady visible />;
+    const ui = () => <Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} composer={{ current: null }} modelReady visible />;
     const view = render(ui(), { container });
     const root = screen.getByRole('region', { name: 'Conversation' });
 
@@ -136,7 +136,7 @@ test('dimming of runs after an edited message persists when the edited run scrol
     container.className = 'ttia-root ttia-history-area';
     container.style.height = '240px';
     document.body.append(container);
-    const ui = () => <Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} modelReady visible />;
+    const ui = () => <Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} composer={{ current: null }} modelReady visible />;
     const view = render(ui(), { container });
     const root = screen.getByRole('region', { name: 'Conversation' });
 
@@ -196,12 +196,12 @@ function deferred<T>() {
     return { promise, resolve };
 }
 
-function renderVirtualizedTranscript(h: ReturnType<typeof createHarness>) {
+function renderVirtualizedTranscript(h: ReturnType<typeof createHarness>, composer: HTMLTextAreaElement | null = null) {
     const container = document.createElement('div');
     container.className = 'ttia-root ttia-history-area';
     container.style.height = '240px';
     document.body.append(container);
-    const ui = () => <Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} modelReady visible />;
+    const ui = () => <Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} composer={{ current: composer }} modelReady visible />;
     const view = render(ui(), { container });
     const root = screen.getByRole('region', { name: 'Conversation' });
     return { container, root, rerender: () => view.rerender(ui()), unmount: () => view.unmount() };
@@ -318,5 +318,58 @@ test('small incremental scrolling across virtualized runs preserves anchor, flex
     } finally {
         view.unmount();
         view.container.remove();
+    }
+});
+
+test('sending a message while scrolled above a virtualized transcript pins to bottom and runs sendFlight cleanly', async () => {
+    const h = createHarness();
+    const list: TauriTavernAgentSessionMessage[] = [];
+    for (let r = 0; r < 30; r += 1) {
+        list.push(
+            { seq: r * 2 + 1, runId: `run-${r}`, createdAt: '', message: { role: 'user', providerMetadata: null, parts: [{ type: 'text', text: `Prompt ${r}` }] } },
+            { seq: r * 2 + 2, runId: `run-${r}`, createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: `Answer ${r}\n\n${'Line detail '.repeat(12)}` }] } },
+        );
+    }
+    h.publish({ messages: list, nextBeforeSeq: null, startingSessionId: 'session', draft: '' });
+    const composer = document.body.appendChild(document.createElement('textarea'));
+    const view = renderVirtualizedTranscript(h, composer);
+    const { root } = view;
+
+    try {
+        await act(async () => { await nextFrame(); await nextFrame(); });
+
+        // Scroll to the top so run-29 (and future run-30) is outside the mounted window.
+        await act(async () => {
+            root.scrollTop = 0;
+            fireEvent.scroll(root);
+            await nextFrame();
+            await nextFrame();
+        });
+        expect(view.container.querySelector('.ttia-run[data-run-id="run-29"]')).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Back to latest' })).not.toBeNull();
+
+        // Send a new message while scrolled away from the virtualized tail.
+        h.publish({
+            messages: [
+                ...list,
+                { seq: 61, runId: 'run-30', createdAt: '', message: { role: 'user', providerMetadata: null, parts: [{ type: 'text', text: 'Fresh question' }] } },
+            ],
+            startingSessionId: 'session',
+            draft: '',
+        });
+        view.rerender();
+
+        const bubble = view.container.querySelector<HTMLElement>('[data-message-seq="61"] > .ttia-user-text');
+        expect(bubble).not.toBeNull();
+        expect(view.container.querySelector('.ttia-flight')?.textContent).toBe('Fresh question');
+        expect(getComputedStyle(bubble!).visibility).toBe('hidden');
+        await waitFor(() => expect(view.container.querySelector('.ttia-flight')).toBeNull());
+        expect(getComputedStyle(bubble!).visibility).toBe('visible');
+        expect(root.scrollHeight - root.clientHeight - root.scrollTop).toBeLessThan(2);
+        expect(screen.queryByRole('button', { name: 'Back to latest' })).toBeNull();
+    } finally {
+        view.unmount();
+        view.container.remove();
+        composer.remove();
     }
 });

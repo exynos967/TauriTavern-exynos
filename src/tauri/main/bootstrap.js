@@ -177,9 +177,11 @@ export function bootstrapTauriMain() {
             });
         window.__TAURITAVERN_PERF_READY__ = perfReadyPromise;
     }
+    const originalFetch = window.fetch.bind(window);
     const downloadBridge = createDownloadBridge({
         deliverBlob,
         deliverRemoteFile,
+        originalFetch,
         notifyDownloadResult: showExportSuccessToast,
         notifyDownloadError: showExportFailureToast,
         // Android WebView has no image context menu, so the bridge supplies that default action.

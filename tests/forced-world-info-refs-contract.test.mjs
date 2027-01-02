@@ -42,6 +42,9 @@ const worldInfoHook = registerHooks({
                     export function invoke(...args) {
                         return globalThis.__ttForcedWiTestBridge.invoke(...args);
                     }
+                    export async function getWorldNames() {
+                        return [];
+                    }
                 `,
             };
         }

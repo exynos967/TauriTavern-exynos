@@ -8,7 +8,10 @@ import {
     loadTauriTavernSettingsViewModel,
 } from './settings-view-model.js';
 import { buildTauriTavernSettingsUpdate } from './settings-patch.js';
-import { applyTauriTavernSettingsUpdateEffects } from './settings-effects.js';
+import {
+    applyTauriTavernSettingsUpdateEffects,
+    commitRequestProxyUpdate,
+} from './settings-effects.js';
 import { callTauriTavernPanelPopup, createTauriTavernPanelPopup, ensureStylesheet } from '../panel-popup.js';
 import { setOledBackgroundEnabled } from '../oled-background.js';
 import { buildThumbnailUrl } from '../../../../tauri/main/context/asset-path-helpers.js';
@@ -376,16 +379,16 @@ async function setKeysExposure(allowed) {
     }
 }
 
-async function setRequestProxy(settings) {
-    try {
-        await invoke('set_request_proxy', { settings, locale: getCurrentLocale() });
-        return true;
-    } catch (error) {
-        if (isCommandCancelled(error)) {
-            return false;
-        }
-        throw error;
-    }
+async function setRequestProxy(stored, settings) {
+    return commitRequestProxyUpdate(stored, settings, {
+        invokeSetRequestProxy: (nextSettings) => invoke('set_request_proxy', {
+            settings: nextSettings,
+            locale: getCurrentLocale(),
+        }),
+        notifier: toastr,
+        tr: translate,
+        isCancelled: isCommandCancelled,
+    });
 }
 
 function createSettingsActions(backgroundOptions) {
@@ -479,10 +482,11 @@ export async function openTauriTavernSettingsPopup() {
                     }
 
                     if (update.requestProxy) {
-                        if (!await setRequestProxy(update.requestProxy)) {
+                        const requestProxyResult = await setRequestProxy(stored, update.requestProxy);
+                        if (!requestProxyResult.saved) {
                             return false;
                         }
-                        stored = { ...stored, requestProxy: update.requestProxy };
+                        stored = requestProxyResult.stored;
                     }
 
                     if (update.hasChanges) {

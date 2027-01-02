@@ -96,6 +96,7 @@ export {};
  *   | 'get_sillytavern_settings'
  *   | 'get_tauritavern_settings'
  *   | 'get_world_info'
+ *   | 'get_world_names'
  *   | 'open_world_info_json'
  *   | 'list_world_info'
  *   | 'import_character'

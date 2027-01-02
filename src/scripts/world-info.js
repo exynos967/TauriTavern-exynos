@@ -24,7 +24,7 @@ import {
 
 import { isInlineDrawerOpen, subscribeDrawerState } from './drawers.js';
 
-import { invoke } from '../tauri-bridge.js';
+import { getWorldNames, invoke } from '../tauri-bridge.js';
 import { eventSource, event_types } from './events.js';
 import { saveSettings, substituteParams, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, saveMetadata, getCurrentChatId, create_save, createOrEditCharacter, name1, getOneCharacter, select_selected_character } from '../script.js';
 import { extension_prompt_roles } from './extension-prompts.js';
@@ -54,7 +54,6 @@ import { getMountedCodeMirrorEditor, mountCodeMirrorEditor } from './tauri/codem
 import { advanceActiveChatRevision } from './chat-payload-transport.js';
 import { createWorldInfoVirtualList } from './tauri/world-info/virtual-entry-list.js';
 import { importWorldInfoFile, normalizeWorldInfoName } from './tauri/ipc/world-info-import-ipc.js';
-import { getSillyTavernSettingsSnapshot } from './tauri/ipc/settings-ipc.js';
 import { mergeCharacterAttributes } from './tauri/ipc/character-ipc.js';
 import { extractErrorText } from './util/command-error-utils.js';
 import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
@@ -1169,19 +1168,7 @@ function syncWorldInfoSettingsDom() {
     $('#world_info_max_recursion_steps').val(world_info_max_recursion_steps);
     $('#world_info_max_recursion_steps_counter').val(world_info_max_recursion_steps);
 
-    const names = Array.isArray(world_names) ? world_names : [];
-    const editorSelected = String($('#world_editor_select').find(':selected').text());
-    $('#world_info').find('option[value!=""]').remove();
-    $('#world_editor_select').find('option[value!=""]').remove();
-
-    names.forEach((item, i) => {
-        const globalListOption = new Option(item, i.toString());
-        globalListOption.selected = selected_world_info.includes(item);
-        const editorListOption = new Option(item, i.toString());
-        editorListOption.selected = editorSelected === item;
-        $('#world_info').append(globalListOption);
-        $('#world_editor_select').append(editorListOption);
-    });
+    renderWorldInfoListOptions();
 
     $('#world_info_sort_order').val(accountStorage.getItem(SORT_ORDER_KEY) || '0');
     $('#world_info').trigger('change.select2');
@@ -1291,9 +1278,19 @@ export async function refreshWorldInfoAfterExternalWrite(name, { created = false
     discardWorldInfoDocument(name);
     const data = await loadWorldInfo(name);
     await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
-    if (created) await updateWorldInfoList();
+    let listRefreshError = null;
+    if (created) {
+        try {
+            await updateWorldInfoList();
+        } catch (error) {
+            listRefreshError = error;
+        }
+    }
     syncWorldInfoConflictBanner(name);
     reloadEditor(name);
+    if (listRefreshError) {
+        throw listRefreshError;
+    }
 }
 
 const WORLD_INFO_CONFLICT_BANNER_ID = 'world_info_conflict_banner';
@@ -1376,9 +1373,17 @@ function syncWorldInfoConflictBanner(bookName = worldEditorActiveRequest?.name) 
 export async function reloadWorldInfoAfterConflict(name) {
     const data = await reloadWorldInfoFromDisk(name);
     await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
-    await updateWorldInfoList();
+    let listRefreshError = null;
+    try {
+        await updateWorldInfoList();
+    } catch (error) {
+        listRefreshError = error;
+    }
     syncWorldInfoConflictBanner(name);
     reloadEditor(name);
+    if (listRefreshError) {
+        throw listRefreshError;
+    }
     toastr?.info?.(t`Reloaded latest version of "${name}".`, t`World Info`);
     return data;
 }
@@ -2558,29 +2563,29 @@ async function renderWorldInfoEditor(name, { pageNumber, entry }) {
     }
 }
 
-export async function updateWorldInfoList() {
-    let data;
-    try {
-        data = await getSillyTavernSettingsSnapshot();
-    } catch {
+function renderWorldInfoListOptions() {
+    if (!isDrawerHydrated('WorldInfo')) {
         return;
     }
 
-    world_names = data.world_names?.length ? data.world_names : [];
-    if (isDrawerHydrated('WorldInfo')) {
-        const editorSelected = String($('#world_editor_select').find(':selected').text());
-        $('#world_info').find('option[value!=""]').remove();
-        $('#world_editor_select').find('option[value!=""]').remove();
+    const names = Array.isArray(world_names) ? world_names : [];
+    const editorSelected = String($('#world_editor_select').find(':selected').text());
+    $('#world_info').find('option[value!=""]').remove();
+    $('#world_editor_select').find('option[value!=""]').remove();
 
-        world_names.forEach((item, i) => {
-            const globalListOption = new Option(item, i.toString());
-            globalListOption.selected = selected_world_info.includes(item);
-            const editorListOption = new Option(item, i.toString());
-            editorListOption.selected = editorSelected === item;
-            $('#world_info').append(globalListOption);
-            $('#world_editor_select').append(editorListOption);
-        });
-    }
+    names.forEach((item, i) => {
+        const globalListOption = new Option(item, i.toString());
+        globalListOption.selected = selected_world_info.includes(item);
+        const editorListOption = new Option(item, i.toString());
+        editorListOption.selected = editorSelected === item;
+        $('#world_info').append(globalListOption);
+        $('#world_editor_select').append(editorListOption);
+    });
+}
+
+export async function updateWorldInfoList() {
+    world_names = await getWorldNames();
+    renderWorldInfoListOptions();
 }
 
 async function hideWorldEditor() {
@@ -2818,25 +2823,11 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
             return;
         }
 
-        // Selected world_info automatically refreshes; abort charLore cleanup if deletion failed (e.g. 409 conflict).
-        const deleted = await deleteWorldInfo(name);
-        if (!deleted) {
-            return;
-        }
-
-        if (world_info.charLore) {
-            world_info.charLore.forEach((charLore, index) => {
-                if (charLore.extraBooks?.includes(name)) {
-                    const tempCharLore = charLore.extraBooks.filter((e) => e !== name);
-                    if (tempCharLore.length === 0) {
-                        world_info.charLore.splice(index, 1);
-                    } else {
-                        charLore.extraBooks = tempCharLore;
-                    }
-                }
-            });
-
-            saveSettingsDebounced();
+        try {
+            await deleteWorldInfo(name);
+        } catch (error) {
+            console.error(error);
+            toastr?.warning?.(error?.message || t`World Info deleted, but the list could not be refreshed.`, t`World Info`);
         }
     });
 
@@ -4639,15 +4630,37 @@ async function renameWorldInfo(name, data) {
 
     await saveWorldInfo(newName, data, true);
     await updateWorldInfoLinks(oldName, newName);
-    const deleted = await deleteWorldInfo(oldName, { saveLinkedCharacter: false });
+    let deleted = false;
+    let listRefreshError = null;
+    try {
+        deleted = await deleteWorldInfo(oldName, { saveLinkedCharacter: false });
+    } catch (error) {
+        if (!world_names.includes(oldName)) {
+            deleted = true;
+            listRefreshError = error;
+        } else {
+            throw error;
+        }
+    }
     if (!deleted) {
         throw new Error(`Failed to delete old world info "${oldName}" after rename.`);
     }
 
     if (entryPreviouslySelected !== -1) {
-        const wiElement = getWIElement(newName);
-        wiElement.prop('selected', true);
-        $('#world_info').trigger('change');
+        if (listRefreshError) {
+            if (!selected_world_info.includes(newName)) {
+                selected_world_info.push(newName);
+                saveSettingsDebounced();
+            }
+        } else {
+            const wiElement = getWIElement(newName);
+            wiElement.prop('selected', true);
+            $('#world_info').trigger('change');
+        }
+    }
+
+    if (listRefreshError) {
+        throw listRefreshError;
     }
 
     const selectedIndex = world_names.indexOf(newName);
@@ -4799,14 +4812,28 @@ export async function deleteWorldInfo(worldInfoName, { saveLinkedCharacter = tru
         return false;
     }
 
+    let shouldSaveSettings = false;
     const existingWorldIndex = selected_world_info.findIndex((e) => e === worldInfoName);
     if (existingWorldIndex !== -1) {
         selected_world_info.splice(existingWorldIndex, 1);
-        saveSettingsDebounced();
+        shouldSaveSettings = true;
     }
 
-    await updateWorldInfoList();
-    $('#world_editor_select').trigger('change');
+    if (Array.isArray(world_info.charLore)) {
+        for (let index = world_info.charLore.length - 1; index >= 0; index--) {
+            const charLore = world_info.charLore[index];
+            if (!charLore?.extraBooks?.includes(worldInfoName)) {
+                continue;
+            }
+            const remainingExtraBooks = charLore.extraBooks.filter((e) => e !== worldInfoName);
+            if (remainingExtraBooks.length === 0) {
+                world_info.charLore.splice(index, 1);
+            } else {
+                charLore.extraBooks = remainingExtraBooks;
+            }
+            shouldSaveSettings = true;
+        }
+    }
 
     if ($('#character_world').val() === worldInfoName) {
         $('#character_world').val('').trigger('change');
@@ -4818,12 +4845,30 @@ export async function deleteWorldInfo(worldInfoName, { saveLinkedCharacter = tru
 
     if (power_user.persona_description_lorebook === worldInfoName) {
         power_user.persona_description_lorebook = '';
-        if (power_user.personas[user_avatar]) {
+        if (power_user.personas?.[user_avatar]) {
             const object = getOrCreatePersonaDescriptor();
             object.lorebook = '';
         }
         $('#persona_lore_button').toggleClass('world_set', false);
+        shouldSaveSettings = true;
+    }
+
+    if (shouldSaveSettings) {
         saveSettingsDebounced();
+    }
+
+    let listRefreshError = null;
+    try {
+        await updateWorldInfoList();
+    } catch (error) {
+        listRefreshError = error;
+        world_names = world_names.filter((item) => item !== worldInfoName);
+        renderWorldInfoListOptions();
+    }
+    $('#world_editor_select').trigger('change');
+
+    if (listRefreshError) {
+        throw listRefreshError;
     }
 
     return true;

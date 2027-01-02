@@ -1,8 +1,9 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { AssistantSnapshot } from './controller';
 import type { AssistantActions, AssistantController } from './host';
 import { CopyButton, Disclosure, ErrorNotice, Icon, Markdown, formatDuration, useNow } from './components';
 import { tr } from './i18n';
+import { sendFlight, slide } from './motion';
 import {
     VIRTUALIZE_RUN_THRESHOLD, capturePagingAnchor, captureVisibleRunAnchor, computeRunWindow, measureTranscriptLayout,
     mergeMeasuredRunHeights, nextViewportOnScroll, restoreVisibleRunAnchor, syncViewportLayout,
@@ -12,7 +13,7 @@ import {
     ToolCall, ToolResult, messageKey, pairToolResults, responseKey, toolDescription, toolName,
     type Call, type Part, type Result,
 } from './ToolViews';
-import { UserMessage } from './UserMessage';
+import { UserMessage, type MessageBoxes } from './UserMessage';
 
 export { responseKey, toolDescription, toolName };
 
@@ -154,9 +155,9 @@ const AssistantMessage = memo(function AssistantMessage({ parts, hideReasoning =
 });
 
 // Only the current run receives `current`; any other run renders again only when its records or expansion change.
-const RunView = memo(function RunView({ run, current, expanded, onToggle, editing, dimmed, onEdit, initialSeq, sessionId, modelReady, controller, actions }: {
+const RunView = memo(function RunView({ run, current, expanded, onToggle, editing, dimmed, onEdit, previousBoxes, initialSeq, sessionId, modelReady, controller, actions }: {
     run: RunRecords; current: CurrentRun | undefined; expanded: boolean; onToggle: (runId: string, expanded: boolean) => void;
-    editing: boolean; dimmed: boolean; onEdit: (runId: string | null) => void; initialSeq: number;
+    editing: boolean; dimmed: boolean; onEdit: (runId: string | null) => void; previousBoxes: RefObject<MessageBoxes>; initialSeq: number;
     sessionId: string; modelReady: boolean; controller: AssistantController; actions: AssistantActions;
 }) {
     const active = Boolean(current?.active);
@@ -175,7 +176,7 @@ const RunView = memo(function RunView({ run, current, expanded, onToggle, editin
             </div>;
         }
         if (message.role === 'user') return <UserMessage key={entry.seq} entry={entry} isNew={entry.seq > initialSeq} modelReady={modelReady}
-            controller={controller} actions={actions} editing={editing} onEditingChange={editing => onEdit(editing ? run.runId : null)} />;
+            controller={controller} actions={actions} previousBoxes={previousBoxes} editing={editing} onEditingChange={editing => onEdit(editing ? run.runId : null)} />;
         if (message.role === 'tool') {
             const orphaned = message.parts.filter(part => part.type === 'toolResult' && !run.paired.has(part.result));
             return orphaned.length ? <div key={entry.seq} data-message-seq={entry.seq}>{orphaned.map((part, index) => part.type === 'toolResult'
@@ -211,10 +212,12 @@ const RunView = memo(function RunView({ run, current, expanded, onToggle, editin
     </div>;
 });
 
-export function Transcript({ snapshot, modelReady, controller, actions, visible }: {
-    snapshot: AssistantSnapshot; modelReady: boolean; controller: AssistantController; actions: AssistantActions; visible: boolean;
+export function Transcript({ snapshot, modelReady, controller, actions, composer, visible }: {
+    snapshot: AssistantSnapshot; modelReady: boolean; controller: AssistantController; actions: AssistantActions;
+    composer: RefObject<HTMLTextAreaElement | null>; visible: boolean;
 }) {
     const scroller = useRef<HTMLDivElement>(null);
+    const list = useRef<HTMLDivElement>(null);
     const following = useRef(true);
     const [away, setAway] = useState(false);
     const [loadingOlder, setLoadingOlder] = useState(false);
@@ -227,6 +230,8 @@ export function Transcript({ snapshot, modelReady, controller, actions, visible 
     const expectedAdjustedScrollTop = useRef<number | null>(null);
     const [expandOverride, setExpandOverride] = useState<ReadonlyMap<string, boolean>>(new Map());
     const [editingRunId, setEditingRunId] = useState<string | null>(null);
+    const previousBoxes = useRef<MessageBoxes>(new Map());
+    const pendingFlight = useRef<{ seq: number; wasFollowing: boolean } | null>(null);
     const [runHeights, setRunHeights] = useState<ReadonlyMap<string, number>>(() => new Map());
     const [viewport, setViewport] = useState<TranscriptViewport>({ scrollTop: 0, viewportHeight: 600, gapPx: 0, leadingOffsetPx: 0, pinnedToBottom: true, anchorRunId: null });
     const layoutRef = useRef({ viewport, runHeights });
@@ -234,6 +239,8 @@ export function Transcript({ snapshot, modelReady, controller, actions, visible 
     const derive = useMemo(() => createRunDerivation(), []);
     const held = useMemo(() => derive(snapshot.messages), [derive, snapshot.messages]);
     const { sessionId } = snapshot;
+    // A send whose receipt was lost shows its message, but its text stays in the composer.
+    const sending = snapshot.startingSessionId === sessionId && snapshot.draft === '';
     const current = useMemo(
         () => currentRun(snapshot.run, snapshot.responses, snapshot.events),
         [snapshot.run, snapshot.responses, snapshot.events],
@@ -253,9 +260,8 @@ export function Transcript({ snapshot, modelReady, controller, actions, visible 
     const visibleRuns = useMemo(() => runs.slice(windowSlice.start, windowSlice.end), [runs, windowSlice.start, windowSlice.end]);
     useEffect(() => {
         const root = scroller.current;
-        if (!root || !visible) return;
-        const content = root.firstElementChild;
-        if (!content) return;
+        const content = list.current;
+        if (!root || !content || !visible) return;
         let frame = 0, lastContentHeight = -1, lastRootHeight = -1;
         const observer = new ResizeObserver((entries) => {
             let sizeChanged = false;
@@ -289,11 +295,37 @@ export function Transcript({ snapshot, modelReady, controller, actions, visible 
         if (!root || !visible) return;
         // A sent message opens the last Run; an edited one takes over an earlier seq.
         const runId = snapshot.messages.at(-1)?.runId;
-        if (runId !== lastRunId.current && snapshot.messages.some(entry => entry.runId === runId && !entry.compaction && entry.message.role === 'user')) {
+        const sent = runId === lastRunId.current ? undefined
+            : snapshot.messages.find(entry => entry.runId === runId && !entry.compaction && entry.message.role === 'user');
+        lastRunId.current = runId;
+        if (sent) {
+            const wasFollowing = following.current;
+            const bubble = root.querySelector<HTMLElement>(`[data-message-seq="${sent.seq}"] > .ttia-user-text`);
+            const editorBox = previousBoxes.current.get(sent.seq);
+            if (bubble && list.current) {
+                pendingFlight.current = null;
+                const start = root.scrollTop;
+                root.scrollTop = root.scrollHeight;
+                if (editorBox) slide(list.current, editorBox.top - bubble.getBoundingClientRect().top);
+                else if (sending && composer.current && bubble.offsetHeight <= root.clientHeight) {
+                    sendFlight({ stage: root.parentElement!, list: list.current, bubble, field: composer.current, rise: wasFollowing ? root.scrollTop - start : 0 });
+                }
+            } else if (!editorBox && sending && composer.current) {
+                // Virtualized tail not mounted yet (reader scrolled above window); fly once pinnedToBottom mounts it.
+                pendingFlight.current = { seq: sent.seq, wasFollowing };
+            }
             following.current = true; scrollAnchor.current = null; setAway(false); setEditingRunId(null);
             setViewport(prev => prev.pinnedToBottom && prev.anchorRunId === null ? prev : { ...prev, pinnedToBottom: true, anchorRunId: null });
+        } else if (pendingFlight.current && windowSlice.end === runs.length) {
+            const pending = pendingFlight.current;
+            pendingFlight.current = null;
+            const bubble = root.querySelector<HTMLElement>(`[data-message-seq="${pending.seq}"] > .ttia-user-text`);
+            if (bubble && list.current && sending && composer.current && bubble.offsetHeight <= root.clientHeight) {
+                const start = root.scrollTop;
+                root.scrollTop = root.scrollHeight;
+                sendFlight({ stage: root.parentElement!, list: list.current, bubble, field: composer.current, rise: pending.wasFollowing ? root.scrollTop - start : 0 });
+            }
         }
-        lastRunId.current = runId;
         if (anchor.current && (snapshot.messages[0]?.seq ?? Infinity) < anchor.current.firstSeq) {
             const item = root.querySelector<HTMLElement>(`[data-message-seq="${anchor.current.seq}"]`);
             if (item) {
@@ -309,7 +341,8 @@ export function Transcript({ snapshot, modelReady, controller, actions, visible 
             const saved = scrollAnchor.current; scrollAnchor.current = null;
             if (restoreVisibleRunAnchor(root, saved)) expectedAdjustedScrollTop.current = root.scrollTop;
         }
-    }, [snapshot.messages, snapshot.responses, visible, windowSlice.start, windowSlice.end, windowSlice.topSpacer, windowSlice.bottomSpacer]);
+    }, [snapshot.messages, snapshot.responses, sending, composer, visible, runs.length, windowSlice.start, windowSlice.end, windowSlice.topSpacer, windowSlice.bottomSpacer]);
+    useLayoutEffect(() => { previousBoxes.current.clear(); });
     useLayoutEffect(() => {
         layoutRef.current = { viewport, runHeights };
         if (!scrollAnchor.current || anchor.current) return;
@@ -363,7 +396,7 @@ export function Transcript({ snapshot, modelReady, controller, actions, visible 
                     }
                 }
             }}>
-            <div className="ttia-messages">
+            <div className="ttia-history-content"><div className="ttia-messages" ref={list}>
                 {snapshot.nextBeforeSeq !== null && <button type="button" className="ttia-older" disabled={loadingOlder || snapshot.busy}
                     onClick={() => { void loadOlder(); }}>{loadingOlder ? tr('loading') : tr('older')}</button>}
                 {pageError != null && <ErrorNotice error={pageError} retry={() => { void loadOlder(); }} />}
@@ -374,11 +407,11 @@ export function Transcript({ snapshot, modelReady, controller, actions, visible 
                     const isCurrent = run.runId === currentId;
                     return <RunView key={run.runId} run={run} current={isCurrent ? current : undefined} initialSeq={initialSeq}
                         sessionId={sessionId} modelReady={modelReady} controller={controller} actions={actions} onToggle={toggle}
-                        editing={run.runId === editingRunId} dimmed={editingIndex !== -1 && index > editingIndex} onEdit={setEditingRunId}
+                        editing={run.runId === editingRunId} dimmed={editingIndex !== -1 && index > editingIndex} onEdit={setEditingRunId} previousBoxes={previousBoxes}
                         expanded={expandOverride.get(run.runId) ?? ((isCurrent && Boolean(current?.active)) || index === runs.length - 1)} />;
                 })}
                 {sessionId !== null && windowSlice.hasBottomSpacer && <div className="ttia-virtual-spacer" aria-hidden="true" style={{ height: `${windowSlice.bottomSpacer}px`, flexShrink: 0 }} />}
-            </div>
+            </div></div>
         </div>
         {away && <button type="button" className="ttia-latest" onClick={() => {
             following.current = true; scrollAnchor.current = null; setAway(false);

@@ -1,18 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { modelBindingFromTarget } from '../../../tauritavern/agent/model-target-llm-connection.js';
 import type { AssistantActions, AssistantController, ModelTarget, SettingsOptions } from './host';
 import type { AssistantDrawer } from './drawer';
 import { isIdle, type AssistantSnapshot } from './controller';
 import { tr, type MessageKey } from './i18n';
-import { ErrorNotice, Icon, NewConversationIcon, Title, formatTick, isSubmitKey, useNow } from './components';
+import { ErrorNotice, Icon, NewConversationIcon, TextInput, Title, formatTick, isSubmitKey, useNow } from './components';
 import { ContextMeter } from './ContextMeter';
 import { EffortMenu, withReasoningEffort } from './EffortMenu';
 import { ModelMenu, modelChoice } from './ModelMenu';
 import { Settings, type ContextField } from './Settings';
 import { Transcript, toolName } from './Transcript';
 import { History, sessionTitle } from './History';
-
-const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 
 /** A typed draft belongs to the preset it was typed for. */
 function readContextField(actions: AssistantActions, preset: string, draft: { preset: string; text: string } | null): ContextField {
@@ -80,7 +78,6 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
     const [menu, setMenu] = useState<'model' | 'effort' | 'context' | null>(null);
     const [sweep, setSweep] = useState(0);
     const input = useRef<HTMLTextAreaElement>(null);
-    const resizeAnimation = useRef<Animation | null>(null);
     const initialized = useRef<Promise<void> | null>(null);
     const optionsRequestId = useRef(0);
     const activity = useRef({ wasActive: false, unread: false });
@@ -135,20 +132,6 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
     useEffect(() => {
         if (visible && view === 'chat' && snapshot.initialized && !actions.isMobileHost()) input.current?.focus({ preventScroll: true });
     }, [visible, view, snapshot.initialized, snapshot.sessionId, actions]);
-    useLayoutEffect(() => {
-        if (SUPPORTS_FIELD_SIZING) return;
-        const element = input.current;
-        if (!element || !visible || view !== 'chat') return;
-        const previousHeight = element.getBoundingClientRect().height;
-        resizeAnimation.current?.cancel();
-        // Measure without animation: transitioning to auto can make scrollHeight retain the old height.
-        element.style.height = 'auto';
-        element.style.height = `${element.scrollHeight}px`;
-        const height = element.getBoundingClientRect().height;
-        if (height !== previousHeight) resizeAnimation.current = element.animate([
-            { height: `${previousHeight}px` }, { height: `${height}px` },
-        ], { duration: 160, easing: getComputedStyle(element).getPropertyValue('--ttia-ease') });
-    }, [text, visible, view]);
     useEffect(() => {
         if (!notice) return;
         const timer = setTimeout(() => setNotice(''), 3200);
@@ -297,9 +280,9 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
                                 <button type="button" key={key} style={{ '--ttia-stagger': index } as CSSProperties} onClick={() => { controller.setDraft(tr(key)); input.current?.focus(); }}>
                                     <span className="ttia-tile" aria-hidden="true"><Icon name={icon} /></span><span>{tr(key)}</span><Icon name="arrow-up" /></button>)}</div>}
                             </div>}
-                            {visible && view === 'chat' && (snapshot.messages.length > 0 || snapshot.run !== null) && (
-                                <div className="ttia-history-area">
-                                    <Transcript key={snapshot.sessionId ?? 'new'} snapshot={snapshot} modelReady={modelReady} controller={controller} actions={actions} visible />
+                            {visible && view === 'chat' && (
+                                <div className="ttia-history-area" hidden={snapshot.messages.length === 0 && !snapshot.run}>
+                                    <Transcript key={snapshot.sessionId ?? 'new'} snapshot={snapshot} modelReady={modelReady} controller={controller} actions={actions} composer={input} visible={snapshot.messages.length > 0 || snapshot.run !== null} />
                                 </div>
                             )}
                         </div>}
@@ -312,7 +295,7 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
                     <form className={`ttia-composer ${snapshot.run?.active || preparingHere ? 'has-status' : ''}`} onSubmit={event => { event.preventDefault(); submit(); }}>
                         {sweep > 0 && <span key={sweep} className="ttia-sweep" aria-hidden="true" />}
                         <StatusStrip snapshot={snapshot} preparing={preparingHere} cancelling={cancelling && snapshot.run?.active === true} />
-                        <textarea ref={input} rows={1} aria-label={tr('composer')} placeholder={tr('placeholder')} value={text} readOnly={preparingHere}
+                        <TextInput ref={input} aria-label={tr('composer')} placeholder={tr('placeholder')} value={text} readOnly={preparingHere}
                             onChange={event => controller.setDraft(event.target.value)} onKeyDown={event => {
                                 if (isSubmitKey(event) && actions.shouldSendOnEnter()) { event.preventDefault(); submit(); }
                             }} />

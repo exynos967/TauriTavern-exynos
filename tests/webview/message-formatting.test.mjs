@@ -76,7 +76,21 @@ test('display refresh retains a live HTML card only while its formatted source a
     expect(frame()).toBeNull();
 });
 
-test('media auto-scroll counts each attachment once and stops at a chat reset', async () => {
+test('images load lazily in the history, but not in the last three messages or against their author', async () => {
+    const { window, script, waitUntilComplete } = await openFrontend();
+    const image = '/img/ai4.png';
+    const body = `<img src="${image}"> <img src="${image}" loading="eager">`;
+    script.chat.push(...Array.from({ length: 5 }, () => message(body, { media: [{ type: 'image', url: image }] })));
+    await script.printMessages();
+    await waitUntilComplete();
+    const lazy = [...window.document.querySelectorAll('#chat > .mes')]
+        .map(element => Array.from(element.querySelectorAll('.mes_text img, .mes_img'), img => img.loading === 'lazy'));
+    const history = [true, false, true];
+    const end = [false, false, false];
+    expect(lazy).toEqual([history, history, end, end, end]);
+});
+
+test('media auto-scroll follows each settled attachment and stops on user input or chat reset', async () => {
     const { window, script, power_user } = await openFrontend();
     power_user.auto_scroll_chat_to_bottom = true;
     power_user.waifuMode = false;
@@ -91,17 +105,19 @@ test('media auto-scroll counts each attachment once and stops at a chat reset', 
     const [first, second] = mount();
     script.scrollOnMediaLoad();
     first.dispatchEvent(new window.Event('loadeddata'));
-    first.dispatchEvent(new window.Event('error'));
-    await frame();
-    expect(root.scrollTop).toBe(0);
-    second.dispatchEvent(new window.Event('error'));
     await frame();
     expect(root.scrollTop).toBeGreaterThan(0);
 
+    root.dispatchEvent(new window.WheelEvent('wheel', { deltaY: -1, bubbles: true }));
+    root.scrollTop = 0;
+    second.dispatchEvent(new window.Event('error'));
+    await frame();
+    expect(root.scrollTop).toBe(0);
+
     script.scrollOnMediaLoad();
     script.resetChatSurfaceView({ includeAuxiliary: true });
-    mount();
-    for (const old of [first, second]) old.dispatchEvent(new window.Event('loadeddata'));
+    const [nextFirst, nextSecond] = mount();
+    for (const media of [nextFirst, nextSecond]) media.dispatchEvent(new window.Event('loadeddata'));
     await frame();
     expect(root.scrollTop).toBe(0);
 });

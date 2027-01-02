@@ -45,12 +45,11 @@ test('deleting characters keeps a shared lorebook until its last user is deleted
             if (request?.action === 'get_all') return [];
             return fallback('group_handle', { request }, options);
         },
-        get_sillytavern_settings: () => encodeJson({ world_names: [...worlds] }),
+        get_world_names: () => [...worlds],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await worldInfo.updateWorldInfoList();
     worldInfo.world_info.charLore = [{ name: 'Bob', extraBooks: ['Shared'] }];
     main.characters.push(...characters);
@@ -81,12 +80,11 @@ test('editing after a backend lorebook update preserves the new document', async
     const restoreInvoke = stubWindowInvoke(window, {
         ...createWorldInfoOpenHandlers(() => ({ bytes: encodeJson(newDocument), revision: 2 })),
         ...createByteCommitHandlers('world_info', ({ text }) => { saved = JSON.parse(text).data; return { revision: 3 }; }),
-        get_sillytavern_settings: () => encodeJson({ world_names: ['Book'] }),
+        get_world_names: () => ['Book'],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await worldInfo.updateWorldInfoList();
     worldInfo.initWorldInfo();
     $('#world_editor_select').val('0');
@@ -121,12 +119,11 @@ test('applying the current sorting gives every entry of a large lorebook its own
     let saved;
     const restoreInvoke = stubWindowInvoke(window, {
         ...createByteCommitHandlers('world_info', ({ text }) => { saved = JSON.parse(text).data; return { revision: 1 }; }),
-        get_sillytavern_settings: () => encodeJson({ world_names: ['Book'] }),
+        get_world_names: () => ['Book'],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await worldInfo.updateWorldInfoList();
     worldInfo.initWorldInfo();
     $('#world_editor_select').val('0');
@@ -340,12 +337,11 @@ test('A-04: createNewWorldInfo passes expectedRevision=0 and rejects concurrent 
             books.set(name, { data, revision: nextRevision });
             return { revision: nextRevision };
         }),
-        get_sillytavern_settings: () => encodeJson({ world_names: [...books.keys()] }),
+        get_world_names: () => [...books.keys()],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     await worldInfo.updateWorldInfoList();
     const first = await worldInfo.createNewWorldInfo('RaceBook');
@@ -389,12 +385,11 @@ test('A-05: stale deleteWorldInfo passes tracked revision, rejects 409, and keep
             }
             remote.delete(dto.name);
         },
-        get_sillytavern_settings: () => encodeJson({ world_names: [...remote.keys()] }),
+        get_world_names: () => [...remote.keys()],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     await worldInfo.updateWorldInfoList();
     worldInfo.selected_world_info.push('GuardedDelete');
@@ -458,12 +453,11 @@ test('A-08: 409 conflict pauses auto-save retries without livelock and recovers 
             remote.set(name, { data, revision: nextRevision });
             return { revision: nextRevision };
         }),
-        get_sillytavern_settings: () => encodeJson({ world_names: [...remote.keys()] }),
+        get_world_names: () => [...remote.keys()],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     await worldInfo.updateWorldInfoList();
     worldInfo.initWorldInfo();
@@ -1111,4 +1105,183 @@ test('C2-R1-07: world-info.js originalData helpers maintain object, numeric uid,
         expect(deleteCall.uids).toEqual([17]);
         expect(deleteCall.syncOriginalData).toBe(true);
     }
+});
+
+test('updateWorldInfoList reports get_world_names failures to its caller', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const worldInfo = await load('scripts/world-info.js');
+
+    const restoreInvoke = stubWindowInvoke(window, {
+        get_world_names: () => {
+            throw new Error('Failed to get world names');
+        },
+    });
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+
+    await expect(worldInfo.updateWorldInfoList()).rejects.toThrow(/Failed to get world names/);
+});
+
+test('deleteWorldInfo still cleans and persists character, persona, and world settings when get_world_names fails after commit', async () => {
+    const { window, load, startHost, initializeChatRendering, waitUntilComplete, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    const main = await initializeChatRendering();
+    const worldInfo = await load('scripts/world-info.js');
+    const { power_user } = await load('scripts/power-user.js');
+    const personas = await load('scripts/personas.js');
+    const $ = window.jQuery;
+    const waitForPagination = createPaginationWaiter(window);
+
+    main.setAnimationDuration(0);
+
+    const worlds = new Set(['KeepBook', 'DoomedBook']);
+    let failWorldListRefresh = false;
+    const deletedNames = [];
+    const savedSettingsPayloads = [];
+    const savedCharacterCards = [];
+    let settingsSaveSeq = 0;
+
+    const aliceCharacter = {
+        name: 'Alice',
+        avatar: 'Alice.png',
+        chat: 'Alice - chat',
+        shallow: false,
+        description: 'Alice description',
+        personality: '',
+        first_mes: 'Hello',
+        scenario: '',
+        mes_example: '',
+        creatorcomment: '',
+        create_date: '2026-01-01T00:00:00.000Z',
+        json_data: '',
+        data: {
+            name: 'Alice',
+            extensions: { world: 'DoomedBook' },
+            tags: [],
+            creator_notes: '',
+            creator: '',
+            alternate_greetings: [],
+        },
+    };
+
+    const restoreInvoke = stubWindowInvoke(window, {
+        ...createByteCommitHandlers('settings', ({ text }) => {
+            savedSettingsPayloads.push(JSON.parse(text));
+            return { tauritavern_settings_revision: { token: `saved-${++settingsSaveSeq}` } };
+        }),
+        delete_world_info: ({ dto }) => {
+            deletedNames.push(dto.name);
+            worlds.delete(dto.name);
+            failWorldListRefresh = true;
+        },
+        get_world_names: () => {
+            if (failWorldListRefresh) {
+                throw new Error('Failed to get world names after delete');
+            }
+            return [...worlds];
+        },
+        update_character_card_data: ({ name, dto }) => {
+            const card = JSON.parse(dto.card_json);
+            savedCharacterCards.push({ name, card });
+            aliceCharacter.data.extensions.world = card?.data?.extensions?.world ?? '';
+        },
+        get_character: () => ({
+            ...aliceCharacter,
+            extensions: aliceCharacter.data.extensions,
+        }),
+        get_all_characters: () => [{
+            ...aliceCharacter,
+            extensions: aliceCharacter.data.extensions,
+        }],
+    });
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+
+    await main.getSettings();
+    const settingsPersistence = await load('scripts/tauri/setting/settings-persistence.js');
+    $('#form_create').on('submit', (e) => main.createOrEditCharacter(e.originalEvent));
+
+    await worldInfo.updateWorldInfoList();
+    worldInfo.initWorldInfo();
+    worldInfo.worldInfoCache.set('DoomedBook', {
+        entries: { 0: { ...structuredClone(worldInfo.newWorldInfoEntryTemplate), uid: 0, content: 'doomed' } },
+    });
+    await waitForPagination(() => worldInfo.showWorldEditor('DoomedBook'));
+
+    worldInfo.selected_world_info.splice(0, worldInfo.selected_world_info.length, 'KeepBook', 'DoomedBook');
+    worldInfo.world_info.charLore = [
+        { name: 'Alice', extraBooks: ['DoomedBook'] },
+        { name: 'Bob', extraBooks: ['KeepBook', 'DoomedBook'] },
+    ];
+
+    main.characters.splice(0, main.characters.length, aliceCharacter);
+    main.setCharacterId(0);
+    main.select_selected_character(0, { switchMenu: false });
+    expect($('#character_world').val()).toBe('DoomedBook');
+    expect($('#set_character_world').hasClass('world_set')).toBe(true);
+    expect($('#world_button').hasClass('world_set')).toBe(true);
+
+    const avatarKey = personas.user_avatar || 'user-default.png';
+    power_user.personas[avatarKey] = 'Hero';
+    power_user.persona_descriptions[avatarKey] = {
+        ...(power_user.persona_descriptions[avatarKey] ?? {}),
+        description: 'Hero description',
+        lorebook: 'DoomedBook',
+    };
+    power_user.persona_description_lorebook = 'DoomedBook';
+    $('#persona_lore_button').toggleClass('world_set', true);
+
+    settingsPersistence.captureSettingsSaveState({
+        power_user: {
+            personas: { [avatarKey]: 'Hero' },
+            persona_descriptions: {
+                [avatarKey]: structuredClone(power_user.persona_descriptions[avatarKey]),
+            },
+        },
+    }, { token: 'loaded' });
+    savedSettingsPayloads.length = 0;
+
+    await expect(worldInfo.deleteWorldInfo('DoomedBook')).rejects.toThrow(/Failed to get world names after delete/);
+    await waitUntilComplete();
+
+    expect(deletedNames).toEqual(['DoomedBook']);
+    expect(worlds.has('DoomedBook')).toBe(false);
+    expect(worldInfo.worldInfoCache.has('DoomedBook')).toBe(false);
+
+    // Local world list and editor DOM stay consistent with the committed deletion.
+    expect(worldInfo.world_names).toEqual(['KeepBook']);
+    expect(Array.from(window.document.querySelectorAll('#world_info option:not([value=""])')).map(el => el.textContent))
+        .toEqual(['KeepBook']);
+    expect(Array.from(window.document.querySelectorAll('#world_editor_select option:not([value=""])')).map(el => el.textContent))
+        .toEqual(['KeepBook']);
+    expect($('#world_editor_select').val()).toBe('');
+
+    // Character lorebook link is cleared in DOM and persisted via character save.
+    expect($('#character_world').val()).toBe('');
+    expect($('#set_character_world').hasClass('world_set')).toBe(false);
+    expect($('#world_button').hasClass('world_set')).toBe(false);
+    expect(savedCharacterCards.length).toBeGreaterThanOrEqual(1);
+    expect(savedCharacterCards.at(-1).card?.data?.extensions?.world).toBe('');
+
+    // Global select, charLore, and Persona lorebook link are cleared and persisted to settings.
+    expect(worldInfo.selected_world_info).toEqual(['KeepBook']);
+    expect(worldInfo.world_info.charLore).toEqual([{ name: 'Bob', extraBooks: ['KeepBook'] }]);
+    expect(power_user.persona_description_lorebook).toBe('');
+    expect(power_user.persona_descriptions[avatarKey].lorebook).toBe('');
+    expect($('#persona_lore_button').hasClass('world_set')).toBe(false);
+    expect(savedSettingsPayloads.length).toBeGreaterThanOrEqual(1);
+    const latestSettings = savedSettingsPayloads.at(-1);
+    const latestPersonaCommit = savedSettingsPayloads.findLast(
+        payload => Object.hasOwn(payload.power_user?.persona_descriptions ?? {}, avatarKey),
+    );
+    expect(latestSettings.power_user?.persona_description_lorebook).toBe('');
+    expect(latestPersonaCommit?.power_user?.persona_descriptions?.[avatarKey]?.lorebook).toBe('');
+    expect(latestSettings.world_info_settings?.world_info?.globalSelect).toEqual(['KeepBook']);
+    expect(latestSettings.world_info_settings?.world_info?.charLore).toEqual([{ name: 'Bob', extraBooks: ['KeepBook'] }]);
 });

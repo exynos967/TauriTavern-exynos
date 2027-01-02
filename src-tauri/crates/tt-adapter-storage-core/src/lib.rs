@@ -20,6 +20,6 @@ pub use repositories::{
     SqliteSettingsRepository, SqliteThemeRepository, SyncPresetBucket,
     load_native_settings_from_sqlite, load_tauritavern_settings_for_data_root,
     load_tauritavern_settings_for_data_root_with_progress, preset_type_db_key,
-    sync_preset_bucket_from_db_type, sync_preset_bucket_from_dir_name, validate_preset_name,
-    validate_user_settings_blocking,
+    read_request_proxy_readonly, sync_preset_bucket_from_db_type, sync_preset_bucket_from_dir_name,
+    validate_preset_name, validate_user_settings_blocking,
 };

@@ -46,6 +46,23 @@ pub(super) fn install_window_state_plugin(
     Ok(())
 }
 
+/// Unreadable settings give no proxy here; backend initialization reports them.
+#[cfg(target_os = "windows")]
+fn request_proxy_arguments(app: &tauri::AppHandle) -> Option<String> {
+    use tauri::Manager;
+
+    // A rescue launch turns the proxy off after this window exists.
+    if app.state::<Arc<crate::app::SafeMode>>().rescue_requested() {
+        return None;
+    }
+    let data_root = &app
+        .state::<crate::infrastructure::paths::RuntimePaths>()
+        .data_root;
+    let request_proxy =
+        crate::app::StartupProfile::load_request_proxy_for_window(data_root).ok()?;
+    crate::platform::page_proxy::browser_arguments(&request_proxy)
+}
+
 pub(super) fn create_main_window(
     app: &mut tauri::App,
     host_resource_service: Arc<HostResourceService>,
@@ -115,6 +132,12 @@ pub(super) fn create_main_window(
 
             tauri::webview::NewWindowResponse::Allow
         })
+    };
+
+    #[cfg(target_os = "windows")]
+    let builder = match request_proxy_arguments(app.handle()) {
+        Some(arguments) => builder.additional_browser_args(&arguments),
+        None => builder,
     };
 
     #[cfg(any(target_os = "android", target_env = "ohos"))]

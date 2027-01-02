@@ -13,6 +13,7 @@ import {
     getTimeSinceLastMessage, getChatIdHash,
 } from '../chat-helpers.js';
 import { liveVariables, createMacroVariables } from '../../variables/scopes.js';
+import { captureVariables } from '../../variables/values.js';
 import { getLastGenerationType } from '../definitions/state-macros.js';
 import { evaluateWithContext } from '../macro-system.js';
 import { logMacroGeneralError } from './MacroDiagnostics.js';
@@ -159,15 +160,19 @@ class EnvBuilder {
     /** Capture facts, never the interpreted lazy character fields or macro handlers. */
     captureContext() {
         const env = this.buildFromRawEnv({ content: '', replaceCharacterCard: false });
-        return structuredClone({
-            ...env.context,
-            names: env.names,
-            system: env.system,
-            extra: env.extra,
-            // Filters belong to prompt assembly. Macro outlets only consume text.
-            extensionPrompts: Object.fromEntries(Object.entries(env.extensionPrompts)
-                .map(([key, prompt]) => [key, { value: prompt.value ?? '' }])),
-        });
+        const { variables, ...facts } = env.context;
+        return {
+            ...structuredClone({
+                ...facts,
+                names: env.names,
+                system: env.system,
+                extra: env.extra,
+                // Filters belong to prompt assembly. Macro outlets only consume text.
+                extensionPrompts: Object.fromEntries(Object.entries(env.extensionPrompts)
+                    .map(([key, prompt]) => [key, { value: prompt.value ?? '' }])),
+            }),
+            variables: captureVariables(variables),
+        };
     }
 
     /** A new top-level text shares the caller's data; providers have already run. */
@@ -260,7 +265,7 @@ class EnvBuilder {
             settings,
             state: { input: text(lastUserMessage), isMobile: isMobile(), lastGenerationType: 'normal', extensions: readExtensions(), ephemeralStoppingStrings: [] },
             now: Date.now(),
-            variables: structuredClone(variables ?? { local: {}, global: extension_settings.variables?.global ?? {} }),
+            variables: captureVariables(variables ?? { local: {}, global: extension_settings.variables?.global ?? {} }),
             extensionPrompts: {}, extra: {},
         };
     }

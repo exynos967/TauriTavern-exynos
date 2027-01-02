@@ -107,6 +107,45 @@ test('static macro lexer and parser grammars pass full Chevrotain validation', a
 
 test('text without a macro still passes through the processors around the parser', () => {
     const context = macros.captureContext();
+    context.character.alternateGreetings = ['{{incvar::greetings}}'];
+    context.variables.local.greetings = 2;
     expect(macros.evaluateWithContext('a \\{ b \\}', context)).toBe('a { b }');
     expect(macros.evaluateWithContext('<USER> waves', context)).toBe(`${context.names.user} waves`);
+    // Text without a macro must return itself without evaluating card macros.
+    expect(macros.evaluateWithContext('keyword', context)).toBe('keyword');
+    expect(context.variables.local.greetings).toBe(2);
+});
+
+test('captureContext and createSessionContext copy Proxy-backed variables via JSON', async () => {
+    const { extension_settings } = (await load('scripts/extensions.js'));
+    const previousLocal = app.chat_metadata.variables;
+    const previousGlobal = extension_settings.variables?.global;
+    try {
+        app.chat_metadata.variables = new Proxy({ phase: 'before', count: 1 }, {});
+        extension_settings.variables = {
+            ...extension_settings.variables,
+            global: new Proxy({ token: 'before-global' }, {}),
+        };
+
+        const context = macros.captureContext();
+        const sessionContext = macros.envBuilder.createSessionContext({
+            messageCount: 0,
+            lastMessage: null,
+            lastUserMessage: null,
+            lastAssistantMessage: null,
+        }, { sessionId: 'proxy-session' });
+
+        app.chat_metadata.variables.phase = 'edited-after-capture';
+        extension_settings.variables.global.token = 'edited-after-capture';
+
+        expect(context.variables.local).toEqual({ phase: 'before', count: 1 });
+        expect(context.variables.global).toEqual({ token: 'before-global' });
+        expect(sessionContext.variables.local).toEqual({});
+        expect(sessionContext.variables.global).toEqual({ token: 'before-global' });
+    } finally {
+        app.chat_metadata.variables = previousLocal;
+        if (extension_settings.variables) {
+            extension_settings.variables.global = previousGlobal;
+        }
+    }
 });

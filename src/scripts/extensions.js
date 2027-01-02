@@ -2328,6 +2328,18 @@ export function applyExtensionSettings(settings) {
     syncExtensionSettingsUi();
 }
 
+let primedQuickReplySets = null;
+
+export function primeQuickReplySets(sets) {
+    primedQuickReplySets = sets;
+}
+
+export function takeQuickReplySets() {
+    const sets = primedQuickReplySets;
+    primedQuickReplySets = null;
+    return sets;
+}
+
 export async function activateStartupSystemExtensions({
     versionChanged,
     enableAutoUpdate,

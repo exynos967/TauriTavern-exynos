@@ -271,5 +271,6 @@ declare module 'dompurify' {
     interface Config {
         MESSAGE_SANITIZE?: boolean;
         MESSAGE_ALLOW_SYSTEM_UI?: boolean;
+        MESSAGE_LAZY_IMAGES?: boolean;
     }
 }

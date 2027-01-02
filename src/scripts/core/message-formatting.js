@@ -32,6 +32,7 @@ import { createBlockContent } from '../tauri/message/block-content.js';
 import { splitLooseListBlock, splitMessageBlocks, splitStreamingMessageBlocks } from '../tauri/message/message-blocks.js';
 import { writeStreamingMesTextPlan } from '../tauri/message/mes-text-write.js';
 import { getCodeHighlightCoordinator } from '../tauri/perf/code-highlight-coordinator.js';
+import { isAtChatEnd } from '../../tauri/main/adapters/chat-surface/chat-dom-adapter.js';
 
 /**
  * @typedef {object} MessageFormattingContextBase
@@ -247,9 +248,10 @@ export function formatMessageTimestampCached(sendDate) {
  * @param {string} name
  * @param {boolean} isSystem
  * @param {boolean} isUser
+ * @param {boolean} [lazyImages=false]
  */
-function buildMessageFormatCacheSignature(messageId, depth, text, name, isSystem, isUser) {
-    return `${messageFormattingCacheEpoch}|${MessageFormatter.epoch}|${messageId}|${depth ?? -1}|${isSystem ? 1 : 0}|${isUser ? 1 : 0}|${power_user.encode_tags ? 1 : 0}|${power_user.auto_fix_generated_markdown ? 1 : 0}|${power_user.allow_name2_display ? 1 : 0}|${power_user.show_user_prompt_bias ? 1 : 0}|${power_user.user_prompt_bias || ''}|${power_user.reasoning?.prefix || ''}|${power_user.reasoning?.suffix || ''}|${name || ''}\0${text}`;
+function buildMessageFormatCacheSignature(messageId, depth, text, name, isSystem, isUser, lazyImages = false) {
+    return `${messageFormattingCacheEpoch}|${MessageFormatter.epoch}|${messageId}|${depth ?? -1}|${isSystem ? 1 : 0}|${isUser ? 1 : 0}|${lazyImages ? 1 : 0}|${power_user.encode_tags ? 1 : 0}|${power_user.auto_fix_generated_markdown ? 1 : 0}|${power_user.allow_name2_display ? 1 : 0}|${power_user.show_user_prompt_bias ? 1 : 0}|${power_user.user_prompt_bias || ''}|${power_user.reasoning?.prefix || ''}|${power_user.reasoning?.suffix || ''}|${name || ''}\0${text}`;
 }
 
 /** @type {Record<string, any>} */
@@ -268,6 +270,19 @@ function hasOwnKeys(object) {
     }
     for (const key in object) {
         if (Object.prototype.hasOwnProperty.call(object, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @param {unknown} object */
+function hasNonLazySanitizerOverrides(object) {
+    if (!object || typeof object !== 'object') {
+        return false;
+    }
+    for (const key in object) {
+        if (Object.prototype.hasOwnProperty.call(object, key) && key !== 'MESSAGE_LAZY_IMAGES') {
             return true;
         }
     }
@@ -310,7 +325,7 @@ function runPreSanitizeFormatting(input, mes = input.text) {
 
     /** @type {Array<{ language: string; code: string }>} */
     let shieldedCodeBlocks = [];
-    if (!isSystem && !power_user.encode_tags && !hasOverrides) {
+    if (!isSystem && !power_user.encode_tags && !hasNonLazySanitizerOverrides(sanitizerOverrides)) {
         const extracted = extractTopLevelFencedCodeBlocks(text);
         text = extracted.text;
         shieldedCodeBlocks = extracted.blocks;
@@ -1013,20 +1028,28 @@ function getToolMessageHTML(message, messageId) {
  * @returns {[string, string, boolean, boolean, number, Record<string, any>]}
  */
 function getMessageFormattingArgs(message, messageId) {
-    const { systemUserName } = getScriptRuntime();
+    const { chat, systemUserName } = getScriptRuntime();
     const isToolFloor = message.is_system === true
         && message.is_user !== true
         && Array.isArray(message.extra?.tool_invocations);
     const text = isToolFloor
         ? ToolManager.formatToolInvocationMessage(readLegacyToolInvocations(message, messageId).invocations ?? [])
         : (message.extra?.display_text || message.mes);
+    /** @type {Record<string, any>} */
+    const sanitizerOverrides = {};
+    if (message.extra?.uses_system_ui) {
+        sanitizerOverrides.MESSAGE_ALLOW_SYSTEM_UI = true;
+    }
+    if (!isAtChatEnd(messageId, chat.length - 1)) {
+        sanitizerOverrides.MESSAGE_LAZY_IMAGES = true;
+    }
     return [
         text,
         isToolFloor ? systemUserName : message.name,
         isToolFloor || message.is_system,
         message.is_user,
         messageId,
-        message.extra?.uses_system_ui ? { MESSAGE_ALLOW_SYSTEM_UI: true } : {},
+        sanitizerOverrides,
     ];
 }
 
@@ -1042,10 +1065,12 @@ export function getMessageTextHTML(message, { messageId } = {}) {
         return toolHtml;
     }
     const args = getMessageFormattingArgs(message, resolvedMessageId);
+    const lazyImages = Boolean(args[5]?.MESSAGE_LAZY_IMAGES);
     const depth = getNonSystemDepth(resolvedMessageId);
     const cached = lastFinalFormattedMessage;
     if (
         cached
+        && !lazyImages
         && cached.message === message
         && cached.messageId === resolvedMessageId
         && cached.depth === depth
@@ -1061,11 +1086,11 @@ export function getMessageTextHTML(message, { messageId } = {}) {
     const canCache = Boolean(message && typeof message === 'object')
         && typeof text === 'string'
         && !text.includes('{{')
-        && !hasOwnKeys(args[5])
+        && !hasNonLazySanitizerOverrides(args[5])
         && !MessageFormatter.hasAnyHooks();
     let cacheSig = '';
     if (canCache) {
-        cacheSig = buildMessageFormatCacheSignature(resolvedMessageId, depth, text, args[1], Boolean(args[2]), Boolean(args[3]));
+        cacheSig = buildMessageFormatCacheSignature(resolvedMessageId, depth, text, args[1], Boolean(args[2]), Boolean(args[3]), lazyImages);
         const entry = formattedMessageHtmlCache.get(message);
         if (entry && entry.sig === cacheSig) {
             return entry.html;
@@ -1144,11 +1169,11 @@ export async function prepareMessageContent({ messages, messageIds, detailIds = 
                 && typeof message === 'object'
                 && typeof input.sourceText === 'string'
                 && !input.sourceText.includes('{{')
-                && !hasOwnKeys(input.sanitizerOverrides)
+                && !hasNonLazySanitizerOverrides(input.sanitizerOverrides)
                 && !MessageFormatter.hasAnyHooks()
             ) {
                 const { ch_name, isSystem, isUser } = input.context;
-                const sig = buildMessageFormatCacheSignature(messageId, capturedDepth, input.sourceText, ch_name, Boolean(isSystem), Boolean(isUser));
+                const sig = buildMessageFormatCacheSignature(messageId, capturedDepth, input.sourceText, ch_name, Boolean(isSystem), Boolean(isUser), Boolean(input.sanitizerOverrides?.MESSAGE_LAZY_IMAGES));
                 formattedMessageHtmlCache.set(message, { sig, html: messageHtml });
             }
             results.set(messageId, { messageHtml });

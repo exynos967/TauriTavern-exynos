@@ -1,9 +1,12 @@
+use std::future::Future;
 use std::sync::Arc;
 
-use tauri::{State, WebviewWindow};
+use tauri::{Manager, State, WebviewWindow};
+use tokio::sync::Mutex;
 
 use crate::app::AppState;
 use crate::app::dev_observability::DevObservabilityHub;
+use crate::platform::page_proxy;
 use crate::presentation::commands::helpers::{
     ensure_ios_policy_allows, log_command, map_command_error,
 };
@@ -17,6 +20,8 @@ use tt_application::dto::settings_dto::{
 };
 use tt_application::services::host_resource_service::HostResourceService;
 use tt_contracts::chat::ChatBackupStorageStats;
+use tt_contracts::page_proxy::PageProxyStatus;
+use tt_domain::models::request_proxy::RequestProxy;
 
 #[tauri::command]
 pub async fn get_tauritavern_settings(
@@ -206,30 +211,62 @@ pub async fn set_request_proxy(
     locale: String,
     app_state: State<'_, Arc<AppState>>,
     window: WebviewWindow,
-) -> Result<(), CommandError> {
+) -> Result<PageProxyStatus, CommandError> {
     log_command("set_request_proxy");
 
-    let proxy = settings;
-    if proxy.enabled {
+    if settings.enabled {
         ensure_ios_policy_allows(
             &app_state.ios_policy,
             app_state.ios_policy.capabilities.network.request_proxy,
             "network.request_proxy",
         )?;
     }
-    if let Some(server) = proxy
-        .proxy_url()
+    if let Some(RequestProxy { server, .. }) = settings
+        .proxy()
         .map_err(map_command_error("Failed to set request proxy"))?
     {
         ensure_request_proxy_consent(&window, &locale, &server).await?;
     }
-    app_state
-        .services
-        .library
-        .settings_service
-        .set_request_proxy(proxy)
-        .await
-        .map_err(map_command_error("Failed to set request proxy"))
+    apply_request_proxy_update(
+        &app_state.request_proxy_apply_lock,
+        || async {
+            app_state
+                .services
+                .library
+                .settings_service
+                .set_request_proxy(settings.clone())
+                .await
+                .map_err(map_command_error("Failed to set request proxy"))
+        },
+        || page_proxy::apply(window.app_handle(), &settings),
+    )
+    .await
+}
+
+async fn apply_request_proxy_update<PersistFn, PersistFut, ApplyPageFn, ApplyPageFut, PageErr>(
+    apply_lock: &Mutex<()>,
+    persist_and_apply_backend: PersistFn,
+    apply_page_proxy: ApplyPageFn,
+) -> Result<PageProxyStatus, CommandError>
+where
+    PersistFn: FnOnce() -> PersistFut,
+    PersistFut: Future<Output = Result<(), CommandError>>,
+    ApplyPageFn: FnOnce() -> ApplyPageFut,
+    ApplyPageFut: Future<Output = Result<PageProxyStatus, PageErr>>,
+    PageErr: std::fmt::Display,
+{
+    let _serial = apply_lock.lock().await;
+    persist_and_apply_backend().await?;
+    match apply_page_proxy().await {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Saved request proxy settings and updated backend HTTP pool, but failed to apply them to the page"
+            );
+            Ok(PageProxyStatus::ApplyFailed)
+        }
+    }
 }
 
 #[tauri::command]
@@ -260,6 +297,21 @@ pub async fn get_sillytavern_settings(
         .await
         .map_err(map_command_error("Failed to get SillyTavern settings"))?;
     Ok(tauri::ipc::Response::new(result.bytes.to_vec()))
+}
+
+#[tauri::command]
+pub async fn get_world_names(
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, CommandError> {
+    log_command("get_world_names");
+
+    app_state
+        .services
+        .library
+        .settings_service
+        .get_world_names()
+        .await
+        .map_err(map_command_error("Failed to get world names"))
 }
 
 #[tauri::command]
@@ -330,4 +382,126 @@ fn has_agent_retention_settings_update(dto: &UpdateTauriTavernSettingsDto) -> bo
         .as_ref()
         .and_then(|agent| agent.retention.as_ref())
         .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::{Mutex, Notify};
+    use tt_contracts::page_proxy::PageProxyStatus;
+    use tt_domain::errors::DomainError;
+
+    use super::apply_request_proxy_update;
+    use crate::presentation::errors::CommandError;
+
+    #[tokio::test]
+    async fn request_proxy_page_apply_failure_reports_apply_failed_after_persistence() {
+        let lock = Mutex::new(());
+        let status = apply_request_proxy_update(
+            &lock,
+            || async { Ok(()) },
+            || async {
+                Err::<PageProxyStatus, _>(DomainError::InternalError("webview busy".into()))
+            },
+        )
+        .await
+        .expect("persisted update must not masquerade as save failure");
+
+        assert_eq!(status, PageProxyStatus::ApplyFailed);
+    }
+
+    #[tokio::test]
+    async fn request_proxy_persistence_failure_returns_err_and_skips_page_apply() {
+        let lock = Mutex::new(());
+        let page_called = AtomicBool::new(false);
+        let result = apply_request_proxy_update(
+            &lock,
+            || async { Err(CommandError::InternalServerError("disk full".to_string())) },
+            || async {
+                page_called.store(true, Ordering::SeqCst);
+                Ok::<PageProxyStatus, DomainError>(PageProxyStatus::Applied)
+            },
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!page_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn concurrent_request_proxy_updates_serialize_persist_and_page_apply() {
+        let lock = Arc::new(Mutex::new(()));
+        let trace = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let first_in_page_apply = Arc::new(Notify::new());
+        let release_first_page_apply = Arc::new(Notify::new());
+
+        let first = {
+            let lock = Arc::clone(&lock);
+            let trace = Arc::clone(&trace);
+            let first_in_page_apply = Arc::clone(&first_in_page_apply);
+            let release_first_page_apply = Arc::clone(&release_first_page_apply);
+            tokio::spawn(async move {
+                apply_request_proxy_update(
+                    &lock,
+                    || async {
+                        trace.lock().await.push("persist_A");
+                        Ok(())
+                    },
+                    || async {
+                        trace.lock().await.push("page_start_A");
+                        first_in_page_apply.notify_one();
+                        release_first_page_apply.notified().await;
+                        trace.lock().await.push("page_end_A");
+                        Ok::<PageProxyStatus, DomainError>(PageProxyStatus::Applied)
+                    },
+                )
+                .await
+            })
+        };
+
+        first_in_page_apply.notified().await;
+
+        let second = {
+            let lock = Arc::clone(&lock);
+            let trace = Arc::clone(&trace);
+            tokio::spawn(async move {
+                apply_request_proxy_update(
+                    &lock,
+                    || async {
+                        trace.lock().await.push("persist_B");
+                        Ok(())
+                    },
+                    || async {
+                        trace.lock().await.push("page_B");
+                        Ok::<PageProxyStatus, DomainError>(PageProxyStatus::Applied)
+                    },
+                )
+                .await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        assert_eq!(
+            *trace.lock().await,
+            vec!["persist_A", "page_start_A"],
+            "second update must wait until first update finishes page application"
+        );
+
+        release_first_page_apply.notify_one();
+
+        assert_eq!(first.await.unwrap().unwrap(), PageProxyStatus::Applied);
+        assert_eq!(second.await.unwrap().unwrap(), PageProxyStatus::Applied);
+        assert_eq!(
+            *trace.lock().await,
+            vec![
+                "persist_A",
+                "page_start_A",
+                "page_end_A",
+                "persist_B",
+                "page_B"
+            ]
+        );
+    }
 }

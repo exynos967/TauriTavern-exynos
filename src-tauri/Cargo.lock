@@ -9466,6 +9466,7 @@ dependencies = [
  "chrono",
  "fancy-regex 0.19.0",
  "indexmap 2.14.2",
+ "ipnet",
  "rand 0.10.3",
  "regex",
  "serde",

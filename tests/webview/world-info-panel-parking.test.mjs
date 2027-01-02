@@ -112,12 +112,11 @@ test('a same-book entry jump keeps unflushed CodeMirror edits on the next save',
         ...createByteCommitHandlers('world_info', ({ text }) => {
             saved = JSON.parse(text).data;
         }),
-        get_sillytavern_settings: () => encodeJson({ world_names: ['Book'] }),
+        get_world_names: () => ['Book'],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await wi.updateWorldInfoList();
     const entry = uid => ({ ...structuredClone(wi.newWorldInfoEntryTemplate), uid, content: 'Lore' });
     wi.worldInfoCache.set('Book', { entries: { 0: entry(0), 1: entry(1) } });
@@ -197,12 +196,11 @@ test('closing and reopening the WorldInfo drawer restores the selected page and 
 
     const bookName = 'PagedBook';
     const restoreInvoke = stubWindowInvoke(window, {
-        get_sillytavern_settings: () => encodeJson({ world_names: [bookName] }),
+        get_world_names: () => [bookName],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await worldInfo.updateWorldInfoList();
     worldInfo.worldInfoCache.set(bookName, makeBook(30));
 
@@ -347,12 +345,11 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
             if (dto.name === bookB) return encodeJson(makeBook('Beta', 4));
             throw new Error(`Unexpected world info read: ${dto.name}`);
         }),
-        get_sillytavern_settings: () => encodeJson({ world_names: [bookA, bookB] }),
+        get_world_names: () => [bookA, bookB],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) window.__TAURI_INTERNALS__.invoke = origInvoke;
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     await worldInfo.updateWorldInfoList();
     worldInfo.worldInfoCache.set(bookA, makeBook('Alpha', 30));
@@ -476,12 +473,11 @@ test('pending debounced search is cancelled on drawer close and slow book switch
                 entryCount: Object.keys(payload.data?.entries ?? {}).length,
             });
         }),
-        get_sillytavern_settings: () => encodeJson({ world_names: [bookA, bookB] }),
+        get_world_names: () => [bookA, bookB],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     const origToastrError = window.toastr.error.bind(window.toastr);
     window.toastr.error = (...args) => {

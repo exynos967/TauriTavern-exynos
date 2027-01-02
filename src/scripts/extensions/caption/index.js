@@ -293,7 +293,7 @@ async function sendCaptionedMessage(caption, image, mimeType) {
     await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId);
     await context.saveChat();
     if (context.chat[messageId] === message) {
-        context.scrollOnMediaLoad({ defer: true });
+        context.scrollOnMediaLoad();
     }
 }
 

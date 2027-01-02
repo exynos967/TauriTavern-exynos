@@ -27,6 +27,7 @@ import { updateReasoningUI } from '../reasoning.js';
 import { hasItemizedPromptForMessage } from '../itemized-prompts.js';
 import { setAriaRelation } from '../dom-handlers.js';
 import { AudioPlayer } from '../audio-player.js';
+import { isAtChatEnd } from '../../tauri/main/adapters/chat-surface/chat-dom-adapter.js';
 
 /**
  * @typedef {object} MediaState
@@ -340,6 +341,9 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
     const mediaDisplay = hasMedia ? getMediaDisplay(mes) : null;
     const hideMessageText = hasMedia && mes?.extra?.inline_image === false;
 
+    // On a message already in the page, the new image must be loaded before it replaces the old one.
+    const lazyImages = !messageElement[0]?.isConnected && !isAtChatEnd(Number(messageElement.attr('mesid')), rt.chat.length - 1);
+
     /** @type {any[]} */
     const mediaBlocks = [];
     /** @type {Promise<void>[]} */
@@ -375,9 +379,13 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
         template.attr('data-index', index);
 
         const image = template.find('.mes_img');
+        if (lazyImages) {
+            image.attr('loading', 'lazy');
+        }
         image.attr('src', attachment.url);
         image.attr('title', attachment.title || mes.extra.title || '');
-        mediaPromises.push(new Promise((resolve) => {
+        /** @type {Promise<void>} */
+        const settled = new Promise((resolve) => {
             function onLoad() {
                 image.removeAttr('alt');
                 image.removeClass('error');
@@ -394,7 +402,10 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
                 image.off('load').on('load', onLoad);
                 image.off('error').on('error', onError);
             }
-        }));
+        });
+        if (!lazyImages) {
+            mediaPromises.push(settled);
+        }
 
         mediaBlocks.push(template);
         return template;

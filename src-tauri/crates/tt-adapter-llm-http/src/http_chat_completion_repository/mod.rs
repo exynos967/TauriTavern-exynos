@@ -275,6 +275,7 @@ impl HttpChatCompletionRepository {
         }
     }
 
+    /// An empty built-in header is one that is not configured.
     fn apply_extra_headers(
         request: &mut ProviderRequest,
         headers: &HashMap<String, String>,
@@ -292,7 +293,10 @@ impl HttpChatCompletionRepository {
         request: &mut ProviderRequest,
         config: &ChatCompletionApiConfig,
     ) -> Result<(), DomainError> {
-        Self::apply_extra_headers(request, &config.additional_headers)
+        for (name, value) in &config.additional_headers {
+            request.header(name, value)?;
+        }
+        Ok(())
     }
 
     async fn stream_sse_maybe_cache_logged(
@@ -941,12 +945,14 @@ mod tests {
 
     #[test]
     fn additional_headers_replace_existing_header_values() {
-        let config = config(None, &[("Authorization", "Bearer final")]);
+        for authorization in ["Bearer final", ""] {
+            let config = config(None, &[("Authorization", authorization)]);
 
-        let mut request = request();
-        HttpChatCompletionRepository::apply_authorization(&mut request, &config).unwrap();
-        HttpChatCompletionRepository::apply_additional_headers(&mut request, &config).unwrap();
+            let mut request = request();
+            HttpChatCompletionRepository::apply_authorization(&mut request, &config).unwrap();
+            HttpChatCompletionRepository::apply_additional_headers(&mut request, &config).unwrap();
 
-        assert_eq!(request.header_value("authorization"), Some("Bearer final"));
+            assert_eq!(request.header_value("authorization"), Some(authorization));
+        }
     }
 }

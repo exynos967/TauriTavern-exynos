@@ -39,7 +39,7 @@ pub use sqlite_preset_repository::{
 pub use sqlite_settings_repository::{
     META_LEGACY_MOVING_UI_MIGRATED, SqliteSettingsRepository, list_sorted_world_names,
     load_native_settings_from_sqlite, load_tauritavern_settings_for_data_root,
-    load_tauritavern_settings_for_data_root_with_progress,
+    load_tauritavern_settings_for_data_root_with_progress, read_request_proxy_readonly,
 };
 
 struct VecByteReader {

@@ -372,14 +372,11 @@ test('WorldInfo honors deferred $.fn.append capture with jump reveal, ignores pa
     expect(window.document.querySelectorAll('#WIMultiSelector .select2-container')).toHaveLength(0);
 
     const restoreInvoke = stubWindowInvoke(window, {
-        get_sillytavern_settings: () => new window.TextEncoder().encode(JSON.stringify({
-            world_names: ['CapturedBook', 'VirtualBook'],
-        })),
+        get_world_names: () => ['CapturedBook', 'VirtualBook'],
     });
     onTestFinished(() => {
         if (window.__TAURI_INTERNALS__) restoreInvoke();
     });
-    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await wi.updateWorldInfoList();
 
     // When the extension later un-hides #world_info, focusing it initializes stock Select2 and quick-select click binding,

@@ -91,6 +91,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::runtime_paths_commands::pick_data_root,
         super::settings_commands::commit_settings_sections,
         super::settings_commands::get_sillytavern_settings,
+        super::settings_commands::get_world_names,
         super::settings_commands::create_settings_snapshot,
         super::settings_commands::get_settings_snapshots,
         super::settings_commands::load_settings_snapshot,

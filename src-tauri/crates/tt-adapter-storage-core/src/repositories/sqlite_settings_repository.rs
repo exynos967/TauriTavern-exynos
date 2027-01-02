@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -40,8 +40,10 @@ use tt_domain::models::settings::revision::{
     UserSettingsRevision, try_apply_global_variable_ops, validate_variable_payload_size,
 };
 use tt_domain::models::settings::{
-    ChatBackupSettings, DynamicThemeSettings, SettingsSnapshot, TauriTavernSettings,
+    ChatBackupSettings, DynamicThemeSettings, RequestProxySettings, SettingsSnapshot,
+    TauriTavernSettings,
 };
+use tt_ports::database::SQLITE_IMPORT_STATE_FILE;
 use tt_ports::repositories::settings_repository::{
     PresetsSettingsSnapshot, SettingsAggregateSignature, SettingsCommitResult, SettingsRepository,
     StoredUserSettings,
@@ -1339,6 +1341,120 @@ pub fn load_tauritavern_settings_for_data_root_with_progress(
 
     let settings = load_native_settings_from_sqlite(&library, initial_settings)?;
     Ok((settings, Some(library)))
+}
+
+/// Lightweight strictly read-only lookup of `request_proxy` used before window creation.
+///
+/// Guarantees:
+/// - Never creates `_tauritavern/` or `library.db`.
+/// - Never opens a SQLite write connection, runs schema migrations, executes `VACUUM`,
+///   or performs interrupted archive-import recovery.
+/// - Safely returns `RequestProxySettings::default()` when no settings exist yet or when
+///   `native_settings` has not been created yet.
+pub fn read_request_proxy_readonly(data_root: &Path) -> Result<RequestProxySettings, DomainError> {
+    let db_path = crate::sqlite::library_db_path(data_root);
+    if db_path
+        .parent()
+        .is_some_and(|private_root| private_root.join(SQLITE_IMPORT_STATE_FILE).exists())
+    {
+        return Ok(RequestProxySettings::default());
+    }
+
+    if !db_path.is_file() {
+        return read_legacy_flat_request_proxy(&data_root.join("default-user"));
+    }
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&db_path, flags).map_err(|error| {
+        map_sqlite_error(
+            &format!("Open read-only SQLite settings at {}", db_path.display()),
+            error,
+        )
+    })?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
+        .map_err(|error| map_sqlite_error("Configure read-only SQLite settings PRAGMAs", error))?;
+
+    let flat_migration_completed = if sqlite_table_exists(&conn, "schema_meta")? {
+        let state: Option<String> = conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = ?1",
+                [crate::sqlite::migration::META_FLAT_MIGRATION_STATE],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| map_sqlite_error("Read schema_meta flat migration state", error))?;
+        state.as_deref() == Some(crate::sqlite::migration::MIGRATION_STATE_COMPLETED)
+    } else {
+        false
+    };
+
+    if !flat_migration_completed && crate::sqlite::migration::has_legacy_flat_data(data_root)? {
+        return read_legacy_flat_request_proxy(&data_root.join("default-user"));
+    }
+
+    if !sqlite_table_exists(&conn, "native_settings")? {
+        return Ok(RequestProxySettings::default());
+    }
+
+    let stored_core: Option<String> = conn
+        .query_row(
+            "SELECT raw_json FROM native_settings WHERE key = 'tauritavern'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| map_sqlite_error("Read native tauritavern settings (read-only)", error))?;
+
+    match stored_core {
+        Some(text) => parse_request_proxy_from_native_json(&text, "SQLite native_settings"),
+        None => Ok(RequestProxySettings::default()),
+    }
+}
+
+fn sqlite_table_exists(conn: &Connection, table_name: &str) -> Result<bool, DomainError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| map_sqlite_error("Inspect sqlite_master table existence", error))?;
+    Ok(exists.is_some())
+}
+
+fn read_legacy_flat_request_proxy(
+    settings_dir: &Path,
+) -> Result<RequestProxySettings, DomainError> {
+    let path = settings_dir.join("tauritavern-settings.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_request_proxy_from_native_json(&text, &path.display().to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(RequestProxySettings::default())
+        }
+        Err(error) => Err(DomainError::InternalError(format!(
+            "Failed to read {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn parse_request_proxy_from_native_json(
+    text: &str,
+    source: &str,
+) -> Result<RequestProxySettings, DomainError> {
+    #[derive(serde::Deserialize)]
+    struct RequestProxyOnly {
+        #[serde(default)]
+        request_proxy: RequestProxySettings,
+    }
+
+    let parsed: RequestProxyOnly = serde_json::from_str(text).map_err(|error| {
+        DomainError::InvalidData(format!(
+            "Invalid request proxy settings in {source}: {error}"
+        ))
+    })?;
+    Ok(parsed.request_proxy)
 }
 
 pub fn load_native_settings_from_sqlite(
@@ -3902,5 +4018,90 @@ mod tests {
         let persisted_core = JsonDocument::parse(persisted_core_raw.as_bytes()).unwrap();
         assert!(persisted_core.get_raw("oai_settings").is_none());
         assert!(persisted_core.get_raw("main_api").is_none());
+    }
+
+    #[test]
+    fn read_request_proxy_readonly_reads_old_schema_without_migrating_or_mutating() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("create seed library");
+        library
+            .with_tx(|tx| {
+                let raw = serde_json::json!({
+                    "request_proxy": {
+                        "enabled": true,
+                        "url": "http://127.0.0.1:7890",
+                        "bypass": ["localhost", "192.168.*"]
+                    }
+                })
+                .to_string();
+                write_native_setting(tx, "tauritavern", &raw, now_epoch_ms(), "seed proxy")?;
+                tx.pragma_update(None, "user_version", 4i64)
+                    .map_err(|e| map_sqlite_error("downgrade user_version", e))?;
+                Ok(())
+            })
+            .expect("seed old schema database");
+        library.close_all_connections().expect("close seed library");
+        drop(library);
+
+        let db_path = crate::sqlite::library_db_path(temp.path());
+        let before_bytes = std::fs::read(&db_path).expect("read db before");
+
+        let proxy = read_request_proxy_readonly(temp.path()).expect("read request proxy read-only");
+        assert!(proxy.enabled);
+        assert_eq!(proxy.url, "http://127.0.0.1:7890");
+        assert_eq!(proxy.bypass, ["localhost", "192.168.*"]);
+
+        let after_bytes = std::fs::read(&db_path).expect("read db after");
+        assert_eq!(
+            before_bytes, after_bytes,
+            "library.db bytes must not change"
+        );
+
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("reopen read-only");
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("query user_version");
+        assert_eq!(version, 4, "user_version must remain untouched");
+    }
+
+    #[test]
+    fn read_request_proxy_readonly_handles_empty_dir_missing_table_and_legacy_flat() {
+        let empty = tempfile::tempdir().expect("create empty temp dir");
+        let default_proxy =
+            read_request_proxy_readonly(empty.path()).expect("read from empty data root");
+        assert!(!default_proxy.enabled);
+        assert!(!crate::sqlite::library_db_path(empty.path()).exists());
+        assert!(!empty.path().join("_tauritavern").exists());
+
+        // Legacy flat file without library.db
+        let default_user = empty.path().join("default-user");
+        std::fs::create_dir_all(&default_user).expect("create default-user");
+        std::fs::write(
+            default_user.join("tauritavern-settings.json"),
+            r#"{"request_proxy":{"enabled":true,"url":"socks5://127.0.0.1:1080","bypass":["example.com"]}}"#,
+        )
+        .expect("write legacy flat settings");
+        let flat_proxy = read_request_proxy_readonly(empty.path()).expect("read legacy flat proxy");
+        assert!(flat_proxy.enabled);
+        assert_eq!(flat_proxy.url, "socks5://127.0.0.1:1080");
+        assert_eq!(flat_proxy.bypass, ["example.com"]);
+        assert!(!crate::sqlite::library_db_path(empty.path()).exists());
+
+        // Database without native_settings table
+        let bare = tempfile::tempdir().expect("create bare db dir");
+        let db_path = crate::sqlite::library_db_path(bare.path());
+        std::fs::create_dir_all(db_path.parent().unwrap()).expect("create private dir");
+        let conn = Connection::open(&db_path).expect("create bare sqlite file");
+        conn.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+            .expect("create unrelated table");
+        drop(conn);
+
+        let missing_table_proxy =
+            read_request_proxy_readonly(bare.path()).expect("read db without native_settings");
+        assert!(!missing_table_proxy.enabled);
     }
 }

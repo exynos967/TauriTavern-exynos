@@ -820,6 +820,10 @@ impl SettingsService {
         Ok(response)
     }
 
+    pub async fn get_world_names(&self) -> Result<Vec<String>, ApplicationError> {
+        Ok(self.settings_repository.get_world_names().await?)
+    }
+
     async fn build_sillytavern_settings_response(
         &self,
     ) -> Result<SillyTavernSettingsResponseDto, ApplicationError> {
@@ -842,21 +846,26 @@ impl SettingsService {
         };
 
         let other_collections = async {
-            let (themes, moving_ui_presets, quick_reply_presets, world_names) = tokio::try_join!(
+            let (themes, moving_ui_presets, quick_reply_presets) = tokio::try_join!(
                 self.settings_repository.get_themes(),
                 self.settings_repository.get_moving_ui_presets(),
                 self.settings_repository.get_quick_reply_presets(),
-                self.settings_repository.get_world_names(),
             )?;
 
-            Ok::<_, ApplicationError>((themes, moving_ui_presets, quick_reply_presets, world_names))
+            Ok::<_, ApplicationError>((themes, moving_ui_presets, quick_reply_presets))
         };
 
         let (
             (settings_json, tauritavern_settings_revision),
             presets_snapshot,
-            (themes, moving_ui_presets, quick_reply_presets, world_names),
-        ) = tokio::try_join!(settings_json, presets_snapshot, other_collections)?;
+            (themes, moving_ui_presets, quick_reply_presets),
+            world_names,
+        ) = tokio::try_join!(
+            settings_json,
+            presets_snapshot,
+            other_collections,
+            self.get_world_names(),
+        )?;
 
         let response = SillyTavernSettingsResponseDto {
             settings: settings_json,

@@ -256,7 +256,7 @@ import {
 } from './scripts/utils.js';
 import { debounce_timeout, IGNORE_SYMBOL, inject_ids, MEDIA_SOURCE, MEDIA_TYPE, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
 
-import { activateDeferredThirdPartyExtensions, activateRequiredChatSurfaceExtensions, activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, ChatSurfaceRendererConflictError, doDailyExtensionUpdatesCheck, extension_settings, flushPendingMetadataSave, initExtensions, isCodeRenderDelegatedToThirdPartyRenderer, isPromptTemplateDelegatedToThirdParty, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
+import { activateDeferredThirdPartyExtensions, activateRequiredChatSurfaceExtensions, activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, ChatSurfaceRendererConflictError, doDailyExtensionUpdatesCheck, extension_settings, flushPendingMetadataSave, initExtensions, isCodeRenderDelegatedToThirdPartyRenderer, isPromptTemplateDelegatedToThirdParty, primeQuickReplySets, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
 import { CONNECT_API_MAP, initDefaultSlashCommands, initSlashCommandAutoComplete, isExecutingCommandsFromChatInput, pauseScriptExecution, stopScriptExecution, UNIQUE_APIS } from './scripts/slash-commands.js';
 import { initMacroAutoComplete } from './scripts/autocomplete/MacroAutoComplete.js';
 import {
@@ -1923,6 +1923,7 @@ async function firstLoadInit() {
         await initPresetManager();
         await initSystemMessages();
         await applySettingsSnapshot(settingsSnapshot);
+        primeQuickReplySets(settingsSnapshot.quickReplyPresets);
         void prefetchBackgrounds();
         syncMobileImmersiveFullscreenUi();
         initKeyboard();
@@ -3086,6 +3087,7 @@ export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = 
 }
 
 let mediaScrollTimer;
+let mediaScrollFallbackTimer;
 let mediaScrollController;
 let openingLayoutObserver;
 
@@ -3108,7 +3110,7 @@ function followOpeningLayout(isCurrent) {
     // The virtualizer owns its geometry. Classic rows can still reflow after
     // media load (extension CSS, regex refreshes and embedded pages).
     if (shouldUseBoundedChatSurface() || power_user.waifuMode || typeof ResizeObserver !== 'function') {
-        scrollOnMediaLoad({ defer: true });
+        scrollOnMediaLoad();
         return;
     }
     const root = chatElement[0];
@@ -3127,48 +3129,43 @@ function followOpeningLayout(isCurrent) {
 
 function cancelMediaScroll() {
     clearTimeout(mediaScrollTimer);
+    clearTimeout(mediaScrollFallbackTimer);
     mediaScrollController?.abort();
     mediaScrollController = null;
 }
 
-/**
- * One wait belongs to the current chat, even if an attachment reports both load and error.
- * @param {{ defer?: boolean }} [options] Wait for pending media blocks to join the DOM.
- */
-export function scrollOnMediaLoad(options) {
+export function scrollOnMediaLoad() {
     cancelMediaScroll();
-    if (options?.defer) {
-        mediaScrollTimer = setTimeout(scrollOnMediaLoad, debounce_timeout.short);
-        return;
-    }
-
-    const media = chatElement[0].querySelectorAll('.mes_block img, .mes_block video, .mes_block audio');
-    if (!media.length) return;
-    const pending = new Set();
-    for (const element of media) {
-        if (element instanceof HTMLImageElement ? !element.complete : element.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-            pending.add(element);
+    const media = '.mes_block img, .mes_block video, .mes_block audio';
+    const controller = new AbortController();
+    mediaScrollController = controller;
+    const { signal } = controller;
+    const options = { capture: true, passive: true, signal };
+    const stop = () => {
+        if (mediaScrollController === controller) {
+            cancelMediaScroll();
+        } else {
+            controller.abort();
         }
-    }
-    if (!pending.size) {
-        alignOpeningChat();
-        return;
-    }
+    };
+    const followEnd = () => requestAnimationFrame(() => {
+        if (!signal.aborted && !isChatScrollUserInteracting) scrollChatToBottom();
+    });
 
-    const maxWait = 1000;
-    const deadline = Date.now() + maxWait;
-    mediaScrollController = new AbortController();
-    const { signal } = mediaScrollController;
-    function settled(event) {
-        if (!pending.delete(event.currentTarget) || pending.size) return;
-        cancelMediaScroll();
-        if (Date.now() <= deadline) alignOpeningChat();
+    // Messages skipped by content-visibility can shrink, so a lower scroll position does not mean the reader moved.
+    for (const type of ['wheel', 'pointerdown', 'keydown']) {
+        chatElement[0].addEventListener(type, stop, options);
     }
-    for (const element of pending) {
-        element.addEventListener(element instanceof HTMLImageElement ? 'load' : 'loadeddata', settled, { signal });
-        element.addEventListener('error', settled, { signal });
+    for (const type of ['load', 'loadeddata', 'error']) {
+        chatElement[0].addEventListener(type, event => {
+            if (event.target instanceof Element && event.target.matches(media)) followEnd();
+        }, options);
     }
-    mediaScrollTimer = setTimeout(cancelMediaScroll, maxWait);
+    // An attachment that loads before it is put into its message gives the chat no load event.
+    mediaScrollFallbackTimer = setTimeout(() => {
+        if (!signal.aborted && chatElement[0].querySelector(media)) followEnd();
+    }, debounce_timeout.short);
+    mediaScrollTimer = setTimeout(stop, 1000);
 }
 
 /**
@@ -3230,6 +3227,16 @@ export async function clearChat({ clearData = false } = {}) {
 
 export async function deleteLastMessage() {
     await deleteMessage(chat.length - 1);
+}
+
+/** @param {HTMLElement | null | undefined} element */
+function deletionLeavesReaderAtEnd(element) {
+    const root = chatElement[0];
+    const below = root.scrollHeight - root.scrollTop - root.clientHeight;
+    if (!element) return below < 5;
+    const { top, bottom } = element.getBoundingClientRect();
+    const removed = Math.max(0, bottom - Math.max(top, root.getBoundingClientRect().top));
+    return below - removed < 5;
 }
 
 /**
@@ -3309,10 +3316,16 @@ export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfi
         return false;
     }
 
+    const staysAtEnd = deletionLeavesReaderAtEnd(chatSurface.getMessageElement(index) ?? element);
     deleteItemizedPromptForMessage(index);
     chat_metadata.tainted = true;
 
     updateViewMessageIds();
+    // Messages joining the rendered end replace their estimated height.
+    if (staysAtEnd) {
+        setChatScrollTop(getChatScrollHeight());
+        scrollOnMediaLoad();
+    }
     scheduleDebouncedGranularChatSave(
         { kind: 'delete', msgIndices: [index] },
         () => saveChatMessageDelete([index]),
@@ -7885,24 +7898,7 @@ function reloadLoop() {
     }
 }
 
-/** @type {any[] | null} */
-let startupQuickReplyPresets = null;
-
-/**
- * Returns quick reply presets captured during startup settings load once,
- * avoiding a redundant startup `/api/settings/get` round-trip.
- * @returns {any[] | null}
- */
-export function consumeStartupQuickReplyPresets() {
-    const presets = startupQuickReplyPresets;
-    startupQuickReplyPresets = null;
-    return presets;
-}
-
 async function applySettingsSnapshot(data, initLoaderHandle = null) {
-    if (Array.isArray(data?.quickReplyPresets)) {
-        startupQuickReplyPresets = data.quickReplyPresets;
-    }
     let needsMainApiMigration = false;
     if (data.result != 'file not find' && data.settings) {
         settings = JSON.parse(data.settings);
@@ -10450,6 +10446,7 @@ jQuery(async function () {
                 void cleanupDeletedMessageStates(deletedMessages, saved, sessionGuard);
                 await saved;
                 setChatScrollTop(getChatScrollHeight());
+                scrollOnMediaLoad();
                 await eventSource.emit(event_types.MESSAGE_DELETED, chat.length);
             } else {
                 console.log('No message selected for deletion');
