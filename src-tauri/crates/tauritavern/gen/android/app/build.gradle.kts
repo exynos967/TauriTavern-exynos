@@ -1,5 +1,6 @@
-import java.util.Properties
+import java.io.File
 import java.io.FileInputStream
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
@@ -29,16 +30,39 @@ android {
     }
     signingConfigs {
         create("release") {
-            val keystorePropertiesFile = rootProject.file("keystore.properties")
-            val keystoreProperties = Properties()
-            if (keystorePropertiesFile.exists()) {
-                keystoreProperties.load(FileInputStream(keystorePropertiesFile))
-            }
+            val keystorePropertiesFile = listOfNotNull(
+                rootProject.file("keystore.properties"),
+                System.getenv("ANDROID_KEYSTORE_PROPERTIES")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let(::File),
+                File(
+                    System.getProperty("user.home"),
+                    ".config/android-signing/keystore.properties"
+                ),
+            ).firstOrNull { it.isFile }
 
-            keyAlias = keystoreProperties["keyAlias"] as String
-            keyPassword = keystoreProperties["password"] as String
-            storeFile = file(keystoreProperties["storeFile"] as String)
-            storePassword = keystoreProperties["password"] as String
+            if (keystorePropertiesFile != null) {
+                val keystoreProperties = Properties().apply {
+                    FileInputStream(keystorePropertiesFile).use { load(it) }
+                }
+                val alias = keystoreProperties.getProperty("keyAlias")?.trim().orEmpty()
+                val pass = keystoreProperties.getProperty("password") ?: ""
+                val storeFilePath = keystoreProperties.getProperty("storeFile")?.trim().orEmpty()
+                if (alias.isNotEmpty() && pass.isNotEmpty() && storeFilePath.isNotEmpty()) {
+                    val rawStoreFile = File(storeFilePath)
+                    keyAlias = alias
+                    keyPassword = pass
+                    storeFile = if (rawStoreFile.isAbsolute) {
+                        rawStoreFile
+                    } else {
+                        keystorePropertiesFile.parentFile?.resolve(storeFilePath)
+                            ?.takeIf { it.exists() }
+                            ?: file(storeFilePath)
+                    }
+                    storePassword = pass
+                }
+            }
             // Some OEM installers read the v1 (JAR) certificate even though Android 7+ ignores it.
             enableV1Signing = true
             enableV2Signing = true
