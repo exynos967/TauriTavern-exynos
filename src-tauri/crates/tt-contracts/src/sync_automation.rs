@@ -1,10 +1,13 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
-use ttsync_contract::dataset::DatasetSelection;
+use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
 use ttsync_contract::sync::SyncMode;
 
 pub const SYNC_AUTOMATION_COLD_START_DELAY_SECS: u64 = 45;
 pub const SYNC_AUTOMATION_MIN_INTERVAL_MINUTES: u16 = 5;
 pub const SYNC_AUTOMATION_MAX_INTERVAL_MINUTES: u16 = 1440;
+pub const POLICY_MIGRATION_EXCLUDED_DATASET_IDS: [&str; 2] = ["secrets.api_keys", "backups"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -93,6 +96,41 @@ pub struct SyncAutomationToastEvent {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_run_at_ms: Option<u64>,
+}
+
+pub fn migrate_legacy_scheduled_sync_rule(
+    rule: &mut ScheduledSyncRule,
+    supported_dataset_ids: &[String],
+    default_selection: DatasetSelection,
+) -> Option<u32> {
+    if rule.selection.policy_version == DATASET_POLICY_VERSION {
+        return None;
+    }
+
+    let previous_version = rule.selection.policy_version;
+    let supported: HashSet<&str> = supported_dataset_ids.iter().map(String::as_str).collect();
+    let mut seen = HashSet::<&str>::new();
+    let filtered: Vec<String> = rule
+        .selection
+        .dataset_ids
+        .iter()
+        .filter(|id| {
+            let id_str = id.as_str();
+            !POLICY_MIGRATION_EXCLUDED_DATASET_IDS.contains(&id_str)
+                && supported.contains(id_str)
+                && seen.insert(id_str)
+        })
+        .cloned()
+        .collect();
+    let dataset_ids = if filtered.is_empty() {
+        default_selection.dataset_ids
+    } else {
+        filtered
+    };
+
+    rule.enabled = false;
+    rule.selection = DatasetSelection::new(DATASET_POLICY_VERSION, dataset_ids);
+    Some(previous_version)
 }
 
 fn default_interval_minutes() -> u16 {

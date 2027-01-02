@@ -41,6 +41,7 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         LSRequiresIPhoneOS: true
+        NSCameraUsageDescription: "LumenTavern uses the camera to scan pairing QR codes for LAN Sync and LT-Sync servers."
         NSBonjourServices: ["_tauritavern._tcp"]
         UILaunchStoryboardName: LaunchScreen
         UIRequiredDeviceCapabilities: [arm64, metal]

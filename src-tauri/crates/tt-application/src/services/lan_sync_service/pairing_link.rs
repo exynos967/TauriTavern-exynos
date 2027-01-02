@@ -13,7 +13,7 @@ pub(super) fn build_pair_uri(
 ) -> Result<String, DomainError> {
     validate_https_base_url(base_url)?;
 
-    let mut uri = Url::parse("tauritavern://lan-sync/pair")
+    let mut uri = Url::parse("lumentavern://lan-sync/pair")
         .map_err(|error| DomainError::InternalError(error.to_string()))?;
 
     uri.query_pairs_mut()
@@ -33,7 +33,7 @@ pub(super) struct ParsedPairUri {
 
 pub(super) fn parse_pair_uri(pair_uri: &str) -> Result<ParsedPairUri, DomainError> {
     let uri = Url::parse(pair_uri).map_err(|error| DomainError::InvalidData(error.to_string()))?;
-    if uri.scheme() != "tauritavern" || uri.host_str() != Some("lan-sync") || uri.path() != "/pair"
+    if uri.scheme() != "lumentavern" || uri.host_str() != Some("lan-sync") || uri.path() != "/pair"
     {
         return Err(DomainError::InvalidData(
             "Pair URI is not a LAN Sync pairing link".to_string(),
@@ -190,6 +190,11 @@ mod tests {
         let id = parse_device_id("550e8400-e29b-41d4-a716-446655440000").unwrap();
         let uri = build_pair_uri("https://127.0.0.1:50000", &id, "spki").expect("build pair uri");
 
+        assert!(
+            uri.starts_with("lumentavern://lan-sync/pair?v=2&"),
+            "unexpected pair uri: {uri}"
+        );
+
         let parsed = parse_pair_uri(&uri).expect("parse pair uri");
 
         assert_eq!(parsed.base_url, "https://127.0.0.1:50000");
@@ -228,7 +233,17 @@ mod tests {
     fn pair_uri_rejects_legacy_version() {
         assert!(matches!(
             parse_pair_uri(
-                "tauritavern://lan-sync/pair?v=1&addr=http%3A%2F%2F127.0.0.1%3A50000&pair_code=x"
+                "lumentavern://lan-sync/pair?v=1&addr=http%3A%2F%2F127.0.0.1%3A50000&pair_code=x"
+            ),
+            Err(DomainError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn pair_uri_rejects_legacy_tauritavern_scheme() {
+        assert!(matches!(
+            parse_pair_uri(
+                "tauritavern://lan-sync/pair?v=2&url=https%3A%2F%2F127.0.0.1%3A50000&spki=pin"
             ),
             Err(DomainError::InvalidData(_))
         ));
@@ -252,7 +267,7 @@ mod tests {
     #[test]
     fn pair_uri_accepts_an_address_without_device_id() {
         let parsed = parse_pair_uri(
-            "tauritavern://lan-sync/pair?v=2&url=https%3A%2F%2F127.0.0.1%3A50000&spki=pin",
+            "lumentavern://lan-sync/pair?v=2&url=https%3A%2F%2F127.0.0.1%3A50000&spki=pin",
         )
         .expect("address-only pairing link");
         assert_eq!(parsed.device_id, None);

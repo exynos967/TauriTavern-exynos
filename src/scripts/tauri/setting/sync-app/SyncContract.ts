@@ -62,6 +62,7 @@ export type SyncTtSyncServer = {
     alias: string;
     baseUrl: string;
     permissions: {
+        read?: boolean;
         write?: boolean;
         mirror_delete?: boolean;
     };

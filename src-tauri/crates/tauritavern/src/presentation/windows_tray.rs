@@ -57,7 +57,7 @@ pub fn install_windows_tray(
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip("TauriTavern")
+        .tooltip("LumenTavern")
         .menu(&menu)
         .on_menu_event(move |_app, event| match event.id().as_ref() {
             MENU_SHOW_ID => {

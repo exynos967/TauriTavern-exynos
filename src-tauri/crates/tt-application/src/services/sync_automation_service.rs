@@ -4,7 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify};
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
+use ttsync_contract::dataset::DATASET_POLICY_VERSION;
+#[cfg(test)]
+use ttsync_contract::dataset::DatasetSelection;
 use ttsync_contract::peer::DeviceId;
+use ttsync_core::dataset::{lumen_tavern_default_selection, supported_dataset_ids};
 
 use crate::services::lan_sync_service::LanSyncService;
 use crate::services::sync_job_coordinator::SyncJobCoordinator;
@@ -17,6 +21,7 @@ use tt_contracts::sync::{
 use tt_contracts::sync_automation::{
     SYNC_AUTOMATION_COLD_START_DELAY_SECS, ScheduledSyncRule, SyncAutomationConfig,
     SyncAutomationStatus, SyncAutomationTarget, SyncAutomationToastEvent, SyncAutomationToastLevel,
+    migrate_legacy_scheduled_sync_rule,
 };
 use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::LanServerSettings;
@@ -254,6 +259,10 @@ impl SyncAutomationService {
                 .load_or_create_sync_preferences()
                 .await?
                 .manual_default_mode;
+        }
+
+        if migrate_legacy_policy_selection(&mut loaded.rule) {
+            loaded.rewrite_canonical = true;
         }
 
         validate_scheduled_sync_rule(&loaded.rule)?;
@@ -596,6 +605,23 @@ async fn wait_or_cancel(cancel: &CancellationToken, duration: Duration) -> bool 
 
 fn parse_device_id(value: &str) -> Result<DeviceId, DomainError> {
     DeviceId::new(value.to_string()).map_err(|error| DomainError::InvalidData(error.to_string()))
+}
+
+fn migrate_legacy_policy_selection(rule: &mut ScheduledSyncRule) -> bool {
+    let supported = supported_dataset_ids();
+    let Some(previous_version) =
+        migrate_legacy_scheduled_sync_rule(rule, &supported, lumen_tavern_default_selection())
+    else {
+        return false;
+    };
+
+    tracing::warn!(
+        previous_policy_version = previous_version,
+        target_policy_version = DATASET_POLICY_VERSION,
+        dataset_count = rule.selection.dataset_ids.len(),
+        "Migrated legacy sync automation selection to current dataset policy and paused auto-sync"
+    );
+    true
 }
 
 fn interval_ms(interval_minutes: u16) -> u64 {
@@ -1704,5 +1730,236 @@ mod tests {
                 .as_deref()
                 .is_some_and(|d| d.contains("remote timeout"))
         );
+    }
+
+    #[tokio::test]
+    async fn policy_v1_automation_rules_pause_safely_migrate_and_persist_canonical() {
+        let target = Some(SyncAutomationTarget::Tt {
+            server_device_id: "22222222-2222-4222-8222-222222222222".to_string(),
+        });
+
+        // Case 1: enabled=true with mixed supported + legacy/unknown dataset IDs.
+        let enabled_repo = Arc::new(LiveTestRuleRepository::new(ScheduledSyncRule {
+            enabled: true,
+            interval_minutes: 15,
+            target: target.clone(),
+            sync_mode: SyncMode::Incremental,
+            selection: DatasetSelection::new(
+                1,
+                vec![
+                    "settings.core".to_string(),
+                    "legacy.v1.unknown".to_string(),
+                    "chat.character.history".to_string(),
+                    "settings.core".to_string(),
+                ],
+            ),
+            require_bundle_zstd: true,
+        }));
+        let service_enabled = service_with_repositories(
+            enabled_repo.clone(),
+            Arc::new(NoopLanSettingsRepository(OverwritePolicy::Exact)),
+        );
+        let config_enabled = service_enabled
+            .get_config()
+            .await
+            .expect("legacy enabled policy v1 rule must migrate cleanly");
+        assert!(!config_enabled.auto_sync_enabled);
+        assert_eq!(
+            config_enabled.selection.policy_version,
+            DATASET_POLICY_VERSION
+        );
+        assert_eq!(
+            config_enabled.selection.dataset_ids,
+            vec![
+                "settings.core".to_string(),
+                "chat.character.history".to_string(),
+            ]
+        );
+        assert!(
+            !config_enabled
+                .selection
+                .dataset_ids
+                .iter()
+                .any(|id| id == "secrets.api_keys" || id == "backups")
+        );
+        assert_eq!(
+            enabled_repo
+                .save_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "migrated policy v1 rule must be persisted canonically"
+        );
+        assert!(validate_sync_automation_config(&config_enabled).is_ok());
+
+        // Case 2: enabled=false with ONLY unknown/legacy dataset IDs falls back to safe defaults.
+        let disabled_repo = Arc::new(LiveTestRuleRepository::new(ScheduledSyncRule {
+            enabled: false,
+            interval_minutes: 30,
+            target: None,
+            sync_mode: SyncMode::Mirror,
+            selection: DatasetSelection::new(
+                1,
+                vec![
+                    "legacy.removed".to_string(),
+                    "tauritavern.default".to_string(),
+                ],
+            ),
+            require_bundle_zstd: true,
+        }));
+        let service_disabled = service_with_repositories(
+            disabled_repo.clone(),
+            Arc::new(NoopLanSettingsRepository(OverwritePolicy::Exact)),
+        );
+        let config_disabled = service_disabled
+            .get_config()
+            .await
+            .expect("legacy disabled policy v1 rule must migrate cleanly");
+        assert!(!config_disabled.auto_sync_enabled);
+        assert_eq!(config_disabled.selection, lumen_tavern_default_selection());
+        assert!(
+            !config_disabled
+                .selection
+                .dataset_ids
+                .iter()
+                .any(|id| id == "secrets.api_keys" || id == "backups")
+        );
+        assert_eq!(
+            disabled_repo
+                .save_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert!(validate_sync_automation_config(&config_disabled).is_ok());
+    }
+
+    #[tokio::test]
+    async fn policy_v1_migration_excludes_sensitive_datasets_and_preserves_explicit_v2_selection() {
+        let target = Some(SyncAutomationTarget::Tt {
+            server_device_id: "22222222-2222-4222-8222-222222222222".to_string(),
+        });
+
+        // (a) Legacy Policy v1 rule with ["settings.core", "secrets.api_keys", "backups"]
+        //     keeps ONLY ["settings.core"], pauses auto-sync, bumps policy_version, and persists.
+        let mixed_sensitive_repo = Arc::new(LiveTestRuleRepository::new(ScheduledSyncRule {
+            enabled: true,
+            interval_minutes: 15,
+            target: target.clone(),
+            sync_mode: SyncMode::Incremental,
+            selection: DatasetSelection::new(
+                1,
+                vec![
+                    "settings.core".to_string(),
+                    "secrets.api_keys".to_string(),
+                    "backups".to_string(),
+                ],
+            ),
+            require_bundle_zstd: true,
+        }));
+        let mixed_service = service_with_repositories(
+            mixed_sensitive_repo.clone(),
+            Arc::new(NoopLanSettingsRepository(OverwritePolicy::Exact)),
+        );
+        let mixed_config = mixed_service
+            .get_config()
+            .await
+            .expect("v1 rule with mixed sensitive datasets must migrate cleanly");
+        assert!(!mixed_config.auto_sync_enabled);
+        assert_eq!(
+            mixed_config.selection.policy_version,
+            DATASET_POLICY_VERSION
+        );
+        assert_eq!(
+            mixed_config.selection.dataset_ids,
+            vec!["settings.core".to_string()]
+        );
+        assert_eq!(
+            mixed_sensitive_repo
+                .save_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert!(validate_sync_automation_config(&mixed_config).is_ok());
+
+        // (b) Legacy Policy v1 rule with ONLY ["secrets.api_keys", "backups"] falls back to
+        //     lumen_tavern_default_selection(), pauses auto-sync, bumps policy_version, and persists.
+        let sensitive_only_repo = Arc::new(LiveTestRuleRepository::new(ScheduledSyncRule {
+            enabled: true,
+            interval_minutes: 20,
+            target: target.clone(),
+            sync_mode: SyncMode::Incremental,
+            selection: DatasetSelection::new(
+                1,
+                vec!["secrets.api_keys".to_string(), "backups".to_string()],
+            ),
+            require_bundle_zstd: true,
+        }));
+        let sensitive_only_service = service_with_repositories(
+            sensitive_only_repo.clone(),
+            Arc::new(NoopLanSettingsRepository(OverwritePolicy::Exact)),
+        );
+        let sensitive_only_config = sensitive_only_service
+            .get_config()
+            .await
+            .expect("v1 rule with only sensitive datasets must fall back cleanly");
+        assert!(!sensitive_only_config.auto_sync_enabled);
+        assert_eq!(
+            sensitive_only_config.selection,
+            lumen_tavern_default_selection()
+        );
+        assert_eq!(
+            sensitive_only_repo
+                .save_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert!(validate_sync_automation_config(&sensitive_only_config).is_ok());
+
+        // (c) Current Policy v2 rule explicitly selecting ["settings.core", "secrets.api_keys", "backups"]
+        //     with enabled=true remains completely untouched (enabled stays true, sensitive IDs stay intact,
+        //     and no canonical rewrite is triggered).
+        let explicit_v2_repo = Arc::new(LiveTestRuleRepository::new(ScheduledSyncRule {
+            enabled: true,
+            interval_minutes: 30,
+            target,
+            sync_mode: SyncMode::Incremental,
+            selection: DatasetSelection::new(
+                DATASET_POLICY_VERSION,
+                vec![
+                    "settings.core".to_string(),
+                    "secrets.api_keys".to_string(),
+                    "backups".to_string(),
+                ],
+            ),
+            require_bundle_zstd: true,
+        }));
+        let explicit_v2_service = service_with_repositories(
+            explicit_v2_repo.clone(),
+            Arc::new(NoopLanSettingsRepository(OverwritePolicy::Exact)),
+        );
+        let explicit_v2_config = explicit_v2_service
+            .get_config()
+            .await
+            .expect("explicit v2 rule with sensitive datasets must load untouched");
+        assert!(explicit_v2_config.auto_sync_enabled);
+        assert_eq!(
+            explicit_v2_config.selection.policy_version,
+            DATASET_POLICY_VERSION
+        );
+        assert_eq!(
+            explicit_v2_config.selection.dataset_ids,
+            vec![
+                "settings.core".to_string(),
+                "secrets.api_keys".to_string(),
+                "backups".to_string(),
+            ]
+        );
+        assert_eq!(
+            explicit_v2_repo
+                .save_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "current Policy v2 rule must not trigger a canonical rewrite"
+        );
+        assert!(validate_sync_automation_config(&explicit_v2_config).is_ok());
     }
 }

@@ -17,6 +17,70 @@ use super::{SqliteChatRepository, next_unique_chat_stem};
 use crate::repositories::VecByteReader;
 
 const CHAT_BACKUP_ZSTD_LEVEL: i32 = 3;
+const MAX_CHAT_BACKUP_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+
+fn validate_backup_raw_size_with_limit(
+    logical: &str,
+    raw_len: usize,
+    max_bytes: usize,
+) -> Result<(), DomainError> {
+    if raw_len > max_bytes {
+        return Err(DomainError::InvalidData(format!(
+            "Chat backup {logical} raw size {raw_len} exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn decode_backup_bytes_with_limit(
+    logical: &str,
+    format: &str,
+    byte_size: i64,
+    payload: Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DomainError> {
+    if format == "zstd" {
+        if byte_size > max_bytes as i64 {
+            return Err(DomainError::InvalidData(format!(
+                "Zstd backup {logical} declared size {byte_size} exceeds limit {max_bytes}"
+            )));
+        }
+        let dec = zstd::stream::read::Decoder::new(&payload[..])
+            .map_err(|e| DomainError::InvalidData(format!("Decode zstd backup {logical}: {e}")))?;
+        let mut out = Vec::new();
+        dec.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(|e| {
+                DomainError::InvalidData(format!("Decompress zstd backup {logical}: {e}"))
+            })?;
+        if out.len() > max_bytes {
+            return Err(DomainError::InvalidData(format!(
+                "Decompressed zstd backup {logical} exceeds maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        if byte_size > 0 && out.len() as i64 != byte_size {
+            return Err(DomainError::InvalidData(format!(
+                "Decompressed zstd backup {logical} size mismatch: expected {byte_size} bytes, got {}",
+                out.len()
+            )));
+        }
+        Ok(out)
+    } else {
+        if payload.len() > max_bytes {
+            return Err(DomainError::InvalidData(format!(
+                "Plain chat backup {logical} size {} exceeds maximum allowed size of {max_bytes} bytes",
+                payload.len()
+            )));
+        }
+        if byte_size > 0 && payload.len() as i64 != byte_size {
+            return Err(DomainError::InvalidData(format!(
+                "Plain chat backup {logical} size mismatch: expected {byte_size} bytes, got {}",
+                payload.len()
+            )));
+        }
+        Ok(payload)
+    }
+}
 
 impl SqliteChatRepository {
     pub(super) async fn create_chat_backup_internal(
@@ -25,6 +89,24 @@ impl SqliteChatRepository {
         owner_key: String,
         stem: String,
         automatic: bool,
+    ) -> Result<(), DomainError> {
+        self.create_chat_backup_internal_with_limit(
+            kind,
+            owner_key,
+            stem,
+            automatic,
+            MAX_CHAT_BACKUP_DECOMPRESSED_BYTES,
+        )
+        .await
+    }
+
+    async fn create_chat_backup_internal_with_limit(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        automatic: bool,
+        max_raw_bytes: usize,
     ) -> Result<(), DomainError> {
         let policy = *self.backup_policy.read().await;
         if policy.history_disabled() {
@@ -48,6 +130,7 @@ impl SqliteChatRepository {
         self.library
             .tx_async(move |tx| {
                 let bytes = Self::build_jsonl_bytes_from_db(tx, kind, &owner_key, &stem)?;
+                validate_backup_raw_size_with_limit(&source_name, bytes.len(), max_raw_bytes)?;
                 let content_sig = sha256_hex(&bytes);
 
                 // Deduplicate identical consecutive automatic backups for the same prefix.
@@ -178,31 +261,26 @@ impl SqliteChatRepository {
             .to_owned();
         self.library
             .read_async(move |conn| {
-                let row: Option<(String, Vec<u8>)> = conn
+                let row: Option<(String, i64, Vec<u8>)> = conn
                     .query_row(
-                        "SELECT format, payload FROM chat_backups WHERE file_name = ?1",
+                        "SELECT format, byte_size, payload FROM chat_backups WHERE file_name = ?1",
                         [&logical],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .map_err(|e| map_sqlite_error("Read chat backup payload", e))?;
-                let Some((format, payload)) = row else {
+                let Some((format, byte_size, payload)) = row else {
                     return Err(DomainError::NotFound(format!(
                         "Chat backup not found: {logical}"
                     )));
                 };
-                if format == "zstd" {
-                    let mut dec = zstd::stream::read::Decoder::new(&payload[..]).map_err(|e| {
-                        DomainError::InvalidData(format!("Decode zstd backup {logical}: {e}"))
-                    })?;
-                    let mut out = Vec::new();
-                    dec.read_to_end(&mut out).map_err(|e| {
-                        DomainError::InvalidData(format!("Decompress zstd backup {logical}: {e}"))
-                    })?;
-                    Ok(out)
-                } else {
-                    Ok(payload)
-                }
+                decode_backup_bytes_with_limit(
+                    &logical,
+                    &format,
+                    byte_size,
+                    payload,
+                    MAX_CHAT_BACKUP_DECOMPRESSED_BYTES,
+                )
             })
             .await
     }
@@ -960,5 +1038,154 @@ mod tests {
 
         let decoded = repo.read_decoded_backup_bytes(backup_name).await.unwrap();
         assert_eq!(decoded, cjk_payload.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn decode_backup_rejects_oversized_zstd_stream_and_byte_size_mismatch() {
+        // 1. Highly compressible 64 KiB payload compressed with Zstd must be rejected under a
+        //    1024-byte budget without unbounded decompression (even if byte_size lies or is 0).
+        let raw_big = vec![b'A'; 65_536];
+        let compressed_bomb =
+            zstd::stream::encode_all(&raw_big[..], CHAT_BACKUP_ZSTD_LEVEL).unwrap();
+        assert!(
+            compressed_bomb.len() < 512,
+            "expected zstd bomb to compress below 512 bytes"
+        );
+        for claimed_size in [0, 512, raw_big.len() as i64] {
+            let err = decode_backup_bytes_with_limit(
+                "bomb.jsonl",
+                "zstd",
+                claimed_size,
+                compressed_bomb.clone(),
+                1024,
+            )
+            .expect_err("oversized zstd stream must be rejected");
+            assert!(
+                matches!(err, DomainError::InvalidData(_)),
+                "got unexpected error: {err:?}"
+            );
+        }
+
+        // 2. Oversized plaintext backup must also be rejected under the cap.
+        let plain_err = decode_backup_bytes_with_limit(
+            "big_plain.jsonl",
+            "plain",
+            2048,
+            vec![b'B'; 2048],
+            1024,
+        )
+        .expect_err("oversized plain backup must be rejected");
+        assert!(matches!(plain_err, DomainError::InvalidData(_)));
+
+        // 3. Valid Zstd stream whose stored byte_size disagrees with decoded length is rejected.
+        let raw_small = b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"ok\"}\n";
+        let compressed_small =
+            zstd::stream::encode_all(&raw_small[..], CHAT_BACKUP_ZSTD_LEVEL).unwrap();
+        assert_eq!(
+            decode_backup_bytes_with_limit(
+                "ok.jsonl",
+                "zstd",
+                raw_small.len() as i64,
+                compressed_small.clone(),
+                1024,
+            )
+            .unwrap(),
+            raw_small
+        );
+        let mismatch_err = decode_backup_bytes_with_limit(
+            "tampered.jsonl",
+            "zstd",
+            (raw_small.len() as i64) + 10,
+            compressed_small.clone(),
+            1024,
+        )
+        .expect_err("mismatched byte_size must be rejected");
+        assert!(matches!(mismatch_err, DomainError::InvalidData(_)));
+
+        // 4. End-to-end check through SqliteChatRepository::read_decoded_backup_bytes.
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = make_repo(Arc::clone(&lib), ChatBackupSettings::default());
+        lib.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO chat_backups (
+                    file_name, backup_kind, prefix, source_name, content_sig, format,
+                    byte_size, compressed_size, message_count, last_message_preview,
+                    last_message_date, created_at_ms, payload
+                 ) VALUES (
+                    'tampered_zstd.jsonl', 'character', 'chat_Bad', 'Bad/c1', 'sig-t', 'zstd',
+                    999, ?1, 1, 'ok', '', 4000, ?2
+                 )",
+                params![compressed_small.len() as i64, compressed_small.as_slice()],
+            )
+            .map_err(|e| map_sqlite_error("seed tampered zstd backup", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let repo_err = repo
+            .read_decoded_backup_bytes("tampered_zstd.jsonl")
+            .await
+            .expect_err("tampered byte_size row must fail via repository");
+        assert!(matches!(repo_err, DomainError::InvalidData(_)));
+    }
+
+    #[tokio::test]
+    async fn create_backup_rejects_raw_payload_exceeding_size_budget_before_writing() {
+        // 1. Direct helper boundary verification (no 256 MiB allocation).
+        assert!(validate_backup_raw_size_with_limit("Alice/s1", 64, 64).is_ok());
+        let err = validate_backup_raw_size_with_limit("Alice/s1", 65, 64)
+            .expect_err("raw size above budget must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+
+        // 2. End-to-end backup creation rejects oversized chat without writing to SQLite.
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = make_repo(Arc::clone(&lib), ChatBackupSettings::default());
+
+        let payload = concat!(
+            r#"{"user_name":"You","character_name":"Alice","chat_metadata":{"integrity":"sz-1"}}"#,
+            "\n",
+            r#"{"name":"Alice","is_user":false,"mes":"Payload comfortably exceeding sixty-four bytes budget","send_date":"2026-01-01"}"#,
+            "\n"
+        );
+        assert!(payload.len() > 64);
+        seed_chat(
+            &repo,
+            ChatTarget::Character {
+                character_id: "Alice".to_string(),
+                file_name: "oversized_chat".to_string(),
+            },
+            payload,
+        )
+        .await;
+
+        let create_err = repo
+            .create_chat_backup_internal_with_limit(
+                "character",
+                "Alice".to_string(),
+                "oversized_chat".to_string(),
+                false,
+                64,
+            )
+            .await
+            .expect_err("oversized backup must be rejected before insert");
+        assert!(matches!(create_err, DomainError::InvalidData(_)));
+        assert!(
+            repo.list_chat_backup_catalog().await.unwrap().is_empty(),
+            "oversized backup must never be written to chat_backups"
+        );
+
+        // Within budget succeeds and round-trips cleanly.
+        repo.create_chat_backup_internal_with_limit(
+            "character",
+            "Alice".to_string(),
+            "oversized_chat".to_string(),
+            false,
+            payload.len(),
+        )
+        .await
+        .expect("backup within raw size budget must succeed");
+        assert_eq!(repo.list_chat_backup_catalog().await.unwrap().len(), 1);
     }
 }

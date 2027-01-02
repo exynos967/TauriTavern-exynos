@@ -299,7 +299,7 @@ test('sync main shows the optional QR link without changing server state', async
 
     await waitFor(() => expect(container.querySelector('.tt-sync-qr-wrap img')).toBeTruthy());
     expect(container.querySelector<HTMLTextAreaElement>('.tt-sync-pair-fields textarea')?.value)
-        .toBe('tauritavern://lan-sync/pair?v=2&url=https%3A%2F%2F127.0.0.1%3A4567&spki=test-pin');
+        .toBe('lumentavern://lan-sync/pair?v=2&url=https%3A%2F%2F127.0.0.1%3A4567&spki=test-pin');
     expect(view.getByText('Running')).toBeTruthy();
     expect(view.getByRole('button', { name: 'Refresh QR code' })).toBeTruthy();
     expect(view.getByRole('button', { name: 'Copy URI' })).toBeTruthy();
@@ -337,6 +337,96 @@ test('sync main only toasts a LAN push request that was actually accepted', asyn
     fakes.setPushReport({ result: { status: 'remote_request_accepted' } });
     await user.click(upload());
     await waitFor(() => expect(fakes.events).toContain('notifyLanPushRequested'));
+});
+
+test('sync main refreshes LT-Sync server permissions after pull and push without locking out read-only uploads', async () => {
+    const fakes = createFakes();
+    fakes.snapshot.servers[0]!.permissions = { read: true, write: false, mirror_delete: false };
+    fakes.client.pullTtSyncServer = (id, mode, options) => {
+        fakes.events.push(`pullTtSyncServer:${id}:${mode}:${options.overwrite_policy}`);
+        fakes.snapshot.servers[0]!.permissions = { read: true, write: true, mirror_delete: true };
+        return Promise.resolve({ result: { status: 'completed' } });
+    };
+    fakes.client.pushTtSyncServer = (id, mode, options) => {
+        fakes.events.push(`pushTtSyncServer:${id}:${mode}:${options.overwrite_policy}`);
+        fakes.snapshot.servers[0]!.permissions = { read: true, write: false, mirror_delete: false };
+        return Promise.reject(new Error('permission downgraded'));
+    };
+
+    const { container } = await mountMain(fakes);
+    const view = within(container);
+    const user = userEvent.setup();
+
+    expect(view.getByText('Read-only')).toBeTruthy();
+    const readonlyUpload = view.getByRole<HTMLButtonElement>('button', {
+        name: 'Upload (server currently marked read-only; try again to refresh permissions)',
+    });
+    expect(readonlyUpload.disabled).toBe(false);
+    expect(view.getByRole<HTMLOptionElement>('option', { name: 'LT-Sync · Relay' }).disabled).toBe(true);
+
+    await user.click(view.getByRole('button', { name: 'Download (pull from this server)' }));
+    await waitFor(() => expect(view.getByText('Full access')).toBeTruthy());
+    expect(view.getByRole<HTMLOptionElement>('option', { name: 'LT-Sync · Relay' }).disabled).toBe(false);
+    expect(fakes.events.filter(event => event === 'loadState')).toHaveLength(2);
+
+    await user.click(view.getByRole('button', { name: 'Upload (push to this server)' }));
+    await waitFor(() => expect(view.getByText('Read-only')).toBeTruthy());
+    expect(view.getByRole<HTMLOptionElement>('option', { name: 'LT-Sync · Relay' }).disabled).toBe(true);
+    expect(fakes.events.filter(event => event === 'loadState')).toHaveLength(3);
+    expect(fakes.errors).toHaveLength(1);
+});
+
+test('sync main renders standard and custom LT-Sync server permission badges and non-blocking tooltips', async () => {
+    const pullDefault = 'Download (pull from this server)';
+    const pullNoRead = 'Download (server currently marked without read access; try again to refresh permissions)';
+    const pushDefault = 'Upload (push to this server)';
+    const pushReadOnly = 'Upload (server currently marked read-only; try again to refresh permissions)';
+    const pushNoWrite = 'Upload (server currently marked without write access; try again to refresh permissions)';
+    const cases: Array<[
+        id: string,
+        permissions: { read?: boolean; write?: boolean; mirror_delete?: boolean },
+        badge: string | null,
+        pullTitle: string,
+        pushTitle: string,
+        absent?: string[],
+    ]> = [
+        ['r', { read: true, write: false, mirror_delete: false }, 'Read-only', pullDefault, pushReadOnly],
+        ['rw', { read: true, write: true, mirror_delete: false }, 'Read & write', pullDefault, pushDefault],
+        ['rwd', { read: true, write: true, mirror_delete: true }, 'Full access', pullDefault, pushDefault],
+        ['w', { read: false, write: true, mirror_delete: false }, 'Write-only', pullNoRead, pushDefault, ['Read & write', 'Read-only']],
+        ['wd', { read: false, write: true, mirror_delete: true }, 'Write & mirror delete', pullNoRead, pushDefault, ['Full access']],
+        ['rd', { read: true, write: false, mirror_delete: true }, 'Read & mirror delete', pullDefault, pushReadOnly],
+        ['d', { read: false, write: false, mirror_delete: true }, 'Mirror delete only', pullNoRead, pushNoWrite],
+        ['none', { read: false, write: false, mirror_delete: false }, 'No access', pullNoRead, pushNoWrite],
+        ['empty', {}, null, pullDefault, pushReadOnly],
+    ];
+
+    const fakes = createFakes();
+    fakes.snapshot.devices = [];
+    fakes.snapshot.servers = cases.map(([id, permissions]) => ({
+        type: 'tt', id: `tt-${id}`, name: `Server ${id}`, alias: '',
+        baseUrl: `https://${id}.example.com`, permissions, lastSyncMs: null,
+    }));
+
+    const { container } = await mountMain(fakes);
+    await userEvent.setup().click(within(container).getByRole('button', { name: `Show all devices (${cases.length})` }));
+
+    const cards = Array.from(container.querySelectorAll<HTMLElement>('.tt-sync-device-card'));
+    for (const [id, , badge, pullTitle, pushTitle, absent = []] of cases) {
+        const card = cards.find(el => within(el).queryByText(`Server ${id}`));
+        expect(card).toBeTruthy();
+        const cardView = within(card!);
+        if (badge === null) {
+            expect(card!.querySelector('.tt-sync-device-pill')).toBeNull();
+        } else {
+            expect(cardView.getByText(badge)).toBeTruthy();
+        }
+        for (const forbidden of absent) {
+            expect(cardView.queryByText(forbidden)).toBeNull();
+        }
+        expect(cardView.getByRole<HTMLButtonElement>('button', { name: pullTitle }).disabled).toBe(false);
+        expect(cardView.getByRole<HTMLButtonElement>('button', { name: pushTitle }).disabled).toBe(false);
+    }
 });
 
 test('sync main unmount clears the mount element', async () => {

@@ -180,7 +180,7 @@ class MediaWikiScraper {
     }
 
     async scrape() {
-        throw new Error('MediaWiki server plugin is not available in TauriTavern.');
+        throw new Error('MediaWiki server plugin is not available in LumenTavern.');
     }
 }
 
@@ -220,7 +220,7 @@ class FandomScraper {
     }
 
     async scrape() {
-        throw new Error('Fandom server plugin is not available in TauriTavern.');
+        throw new Error('Fandom server plugin is not available in LumenTavern.');
     }
 }
 

@@ -444,7 +444,7 @@ mod platform {
         let alert_class = nsalert_class()?;
         let alert: Retained<AnyObject> = unsafe { msg_send![alert_class, new] };
 
-        let title = NSString::from_str("TauriTavern");
+        let title = NSString::from_str("LumenTavern");
         let _: () = unsafe { msg_send![&*alert, setMessageText: &*title] };
         let _: () = unsafe { msg_send![&*alert, setInformativeText: informative_text] };
         Ok(alert)

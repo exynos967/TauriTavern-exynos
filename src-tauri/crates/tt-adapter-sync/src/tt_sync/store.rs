@@ -38,7 +38,7 @@ impl TtSyncStore {
         let identity = TtSyncIdentity {
             device_id: ttsync_contract::peer::DeviceId::new(Uuid::new_v4().to_string())
                 .expect("generated uuid must be valid"),
-            device_name: "TauriTavern".to_string(),
+            device_name: "LumenTavern".to_string(),
             ed25519_seed: random_base64url(32),
         };
         write_json_file(&path, &identity).await?;
@@ -90,5 +90,38 @@ impl TtSyncStore {
             .collect::<Vec<_>>();
 
         self.save_paired_servers(&filtered).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn load_or_create_identity_defaults_to_lumen_tavern_and_preserves_existing() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let store = TtSyncStore::new(temp.path().to_path_buf());
+
+        let created = store
+            .load_or_create_identity()
+            .await
+            .expect("create identity");
+        assert_eq!(created.device_name, "LumenTavern");
+
+        let custom = TtSyncIdentity {
+            device_name: "My Custom Device".to_string(),
+            ..created.clone()
+        };
+        write_json_file(&store.identity_path(), &custom)
+            .await
+            .expect("write custom identity");
+
+        let reloaded = store
+            .load_or_create_identity()
+            .await
+            .expect("reload identity");
+        assert_eq!(reloaded.device_id, created.device_id);
+        assert_eq!(reloaded.ed25519_seed, created.ed25519_seed);
+        assert_eq!(reloaded.device_name, "My Custom Device");
     }
 }

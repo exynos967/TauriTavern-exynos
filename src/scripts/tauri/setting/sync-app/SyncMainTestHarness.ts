@@ -81,7 +81,7 @@ function createSnapshot(): SyncLoadedState {
             name: 'Relay',
             alias: '',
             baseUrl: 'https://relay.example.com',
-            permissions: { write: true, mirror_delete: false },
+            permissions: { read: true, write: true, mirror_delete: false },
             lastSyncMs: null,
         }],
     };
@@ -104,7 +104,7 @@ export function createFakes() {
         startLanServer: () => Promise.resolve(),
         stopLanServer: () => Promise.resolve(),
         getLanPairingInfo: () => Promise.resolve({
-            pairUri: 'tauritavern://lan-sync/pair?v=2&url=https%3A%2F%2F127.0.0.1%3A4567&spki=test-pin',
+            pairUri: 'lumentavern://lan-sync/pair?v=2&url=https%3A%2F%2F127.0.0.1%3A4567&spki=test-pin',
             qrSvg: '<svg xmlns="http://www.w3.org/2000/svg"/>',
         }),
         discoverLanDevices: () => {

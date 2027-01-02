@@ -384,7 +384,13 @@ export function createSyncController({
             }
 
             const mode = getSnapshot().status?.syncMode ?? 'Incremental';
-            await runSyncCommand(() => client.pullTtSyncServer(target.id, mode, options));
+            try {
+                await runSyncCommand(() => client.pullTtSyncServer(target.id, mode, options));
+            } finally {
+                // Always reload server state so updated granted_permissions from
+                // the LT-Sync server immediately reflect in the panel and automation.
+                await refresh();
+            }
         });
     }
 
@@ -403,7 +409,13 @@ export function createSyncController({
             }
 
             const mode = getSnapshot().status?.syncMode ?? 'Incremental';
-            await runSyncCommand(() => client.pushTtSyncServer(target.id, mode, options));
+            try {
+                await runSyncCommand(() => client.pushTtSyncServer(target.id, mode, options));
+            } finally {
+                // Always reload server state so updated granted_permissions from
+                // the LT-Sync server immediately reflect in the panel and automation.
+                await refresh();
+            }
         });
     }
 

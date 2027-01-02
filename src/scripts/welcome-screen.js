@@ -873,7 +873,7 @@ export async function openPermanentAssistantCard() {
     const avatar = getPermanentAssistantAvatar();
     const characterId = characters.findIndex(x => x.avatar === avatar);
     if (characterId === -1) {
-        toastr.info(t`Assistant not found. Try sending a chat message.`);
+        toastr.info(t`No permanent assistant is assigned. Select a character as your assistant, or keep using the temporary assistant.`);
         return;
     }
 

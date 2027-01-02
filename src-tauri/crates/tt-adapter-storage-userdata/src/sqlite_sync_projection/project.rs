@@ -18,6 +18,7 @@ use super::agent::{
     read_agent_run_tasks_file, scan_agent_persistent_states_metadata,
     scan_chat_agent_runs_metadata,
 };
+use super::apply::strip_device_local_tauritavern_settings;
 use super::characters::{
     project_character_avatar_pngs, project_characters, read_character_avatar_png_file,
     read_character_file, scan_character_avatar_pngs_metadata, scan_characters_metadata,
@@ -159,8 +160,14 @@ fn build_settings_core_record(conn: &Connection) -> Result<Option<(Vec<u8>, u64)
         |r| Ok((r.get(0)?, r.get(1)?)),
         "Read native_settings tauritavern for LREC projection",
     )?;
+    let stripped_tauritavern_row: Option<(String, i64)> = match tauritavern_row {
+        Some((raw, ts)) => {
+            strip_device_local_tauritavern_settings(&raw)?.map(|stripped| (stripped, ts))
+        }
+        None => None,
+    };
 
-    if core_row.is_none() && globals_row.is_none() && tauritavern_row.is_none() {
+    if core_row.is_none() && globals_row.is_none() && stripped_tauritavern_row.is_none() {
         return Ok(None);
     }
 
@@ -173,7 +180,7 @@ fn build_settings_core_record(conn: &Connection) -> Result<Option<(Vec<u8>, u64)
         max_ts = max_ts.max(ts);
         raw
     });
-    let tauritavern_raw_json = tauritavern_row.map(|(raw, ts)| {
+    let tauritavern_raw_json = stripped_tauritavern_row.map(|(raw, ts)| {
         max_ts = max_ts.max(ts);
         raw
     });
@@ -1254,8 +1261,14 @@ fn scan_settings_core_metadata(
         |r| Ok((r.get(0)?, r.get(1)?)),
         "Scan native_settings tauritavern metadata",
     )?;
+    let stripped_tt: Option<(String, i64)> = match tt_row {
+        Some((raw, ts)) => {
+            strip_device_local_tauritavern_settings(&raw)?.map(|stripped| (stripped, ts))
+        }
+        None => None,
+    };
 
-    if core_ts.is_none() && v1_ts.is_none() && legacy_ts.is_none() && tt_row.is_none() {
+    if core_ts.is_none() && v1_ts.is_none() && legacy_ts.is_none() && stripped_tt.is_none() {
         return Ok(());
     }
 
@@ -1274,8 +1287,8 @@ fn scan_settings_core_metadata(
         return Ok(());
     }
 
-    let (tt_hash, tt_ts) = match &tt_row {
-        Some((raw, ts)) => (sha256_hex(raw.as_bytes()), *ts),
+    let (tt_hash, tt_ts) = match &stripped_tt {
+        Some((stripped, ts)) => (sha256_hex(stripped.as_bytes()), *ts),
         None => (String::new(), -1),
     };
     let effective_globals_ts = v1_ts.or(legacy_ts);
@@ -1286,12 +1299,12 @@ fn scan_settings_core_metadata(
     if let Some(ts) = effective_globals_ts {
         expected_ts = expected_ts.max(ts);
     }
-    if tt_row.is_some() {
+    if stripped_tt.is_some() {
         expected_ts = expected_ts.max(tt_ts);
     }
 
     let fingerprint = format!(
-        "lrec:v1:settings_core:{}:{}:{}:{}:{}",
+        "lrec:v2:settings_core:{}:{}:{}:{}:{}",
         core_ts.unwrap_or(-1),
         v1_ts.unwrap_or(-1),
         legacy_ts.unwrap_or(-1),

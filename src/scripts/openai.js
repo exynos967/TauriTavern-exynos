@@ -6183,7 +6183,7 @@ function setToolReasoningControls() {
     $('#openrouter_interleaved_thinking_disabled_hint').toggle(!isEnabled);
 }
 
-async function getStatusOpen() {
+async function getStatusOpen({ silent = false } = {}) {
     if (isConnectionValidationSuspended()) {
         return resultCheckStatus();
     }
@@ -6310,7 +6310,12 @@ async function getStatusOpen() {
             if (responseData.error) {
                 if (!canBypass) {
                     setOnlineStatus('no_connection');
-                    toastr.error(String(responseData.message || t`Could not connect to API`));
+                    const message = String(responseData.message || t`Could not connect to API`);
+                    if (silent) {
+                        console.warn('Silent OpenAI status check failed:', message);
+                    } else {
+                        toastr.error(message);
+                    }
                 }
             } else if (responseData.bypass) {
                 setOnlineStatus(t`Status check bypassed`);
@@ -7621,9 +7626,13 @@ async function onConnectButtonClick(e, options) {
 
         startStatusLoading();
         saveSettingsDebounced();
-        await getStatusOpen();
+        await getStatusOpen({ silent });
     } catch (error) {
-        toastr.error(toUserFacingErrorText(error));
+        if (silent) {
+            console.warn('Silent OpenAI connect failed:', error);
+        } else {
+            toastr.error(toUserFacingErrorText(error));
+        }
         resultCheckStatus();
     }
 

@@ -803,7 +803,7 @@ async fn input_required_create_task_and_403_insufficient_scope_map_to_known_resp
         outcome,
         McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
             response_type: "input_required".to_string(),
-            message: "The server requested additional input; TauriTavern did not continue the call"
+            message: "The server requested additional input; LumenTavern did not continue the call"
                 .to_string(),
         }))
     );
@@ -825,7 +825,7 @@ async fn input_required_create_task_and_403_insufficient_scope_map_to_known_resp
         outcome,
         McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
             response_type: "task".to_string(),
-            message: "The server created a task; TauriTavern did not poll or continue it"
+            message: "The server created a task; LumenTavern did not poll or continue it"
                 .to_string(),
         }))
     );
@@ -847,7 +847,7 @@ async fn input_required_create_task_and_403_insufficient_scope_map_to_known_resp
         outcome,
         McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
             response_type: "other".to_string(),
-            message: "The server returned a response type that TauriTavern does not support"
+            message: "The server returned a response type that LumenTavern does not support"
                 .to_string(),
         }))
     );

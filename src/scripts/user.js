@@ -179,7 +179,7 @@ export async function backupUserData(handle = getCurrentUserHandle(), callback =
             const saveResult = await saveExportDataArchive(jobId);
             jobHandled = true;
             if (includesSecrets === false) {
-                toastr.warning('The backup will not include secrets because Allow Keys Exposure is disabled in TauriTavern Settings.', 'Secrets Not Included');
+                toastr.warning('The backup will not include secrets because Allow Keys Exposure is disabled in LumenTavern Settings.', 'Secrets Not Included');
             }
             if (saveResult?.delivered) {
                 toastr.success('User backup exported.', 'Backup Complete');

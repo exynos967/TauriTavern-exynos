@@ -36,6 +36,117 @@ use super::world_info::{
     apply_world_compiler_ir_delete_in_tx, apply_world_compiler_ir_upsert_in_tx,
 };
 
+pub(super) const DEVICE_LOCAL_TAURITAVERN_SETTINGS_KEYS: [&str; 3] =
+    ["chat_backups", "request_proxy", "allow_keys_exposure"];
+
+fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<String, serde_json::Value> = map
+                .into_iter()
+                .map(|(k, v)| (k, canonicalize_json_value(v)))
+                .collect();
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonicalize_json_value).collect())
+        }
+        other => other,
+    }
+}
+
+pub(super) fn strip_device_local_tauritavern_settings(
+    raw_json: &str,
+) -> Result<Option<String>, DomainError> {
+    let mut map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw_json)
+        .map_err(|e| {
+            DomainError::InvalidData(format!(
+                "Invalid JSON object in native_settings tauritavern: {e}"
+            ))
+        })?;
+    for key in DEVICE_LOCAL_TAURITAVERN_SETTINGS_KEYS {
+        map.remove(key);
+    }
+    if map.is_empty() {
+        return Ok(None);
+    }
+    let canonical = canonicalize_json_value(serde_json::Value::Object(map));
+    let serialized = serde_json::to_string(&canonical).map_err(|e| {
+        DomainError::InternalError(format!("Serialize stripped settings.core.tauritavern: {e}"))
+    })?;
+    Ok(Some(serialized))
+}
+
+fn merge_tauritavern_settings_preserving_device_local(
+    tx: &Transaction<'_>,
+    incoming_raw: Option<&str>,
+) -> Result<Option<String>, DomainError> {
+    let local_raw: Option<String> = query_optional(
+        tx,
+        "SELECT raw_json FROM native_settings WHERE key = 'tauritavern'",
+        [],
+        |r| r.get(0),
+        "Load local native_settings tauritavern to preserve device-local policies",
+    )?;
+    let local_obj = local_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|val| match val {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        });
+
+    match incoming_raw {
+        Some(raw) => {
+            let mut incoming_map: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(raw).map_err(|e| {
+                    DomainError::InvalidData(format!(
+                        "Invalid JSON object in settings.core.tauritavern: {e}"
+                    ))
+                })?;
+            for key in DEVICE_LOCAL_TAURITAVERN_SETTINGS_KEYS {
+                if let Some(local_val) = local_obj.as_ref().and_then(|m| m.get(key)) {
+                    incoming_map.insert(key.to_owned(), local_val.clone());
+                } else {
+                    incoming_map.remove(key);
+                }
+            }
+            let merged =
+                serde_json::to_string(&serde_json::Value::Object(incoming_map)).map_err(|e| {
+                    DomainError::InternalError(format!(
+                        "Serialize merged settings.core.tauritavern: {e}"
+                    ))
+                })?;
+            Ok(Some(merged))
+        }
+        None => {
+            let Some(local_map) = local_obj else {
+                return Ok(None);
+            };
+            let mut preserved = serde_json::Map::new();
+            for key in DEVICE_LOCAL_TAURITAVERN_SETTINGS_KEYS {
+                if let Some(local_val) = local_map.get(key) {
+                    preserved.insert(key.to_owned(), local_val.clone());
+                }
+            }
+            if preserved.is_empty() {
+                return Ok(None);
+            }
+            let serialized =
+                serde_json::to_string(&serde_json::Value::Object(preserved)).map_err(|e| {
+                    DomainError::InternalError(format!(
+                        "Serialize preserved device-local tauritavern settings: {e}"
+                    ))
+                })?;
+            Ok(Some(serialized))
+        }
+    }
+}
+
 fn max_preset_revision_in_tx(
     tx: &Transaction<'_>,
     type_keys: &[&str],
@@ -108,9 +219,10 @@ pub(super) fn apply_upsert_in_tx(
                         ))
                     })?;
             }
-            if let Some(ref raw) = tauritavern_raw_json {
-                validate_json_str("settings.core.tauritavern", raw)?;
-            }
+            let merged_tauritavern = merge_tauritavern_settings_preserving_device_local(
+                tx,
+                tauritavern_raw_json.as_deref(),
+            )?;
 
             if let Some(raw) = core_raw_json {
                 let hex = sha256_hex(raw.as_bytes());
@@ -153,7 +265,7 @@ pub(super) fn apply_upsert_in_tx(
                 SqliteSettingsRepository::clear_legacy_globals(tx)?;
             }
 
-            if let Some(raw) = tauritavern_raw_json {
+            if let Some(raw) = merged_tauritavern {
                 exec(
                     tx,
                     "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
@@ -1225,10 +1337,25 @@ pub(super) fn apply_delete_in_tx(
             )?;
             exec(
                 tx,
-                "DELETE FROM native_settings WHERE key IN (?1, 'tauritavern')",
+                "DELETE FROM native_settings WHERE key = ?1",
                 [SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY],
-                "Delete LREC sync core native_settings",
+                "Delete LREC sync global_variables_v1",
             )?;
+            if let Some(preserved) = merge_tauritavern_settings_preserving_device_local(tx, None)? {
+                exec(
+                    tx,
+                    "UPDATE native_settings SET raw_json = ?1 WHERE key = 'tauritavern'",
+                    [preserved],
+                    "Preserve device-local tauritavern settings during core delete",
+                )?;
+            } else {
+                exec(
+                    tx,
+                    "DELETE FROM native_settings WHERE key = 'tauritavern'",
+                    [],
+                    "Delete LREC sync native_settings tauritavern",
+                )?;
+            }
             SqliteSettingsRepository::clear_legacy_globals(tx)?;
         }
         SyncTarget::SettingsAppearance => {

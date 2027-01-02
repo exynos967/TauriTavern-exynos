@@ -53,7 +53,7 @@ export function showAiNotificationsOffNotice() {
     /** @type {any} */ (window).toastr.info(
         translateSillyTavern(
             'tauritavern_notification_permission_declined_body',
-            'OK. You can turn notifications on in TauriTavern Settings.',
+            'OK. You can turn notifications on in LumenTavern Settings.',
         ),
     );
 }

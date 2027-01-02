@@ -26,7 +26,7 @@ import { requestChatCompletion } from './ai-generation-ipc.js';
  * }} CaptionIpcDeps
  */
 
-export const CAPTION_UNAVAILABLE_MESSAGE = 'Image captioning is not implemented in the TauriTavern native backend.';
+export const CAPTION_UNAVAILABLE_MESSAGE = 'Image captioning is not implemented in the LumenTavern native backend.';
 
 const UNAVAILABLE_CAPTION_PROVIDERS = new Set([
     'extra',
@@ -172,7 +172,7 @@ function buildCaptionPayload(provider, body) {
         ? CAPTION_SOURCES[api]
         : '';
     if (!source) {
-        throw new CaptionRequestError(501, `Image captioning via "${api}" is not implemented in the TauriTavern native backend.`);
+        throw new CaptionRequestError(501, `Image captioning via "${api}" is not implemented in the LumenTavern native backend.`);
     }
 
     if (normalizedProvider && normalizedProvider !== api && captionGroupFor(api) !== normalizedProvider) {

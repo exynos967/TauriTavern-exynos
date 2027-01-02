@@ -32,7 +32,7 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
-	<string>LumenTavern uses the camera only to scan LAN Sync pairing QR codes between your devices.</string>
+	<string>LumenTavern uses the camera to scan pairing QR codes for LAN Sync and LT-Sync servers.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>LumenTavern uses Local Network access only for LAN Sync between your devices on the same Wi‑Fi.</string>
 	<key>NSBonjourServices</key>

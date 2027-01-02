@@ -11,7 +11,7 @@ import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-h
  * @property {string} token - The token to use for the Data Maid report.
  */
 
-const DATA_MAID_UNSUPPORTED_ERROR = 'Data Maid server endpoint is not available in TauriTavern.';
+const DATA_MAID_UNSUPPORTED_ERROR = 'Data Maid server endpoint is not available in LumenTavern.';
 
 /**
  * Data Maid Dialog class for managing the cleanup dialog interface.

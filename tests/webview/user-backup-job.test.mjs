@@ -108,7 +108,7 @@ test('backupUserData reports live job progress, saves on completion, warns when 
     expect(discardedJobIds).toEqual([]);
     expect(popup.dlg.isConnected).toBe(false);
     expect(toastrCalls.warning).toEqual([[
-        'The backup will not include secrets because Allow Keys Exposure is disabled in TauriTavern Settings.',
+        'The backup will not include secrets because Allow Keys Exposure is disabled in LumenTavern Settings.',
         'Secrets Not Included',
     ]]);
     expect(toastrCalls.success).toEqual([['User backup exported.', 'Backup Complete']]);

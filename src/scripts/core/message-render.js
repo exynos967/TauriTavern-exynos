@@ -679,7 +679,7 @@ export function handleToolInvocationError(ownerMessage, error) {
     if (error instanceof LegacyMcpOutcomeUnknownError) {
         const toastr = /** @type {any} */ (globalThis).toastr;
         toastr.warning(
-            `One or more tools in this batch may have executed, but an MCP result is unknown. TauriTavern did not retry or save a partial tool turn. Check the MCP server and affected systems before trying again.\n\n${error.message}`,
+            `One or more tools in this batch may have executed, but an MCP result is unknown. LumenTavern did not retry or save a partial tool turn. Check the MCP server and affected systems before trying again.\n\n${error.message}`,
             'MCP tool result unknown',
             { timeOut: 0, extendedTimeOut: 0, closeButton: true },
         );

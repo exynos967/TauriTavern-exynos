@@ -69,7 +69,7 @@ impl RequestProxyState {
             Self::Disabled => Ok(None),
             Self::Configured(proxy) => Ok(Some(proxy.as_ref().clone())),
             Self::Invalid => Err(DomainError::InvalidData(
-                "Request proxy settings are invalid; update or disable the proxy in TauriTavern Settings"
+                "Request proxy settings are invalid; update or disable the proxy in LumenTavern Settings"
                     .to_string(),
             )),
         }

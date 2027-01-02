@@ -7,6 +7,7 @@ import type {
     SyncStatus,
     SyncTarget,
     SyncTranslate,
+    SyncTtSyncServer,
 } from './SyncContract';
 
 const PLATFORM_ICONS: Record<string, { icon: string; label: string }> = {
@@ -118,6 +119,44 @@ export function SyncSwitch({
     );
 }
 
+function serverPermissionLabel(
+    permissions: SyncTtSyncServer['permissions'],
+    tr: SyncTranslate,
+): string {
+    if (
+        permissions.read === undefined
+        && permissions.write === undefined
+        && permissions.mirror_delete === undefined
+    ) {
+        return '';
+    }
+    const canRead = permissions.read !== false;
+    const canWrite = Boolean(permissions.write);
+    const canMirror = Boolean(permissions.mirror_delete);
+    if (canRead && canWrite && canMirror) {
+        return tr('Full access');
+    }
+    if (canRead && canWrite) {
+        return tr('Read & write');
+    }
+    if (canRead && canMirror) {
+        return tr('Read & mirror delete');
+    }
+    if (canRead) {
+        return tr('Read-only');
+    }
+    if (canWrite && canMirror) {
+        return tr('Write & mirror delete');
+    }
+    if (canWrite) {
+        return tr('Write-only');
+    }
+    if (canMirror) {
+        return tr('Mirror delete only');
+    }
+    return tr('No access');
+}
+
 type SyncDeviceCardProps = {
     card: SyncDeviceCard;
     running: boolean;
@@ -173,11 +212,19 @@ export function SyncDeviceCard({
     const secondaryLine = isLan
         ? target.lastKnownAddress || tr('N/A')
         : target.baseUrl;
+    const permissionLabel = isLan ? '' : serverPermissionLabel(target.permissions, tr);
     const pushDisabled = disabled || (isLan && !running);
-    const pullTitle = tr(isLan ? 'Download (pull from this device)' : 'Download (pull from this server)');
+    const pullTitle = !isLan && target.permissions.read === false
+        ? tr('Download (server currently marked without read access; try again to refresh permissions)')
+        : tr(isLan ? 'Download (pull from this device)' : 'Download (pull from this server)');
     const pushTitle = (() => {
         if (isLan && !running) {
             return tr('Start LAN Sync server first (peer needs to download from you).');
+        }
+        if (!isLan && !target.permissions.write) {
+            return target.permissions.read === false
+                ? tr('Upload (server currently marked without write access; try again to refresh permissions)')
+                : tr('Upload (server currently marked read-only; try again to refresh permissions)');
         }
         return tr(isLan ? 'Upload (request device to pull from you)' : 'Upload (push to this server)');
     })();
@@ -198,6 +245,7 @@ export function SyncDeviceCard({
                         <i className="fa-solid fa-pen-to-square" aria-hidden="true"></i>
                     </button>
                     {card.online && <span className="tt-sync-device-pill is-online">{tr('Online')}</span>}
+                    {permissionLabel && <span className="tt-sync-device-pill">{permissionLabel}</span>}
                 </div>
                 <div className="tt-sync-device-meta">
                     <code>{isLan ? 'LAN' : 'LT-Sync'}</code>

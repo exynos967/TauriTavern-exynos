@@ -447,7 +447,7 @@ function RA_autoconnect() {
             || (isValidUrl(oai_settings.custom_url) && oai_settings.chat_completion_source == chat_completion_sources.CUSTOM)
             || (secret_state[SECRET_KEYS.AZURE_OPENAI] && oai_settings.chat_completion_source == chat_completion_sources.AZURE_OPENAI)
         ) {
-            $('#api_button_openai').trigger('click');
+            $('#api_button_openai').trigger('click', [{ silent: true }]);
         }
 
         if (!connection_made) {

@@ -16,10 +16,10 @@ import { showSyncReportResult } from './sync-listeners.js';
 import { withPendingSyncPullReload } from './sync-reload-state.js';
 import { connectLanAddress, renameLocalDevice } from './sync-device-dialogs.js';
 import {
+    classifySyncPairUri,
     clearSyncTargetAlias,
     getSyncDatasetSelection,
     getSyncTargetAlias,
-    parseLanSyncPairUri,
     setSyncDatasetSelection,
     setSyncTargetAlias,
 } from './sync-state.js';
@@ -466,16 +466,17 @@ function createSyncActions(client) {
             return true;
         },
         connectPairUri: async (pairUri) => {
-            const trimmed = String(pairUri || '').trim();
-            const parsedUrl = new URL(trimmed);
+            const target = classifySyncPairUri(pairUri, translate);
 
-            if (parsedUrl.hostname.toLowerCase() === 'tt-sync') {
-                await client.pairTtSync(trimmed);
+            if (target.kind === 'lt-sync') {
+                await client.pairTtSync(target.uri);
                 return;
             }
 
-            parseLanSyncPairUri(trimmed, translate);
-            await client.requestLanPairing(trimmed);
+            if (target.kind === 'lan-sync') {
+                await client.requestLanPairing(target.uri);
+                return;
+            }
         },
         notifyLanPushRequested: () => {
             toastr.success(translate('Upload request sent.'));

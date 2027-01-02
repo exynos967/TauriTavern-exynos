@@ -2057,7 +2057,7 @@ export async function extractTextFromEpub(blob) {
  */
 export async function extractTextFromOffice(blob) {
     void blob;
-    throw new Error('Importing Office documents requires a server plugin, which is not available in TauriTavern.');
+    throw new Error('Importing Office documents requires a server plugin, which is not available in LumenTavern.');
 }
 
 /**

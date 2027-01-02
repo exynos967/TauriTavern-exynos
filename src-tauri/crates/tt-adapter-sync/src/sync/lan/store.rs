@@ -100,7 +100,7 @@ impl LanPeerStore {
         let identity = LanSyncIdentity {
             device_id: DeviceId::new(Uuid::new_v4().to_string())
                 .expect("generated uuid must be valid"),
-            device_name: "TauriTavern".to_string(),
+            device_name: "LumenTavern".to_string(),
             platform: self.platform.as_str().to_string(),
             ed25519_seed: random_base64url(32),
         };
@@ -318,5 +318,33 @@ mod tests {
         assert_eq!(peer.grant.last_sync_ms, Some(42));
         assert!(peer.grant.permissions.write);
         assert!(!peer.grant.permissions.mirror_delete);
+    }
+
+    #[tokio::test]
+    async fn load_or_create_identity_defaults_to_lumen_tavern_and_preserves_existing() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let store = LanPeerStore::new(
+            temp.path().to_path_buf(),
+            tt_contracts::host::HostPlatform::Linux,
+        );
+
+        let created = store
+            .load_or_create_identity()
+            .await
+            .expect("create identity");
+        assert_eq!(created.device_name, "LumenTavern");
+
+        store
+            .set_device_name("Desk Workstation")
+            .await
+            .expect("set custom device name");
+
+        let reloaded = store
+            .load_or_create_identity()
+            .await
+            .expect("reload identity");
+        assert_eq!(reloaded.device_id, created.device_id);
+        assert_eq!(reloaded.ed25519_seed, created.ed25519_seed);
+        assert_eq!(reloaded.device_name, "Desk Workstation");
     }
 }

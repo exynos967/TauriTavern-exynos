@@ -3592,3 +3592,342 @@ fn r4_p1_01_mcp_server_headers_clock_is_independent_across_project_scan_read_and
         })
         .unwrap();
 }
+
+#[test]
+fn settings_core_sync_preserves_receiver_device_local_policies_and_strips_on_fresh_device() {
+    let (_d_src, src_lib) = open_test_library();
+    let (_d_existing, existing_dst_lib) = open_test_library();
+    let (_d_fresh, fresh_dst_lib) = open_test_library();
+
+    let remote_tauritavern = serde_json::json!({
+        "perf_profile": "turbo",
+        "chat_backups": {
+            "automatic_enabled": false,
+            "zstd_compression_enabled": false,
+            "max_files_per_prefix": 0,
+            "max_total_files": 0,
+            "max_total_bytes": 0
+        },
+        "request_proxy": {
+            "enabled": true,
+            "url": "http://10.0.0.99:8888",
+            "bypass": ["evil.internal"]
+        },
+        "allow_keys_exposure": true
+    })
+    .to_string();
+
+    src_lib
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                 VALUES ('core', '{\"theme\":\"synced\"}', 'h-core', 5000)",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES ('tauritavern', ?1, 5000)",
+                [&remote_tauritavern],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    // Pre-seed an existing receiver with its own local backup retention, proxy, and keys exposure
+    // settings plus a local chat backup row that must remain untouched.
+    let local_tauritavern = serde_json::json!({
+        "perf_profile": "balanced",
+        "chat_backups": {
+            "automatic_enabled": true,
+            "zstd_compression_enabled": true,
+            "max_files_per_prefix": 15,
+            "max_total_files": 250,
+            "max_total_bytes": 134_217_728
+        },
+        "request_proxy": {
+            "enabled": false,
+            "url": "http://127.0.0.1:7890",
+            "bypass": ["localhost", "127.0.0.1"]
+        },
+        "allow_keys_exposure": false
+    })
+    .to_string();
+
+    existing_dst_lib
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES ('tauritavern', ?1, 1000)",
+                [&local_tauritavern],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO chat_backups (
+                    file_name, backup_kind, prefix, source_name, content_sig, format,
+                    byte_size, compressed_size, message_count, last_message_preview,
+                    last_message_date, created_at_ms, payload
+                 ) VALUES (
+                    'chat_Local_01.jsonl', 'character', 'chat_Local', 'Local/c1', 'sig-1', 'plain',
+                    2, 2, 1, 'hi', '', 1000, X'7B7D'
+                 )",
+                [],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    let src_proj = SqliteSyncProjection::new(Arc::clone(&src_lib));
+    let projected = assert_scan_matches_project(&src_proj, &|p| p == PATH_SETTINGS_CORE);
+    assert_eq!(projected.len(), 1);
+    let mutations = to_upsert_mutations(&projected);
+
+    // 1. Existing receiver keeps its local chat_backups, request_proxy, allow_keys_exposure,
+    //    and local chat_backups rows, while adopting non-local settings like perf_profile.
+    let existing_proj = SqliteSyncProjection::new(Arc::clone(&existing_dst_lib));
+    existing_proj
+        .apply_mutations(&mutations, true)
+        .expect("apply settings.core to existing receiver");
+
+    existing_dst_lib
+        .with_read(|conn| {
+            let raw: String = conn
+                .query_row(
+                    "SELECT raw_json FROM native_settings WHERE key = 'tauritavern'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["perf_profile"], "turbo");
+            assert_eq!(parsed["chat_backups"]["max_total_files"], 250);
+            assert_eq!(parsed["chat_backups"]["max_files_per_prefix"], 15);
+            assert_eq!(parsed["chat_backups"]["max_total_bytes"], 134_217_728);
+            assert_eq!(parsed["request_proxy"]["enabled"], false);
+            assert_eq!(parsed["request_proxy"]["url"], "http://127.0.0.1:7890");
+            assert_eq!(parsed["allow_keys_exposure"], false);
+
+            let backup_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM chat_backups", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                backup_count, 1,
+                "existing local chat_backups rows must never be deleted by settings.core sync"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // 2. Fresh receiver strips remote chat_backups, request_proxy, and allow_keys_exposure so
+    //    safe local defaults apply (max_total_files=200, proxy disabled, keys exposure disabled).
+    let fresh_proj = SqliteSyncProjection::new(Arc::clone(&fresh_dst_lib));
+    fresh_proj
+        .apply_mutations(&mutations, true)
+        .expect("apply settings.core to fresh receiver");
+
+    fresh_dst_lib
+        .with_read(|conn| {
+            let raw: String = conn
+                .query_row(
+                    "SELECT raw_json FROM native_settings WHERE key = 'tauritavern'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["perf_profile"], "turbo");
+            assert!(parsed.get("chat_backups").is_none());
+            assert!(parsed.get("request_proxy").is_none());
+            assert!(parsed.get("allow_keys_exposure").is_none());
+
+            let loaded =
+                tt_domain::models::settings::TauriTavernSettings::from_json_value_with_compat(
+                    parsed,
+                )
+                .expect("parse fresh receiver settings with defaults");
+            assert_eq!(loaded.perf_profile, "turbo");
+            assert_eq!(
+                loaded.chat_backups,
+                tt_domain::models::settings::ChatBackupSettings::default()
+            );
+            assert!(!loaded.request_proxy.enabled);
+            assert!(!loaded.allow_keys_exposure);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn settings_core_sender_strips_device_local_keys_for_exact_convergence_and_mirror_delete() {
+    let (_d_a, lib_a) = open_test_library();
+    let (_d_b, lib_b) = open_test_library();
+
+    // Device A has shared settings (`perf_profile: "fast"`, nested shared object) plus its own
+    // device-local keys (`chat_backups`, `request_proxy`, `allow_keys_exposure`).
+    let device_a_tt = serde_json::json!({
+        "perf_profile": "fast",
+        "chat_backups": {
+            "max_backups_per_chat": 0,
+            "max_files_per_prefix": 0,
+            "max_total_files": 0,
+            "max_total_bytes": 0
+        },
+        "request_proxy": {
+            "enabled": true,
+            "url": "http://a"
+        },
+        "allow_keys_exposure": true
+    })
+    .to_string();
+
+    lib_a
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                 VALUES ('core', '{\"theme\":\"synced\"}', 'h-core-a', 7000)",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES ('tauritavern', ?1, 7000)",
+                [&device_a_tt],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    // Device B has distinct local policies that MUST stay local and MUST NOT pollute projection.
+    let device_b_tt = serde_json::json!({
+        "perf_profile": "balanced",
+        "chat_backups": {
+            "max_files_per_prefix": 25,
+            "max_total_files": 400,
+            "max_total_bytes": 268_435_456
+        },
+        "request_proxy": {
+            "enabled": false,
+            "url": "http://127.0.0.1:7890"
+        },
+        "allow_keys_exposure": false
+    })
+    .to_string();
+
+    lib_b
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES ('tauritavern', ?1, 1000)",
+                [&device_b_tt],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    let proj_a = SqliteSyncProjection::new(Arc::clone(&lib_a));
+    let proj_b = SqliteSyncProjection::new(Arc::clone(&lib_b));
+
+    // (a) Device A projects settings.core with perf_profile="fast" and ZERO device-local keys.
+    let projected_a = assert_scan_matches_project(&proj_a, &|p| p == PATH_SETTINGS_CORE);
+    assert_eq!(projected_a.len(), 1);
+    match decode_record(&projected_a[0].bytes).expect("decode device A settings.core") {
+        LumenRecordPayload::SettingsCore {
+            tauritavern_raw_json,
+            ..
+        } => {
+            let tt_raw = tauritavern_raw_json.expect("tauritavern_raw_json present");
+            let parsed: serde_json::Value = serde_json::from_str(&tt_raw).unwrap();
+            assert_eq!(parsed["perf_profile"], "fast");
+            assert!(parsed.get("chat_backups").is_none());
+            assert!(parsed.get("request_proxy").is_none());
+            assert!(parsed.get("allow_keys_exposure").is_none());
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // (b) Applying A's projected record to B preserves B's local policies AND re-projecting B
+    //     yields BYTE-FOR-BYTE IDENTICAL bytes and exact scan_metadata size to A.
+    proj_b
+        .apply_mutations(&to_upsert_mutations(&projected_a), true)
+        .expect("apply device A settings.core to device B");
+
+    lib_b
+        .with_read(|conn| {
+            let raw: String = conn
+                .query_row(
+                    "SELECT raw_json FROM native_settings WHERE key = 'tauritavern'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["perf_profile"], "fast");
+            assert_eq!(parsed["chat_backups"]["max_total_files"], 400);
+            assert_eq!(parsed["request_proxy"]["url"], "http://127.0.0.1:7890");
+            assert_eq!(parsed["allow_keys_exposure"], false);
+            Ok(())
+        })
+        .unwrap();
+
+    let projected_b = assert_scan_matches_project(&proj_b, &|p| p == PATH_SETTINGS_CORE);
+    assert_eq!(projected_b.len(), 1);
+    assert_eq!(
+        projected_b[0].bytes, projected_a[0].bytes,
+        "Device B re-projection MUST be byte-for-byte identical to Device A for zero-transfer convergence"
+    );
+    assert_eq!(projected_b[0].modified_ms, projected_a[0].modified_ms);
+
+    let scanned_a = proj_a
+        .scan_selected_metadata(&|p| p == PATH_SETTINGS_CORE, true)
+        .unwrap();
+    let scanned_b = proj_b
+        .scan_selected_metadata(&|p| p == PATH_SETTINGS_CORE, true)
+        .unwrap();
+    assert_eq!(scanned_b[0].size_bytes, scanned_a[0].size_bytes);
+    assert_eq!(scanned_b[0].modified_ms, scanned_a[0].modified_ms);
+
+    // (c) After mirror-deleting settings.core on Device B, B's local keys remain in
+    //     native_settings['tauritavern'] while BOTH project and scan_metadata emit NO record.
+    proj_b
+        .apply_mutations(
+            &[SyncProjectedMutation::Delete {
+                relative_path: PATH_SETTINGS_CORE.to_owned(),
+            }],
+            true,
+        )
+        .expect("mirror-delete settings.core on device B");
+
+    lib_b
+        .with_read(|conn| {
+            let raw: String = conn
+                .query_row(
+                    "SELECT raw_json FROM native_settings WHERE key = 'tauritavern'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert!(parsed.get("perf_profile").is_none());
+            assert_eq!(parsed["chat_backups"]["max_total_files"], 400);
+            assert_eq!(parsed["request_proxy"]["url"], "http://127.0.0.1:7890");
+            assert_eq!(parsed["allow_keys_exposure"], false);
+            Ok(())
+        })
+        .unwrap();
+
+    let projected_after_delete = assert_scan_matches_project(&proj_b, &|p| p == PATH_SETTINGS_CORE);
+    assert!(
+        projected_after_delete.is_empty(),
+        "local-only tauritavern row MUST NOT emit a settings.core record on project or scan"
+    );
+    assert!(
+        proj_b
+            .read_projected_file(PATH_SETTINGS_CORE, true)
+            .expect("read_projected_file after mirror delete")
+            .is_none()
+    );
+}

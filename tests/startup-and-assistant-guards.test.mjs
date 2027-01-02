@@ -9,6 +9,7 @@ import ts from 'typescript';
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
 const WELCOME_SCREEN_PATH = path.join(REPO_ROOT, 'src/scripts/welcome-screen.js');
 const OPENAI_PATH = path.join(REPO_ROOT, 'src/scripts/openai.js');
+const ROSS_ASCENDS_PATH = path.join(REPO_ROOT, 'src/scripts/RossAscends-mods.js');
 const SCRIPT_PATH = path.join(REPO_ROOT, 'src/script.js');
 
 const HOOK_STATE_KEY = '__TT_STARTUP_AND_ASSISTANT_GUARDS_STATE__';
@@ -171,18 +172,22 @@ function createOpenAiConnectHarness({
     isVertexAiClaudeModel = false,
     mainApi = 'openai',
     suspended = false,
+    readSecretStateError = null,
+    statusResponse = null,
 } = {}) {
     const source = readFileSync(OPENAI_PATH, 'utf8');
     const onConnectSrc = extractFunctionSource(source, 'onConnectButtonClick');
     const reconnectSrc = extractFunctionSource(source, 'reconnectOpenAi');
+    const getStatusOpenSrc = extractFunctionSource(source, 'getStatusOpen');
 
     const calls = {
         toastrErrors: [],
+        warnings: [],
         onlineStatus: [],
         resultCheckStatus: 0,
         startStatusLoading: 0,
         saveSettingsDebounced: 0,
-        getStatusOpen: 0,
+        getStatusOpenArgs: [],
         writeSecret: [],
         triggerClicks: [],
         cancelStatusCheck: [],
@@ -236,9 +241,16 @@ function createOpenAiConnectHarness({
         error(msg) { calls.toastrErrors.push(msg); },
     };
 
+    const consoleMock = {
+        warn(...args) { calls.warnings.push(args); },
+        debug() {},
+        error() {},
+    };
+
     let boundClickHandler = null;
     const $ = (selector) => ({
         val() { return ''; },
+        empty() {},
         trigger(eventName, args) {
             calls.triggerClicks.push({ selector, eventName, args });
             if (selector === '#api_button_openai' && eventName === 'click' && boundClickHandler) {
@@ -251,23 +263,28 @@ function createOpenAiConnectHarness({
         'deps',
         `
             const {
-                $, toastr, t, main_api, oai_settings, secret_state,
+                $, toastr, t, console, main_api, oai_settings, secret_state,
                 chat_completion_sources, SECRET_KEYS, POLLINATIONS_ENDPOINT,
                 isConnectionValidationSuspended, cancelStatusCheck,
                 setOnlineStatus, resultCheckStatus, readSecretState,
                 writeSecret, isVertexAiClaudeModelId, startStatusLoading,
-                saveSettingsDebounced, getStatusOpen, toUserFacingErrorText,
+                saveSettingsDebounced, mockGetStatusOpen, toUserFacingErrorText,
+                resolveSecretKey, validateReverseProxy, applyAdditionalParametersToRequest,
+                checkChatCompletionStatus, abortStatusCheck, saveModelList,
+                updateFeatureSupportFlags, isValidUrl, AWS_BEDROCK_REGION_DEFAULT,
             } = deps;
+            ${statusResponse ? getStatusOpenSrc : 'const getStatusOpen = mockGetStatusOpen;'}
             ${onConnectSrc}
             ${reconnectSrc}
-            return { onConnectButtonClick, reconnectOpenAi };
+            return { onConnectButtonClick, reconnectOpenAi, getStatusOpen };
         `,
     );
 
-    const { onConnectButtonClick, reconnectOpenAi } = factory({
+    const { onConnectButtonClick, reconnectOpenAi, getStatusOpen } = factory({
         $,
         toastr,
         t: (strings, ...values) => String.raw({ raw: strings }, ...values),
+        console: consoleMock,
         main_api: mainApi,
         oai_settings,
         secret_state,
@@ -278,18 +295,35 @@ function createOpenAiConnectHarness({
         cancelStatusCheck: (reason) => { calls.cancelStatusCheck.push(reason); },
         setOnlineStatus: (status) => { calls.onlineStatus.push(status); },
         resultCheckStatus: () => { calls.resultCheckStatus += 1; },
-        readSecretState: async () => {},
+        readSecretState: async () => {
+            if (readSecretStateError) {
+                throw readSecretStateError;
+            }
+        },
         writeSecret: async (k, v) => { calls.writeSecret.push([k, v]); secret_state[k] = true; },
         isVertexAiClaudeModelId: () => isVertexAiClaudeModel,
         startStatusLoading: () => { calls.startStatusLoading += 1; },
         saveSettingsDebounced: () => { calls.saveSettingsDebounced += 1; },
-        getStatusOpen: async () => { calls.getStatusOpen += 1; },
-        toUserFacingErrorText: (err) => String(err),
+        mockGetStatusOpen: async (opts) => { calls.getStatusOpenArgs.push(opts); },
+        toUserFacingErrorText: (err) => String(err?.message ?? err),
+        resolveSecretKey: () => SECRET_KEYS.OPENAI,
+        validateReverseProxy: async () => {},
+        applyAdditionalParametersToRequest: () => {},
+        checkChatCompletionStatus: async () => ({
+            ok: true,
+            statusText: 'OK',
+            json: async () => statusResponse,
+        }),
+        abortStatusCheck: { signal: new AbortController().signal },
+        saveModelList: () => {},
+        updateFeatureSupportFlags: () => {},
+        isValidUrl: () => true,
+        AWS_BEDROCK_REGION_DEFAULT: 'us-east-1',
     });
 
     boundClickHandler = onConnectButtonClick;
 
-    return { onConnectButtonClick, reconnectOpenAi, calls, chat_completion_sources, SECRET_KEYS };
+    return { onConnectButtonClick, reconnectOpenAi, getStatusOpen, calls, chat_completion_sources, SECRET_KEYS };
 }
 
 test('reconnectOpenAi triggers silent connect and suppresses missing API key toast on startup', async () => {
@@ -302,7 +336,7 @@ test('reconnectOpenAi triggers silent connect and suppresses missing API key toa
         { selector: '#api_button_openai', eventName: 'click', args: [{ silent: true }] },
     ]);
     assert.deepEqual(calls.toastrErrors, []);
-    assert.equal(calls.getStatusOpen, 0);
+    assert.deepEqual(calls.getStatusOpenArgs, []);
     assert.ok(calls.onlineStatus.includes('no_connection'));
     assert.ok(calls.resultCheckStatus >= 2);
 });
@@ -337,16 +371,16 @@ test('onConnectButtonClick suppresses missing-credential error toasts in silent 
         assert.deepEqual(silentHarness.calls.toastrErrors, [], `${scenario.name}: silent mode must not toast`);
         assert.deepEqual(silentHarness.calls.onlineStatus, ['no_connection'], `${scenario.name}: silent mode sets no_connection`);
         assert.equal(silentHarness.calls.resultCheckStatus, 1, `${scenario.name}: silent mode updates status`);
-        assert.equal(silentHarness.calls.getStatusOpen, 0);
+        assert.deepEqual(silentHarness.calls.getStatusOpenArgs, []);
 
         const explicitHarness = createOpenAiConnectHarness(scenario.options);
         await explicitHarness.onConnectButtonClick({ stopPropagation() {} });
         assert.deepEqual(explicitHarness.calls.toastrErrors, [scenario.expectedError], `${scenario.name}: explicit click must show toast`);
-        assert.equal(explicitHarness.calls.getStatusOpen, 0);
+        assert.deepEqual(explicitHarness.calls.getStatusOpenArgs, []);
     }
 });
 
-test('onConnectButtonClick still connects in silent mode when credentials are configured', async () => {
+test('onConnectButtonClick propagates silent mode to getStatusOpen and suppresses error toasts on connect/status failures', async () => {
     const harness = createOpenAiConnectHarness({
         oaiSettings: { chat_completion_source: 'openai' },
         secretState: { api_key_openai: true },
@@ -357,7 +391,50 @@ test('onConnectButtonClick still connects in silent mode when credentials are co
     assert.deepEqual(harness.calls.toastrErrors, []);
     assert.equal(harness.calls.startStatusLoading, 1);
     assert.equal(harness.calls.saveSettingsDebounced, 1);
-    assert.equal(harness.calls.getStatusOpen, 1);
+    assert.deepEqual(harness.calls.getStatusOpenArgs, [{ silent: true }]);
+
+    // Silent catch block logs warning instead of showing toastr.error.
+    const silentThrowHarness = createOpenAiConnectHarness({
+        readSecretStateError: new Error('secret backend unavailable'),
+    });
+    await silentThrowHarness.onConnectButtonClick({ stopPropagation() {} }, { silent: true });
+    assert.deepEqual(silentThrowHarness.calls.toastrErrors, []);
+    assert.equal(silentThrowHarness.calls.warnings.length, 1);
+    assert.equal(silentThrowHarness.calls.resultCheckStatus, 1);
+
+    // Explicit click still shows toastr.error on catch.
+    const explicitThrowHarness = createOpenAiConnectHarness({
+        readSecretStateError: new Error('secret backend unavailable'),
+    });
+    await explicitThrowHarness.onConnectButtonClick({ stopPropagation() {} });
+    assert.deepEqual(explicitThrowHarness.calls.toastrErrors, ['secret backend unavailable']);
+    assert.equal(explicitThrowHarness.calls.resultCheckStatus, 1);
+
+    // getStatusOpen suppresses toastr.error in silent mode and shows it on manual connect.
+    const silentStatusHarness = createOpenAiConnectHarness({
+        oaiSettings: { chat_completion_source: 'openai' },
+        secretState: { api_key_openai: true },
+        statusResponse: { error: true, message: 'Invalid API key' },
+    });
+    await silentStatusHarness.onConnectButtonClick({ stopPropagation() {} }, { silent: true });
+    assert.deepEqual(silentStatusHarness.calls.toastrErrors, []);
+    assert.equal(silentStatusHarness.calls.warnings.length, 1);
+    assert.ok(silentStatusHarness.calls.onlineStatus.includes('no_connection'));
+
+    const explicitStatusHarness = createOpenAiConnectHarness({
+        oaiSettings: { chat_completion_source: 'openai' },
+        secretState: { api_key_openai: true },
+        statusResponse: { error: true, message: 'Invalid API key' },
+    });
+    await explicitStatusHarness.onConnectButtonClick({ stopPropagation() {} });
+    assert.deepEqual(explicitStatusHarness.calls.toastrErrors, ['Invalid API key']);
+    assert.ok(explicitStatusHarness.calls.onlineStatus.includes('no_connection'));
+});
+
+test('RossAscends-mods RA_autoconnect triggers silent OpenAI connect', () => {
+    const rossSource = readFileSync(ROSS_ASCENDS_PATH, 'utf8');
+    assert.match(rossSource, /\$\('#api_button_openai'\)\.trigger\('click', \[\{ silent: true \}\]\);/);
+    assert.doesNotMatch(rossSource, /\$\('#api_button_openai'\)\.trigger\('click'\);/);
 });
 
 test('openPermanentAssistantChat never auto-creates default_Assistant.png and falls back to temporary assistant chat', async () => {
@@ -389,6 +466,29 @@ test('hasAssignedPermanentAssistant cleans stale assignment and opens explicitly
     assert.equal(mockState.newAssistantChatCalls.length, 0);
     assert.deepEqual(mockState.selectCharacterCalls, [{ id: 0, opts: undefined }]);
     assert.deepEqual(mockState.doNewChatCalls, [{ deleteCurrentChat: false }]);
+});
+
+test('openPermanentAssistantCard shows clear guidance when no permanent assistant is assigned', async () => {
+    resetMockState();
+    const prevToastr = globalThis.toastr;
+    globalThis.toastr = {
+        info(message) {
+            mockState.toastrCalls.push(message);
+        },
+    };
+    try {
+        await welcomeModule.openPermanentAssistantCard();
+        assert.deepEqual(mockState.toastrCalls, [
+            'No permanent assistant is assigned. Select a character as your assistant, or keep using the temporary assistant.',
+        ]);
+        assert.equal(mockState.selectCharacterCalls.length, 0);
+    } finally {
+        if (prevToastr === undefined) {
+            delete globalThis.toastr;
+        } else {
+            globalThis.toastr = prevToastr;
+        }
+    }
 });
 
 test('script.js uses LumenTavern displayVersion and guards welcome-screen assistant chat creation', () => {

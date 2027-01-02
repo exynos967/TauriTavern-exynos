@@ -2198,7 +2198,7 @@ function getNewTheme(parsed) {
 
 async function saveMovingUI() {
     console.warn('Saving MovingUI presets is not supported in TauriTavern.');
-    toastr.error(t`Saving MovingUI presets is not supported in TauriTavern.`);
+    toastr.error(t`Saving MovingUI presets is not supported in LumenTavern.`);
     return;
 }
 

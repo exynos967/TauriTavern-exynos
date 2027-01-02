@@ -47,8 +47,8 @@ export async function requestSafeMode(dialog, content) {
         return;
     }
     dialog.show({
-        title: t`Reopen TauriTavern`,
-        description: t`Fully quit TauriTavern and open it again. It will start in safe mode automatically.`,
+        title: t`Reopen LumenTavern`,
+        description: t`Fully quit LumenTavern and open it again. It will start in safe mode automatically.`,
         actions: [],
     });
 }
@@ -63,7 +63,7 @@ function offer(dialog) {
         const content = {
             title: t`Start in safe mode?`,
             description: [
-                t`TauriTavern doesn't seem to be starting properly.`,
+                t`LumenTavern doesn't seem to be starting properly.`,
                 t`Safe mode turns off third-party extensions and restores default settings. Your previous settings are backed up, and characters and chats are not affected.`,
             ].join('\n\n'),
             actions: [

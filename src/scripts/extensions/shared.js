@@ -69,7 +69,7 @@ export function getUnsupportedCaptionProvider(settings) {
  * @returns {string}
  */
 export function formatUnsupportedCaptionProviderMessage(provider) {
-    return `Image captioning provider "${provider}" is not supported in TauriTavern. Please select a supported provider in the Image Captioning settings.`;
+    return `Image captioning provider "${provider}" is not supported in LumenTavern. Please select a supported provider in the Image Captioning settings.`;
 }
 
 /**

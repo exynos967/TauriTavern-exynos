@@ -182,7 +182,7 @@ impl BedrockModelSpec {
                 "Only AI21 Jamba chat models are wired; Jurassic models require a dedicated payload builder or a custom Bedrock template.",
             ),
             "unknown" => Some("The Bedrock model id does not expose a provider segment."),
-            _ => Some("This Bedrock provider is not wired by TauriTavern's built-in adapter yet."),
+            _ => Some("This Bedrock provider is not wired by LumenTavern's built-in adapter yet."),
         }
     }
 }

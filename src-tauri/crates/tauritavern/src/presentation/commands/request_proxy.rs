@@ -31,7 +31,7 @@ fn proxy_server(proxy: &Url) -> String {
 static ZH_HANS: ConsentCopy = ConsentCopy {
     title: "允许使用此出站代理？",
     subject_label: "代理：",
-    warning: "第三方扩展也可能发起此更改。仅当这是你自己设置的代理时继续。除绕过列表中的主机外，TauriTavern 的网络请求都将经过它，未加密的 HTTP 请求可能被它观察或修改。",
+    warning: "第三方扩展也可能发起此更改。仅当这是你自己设置的代理时继续。除绕过列表中的主机外，LumenTavern 的网络请求都将经过它，未加密的 HTTP 请求可能被它观察或修改。",
     http_warning: None,
     confirm: "使用此代理",
     cancel: "取消",
@@ -40,7 +40,7 @@ static ZH_HANS: ConsentCopy = ConsentCopy {
 static ZH_HANT: ConsentCopy = ConsentCopy {
     title: "允許使用此出站代理？",
     subject_label: "代理：",
-    warning: "第三方擴充功能也可能發起此變更。僅當這是你自己設定的代理時繼續。除略過清單中的主機外，TauriTavern 的網路請求都將經過它，未加密的 HTTP 請求可能被它觀察或修改。",
+    warning: "第三方擴充功能也可能發起此變更。僅當這是你自己設定的代理時繼續。除略過清單中的主機外，LumenTavern 的網路請求都將經過它，未加密的 HTTP 請求可能被它觀察或修改。",
     http_warning: None,
     confirm: "使用此代理",
     cancel: "取消",
@@ -49,7 +49,7 @@ static ZH_HANT: ConsentCopy = ConsentCopy {
 static EN: ConsentCopy = ConsentCopy {
     title: "Use this request proxy?",
     subject_label: "Proxy:",
-    warning: "A third-party extension can also make this change. Continue only if you set up this proxy yourself. TauriTavern's network requests, except to bypassed hosts, will go through it, and it may observe or modify unencrypted HTTP requests.",
+    warning: "A third-party extension can also make this change. Continue only if you set up this proxy yourself. LumenTavern's network requests, except to bypassed hosts, will go through it, and it may observe or modify unencrypted HTTP requests.",
     http_warning: None,
     confirm: "Use Proxy",
     cancel: "Cancel",

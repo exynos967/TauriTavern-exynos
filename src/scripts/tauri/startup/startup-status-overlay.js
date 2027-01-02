@@ -57,10 +57,10 @@ export function showStartupFailure(error) {
 
     const dialog = openStartupDialog(FAILURE_ID);
     const content = {
-        title: t`TauriTavern could not start`,
+        title: t`LumenTavern could not start`,
         description: [
             t`Try reloading first. If it still won't start, enter safe mode, or copy the details below to report the problem.`,
-            t`If next time even this message doesn't appear, fully quit and reopen TauriTavern 5 times within 3 minutes to enter safe mode.`,
+            t`If next time even this message doesn't appear, fully quit and reopen LumenTavern 5 times within 3 minutes to enter safe mode.`,
         ].join('\n\n'),
         details,
         actions: [

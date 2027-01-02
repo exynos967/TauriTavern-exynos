@@ -3293,7 +3293,7 @@ export function initDefaultSlashCommands() {
         aliases: ['apilog'],
         callback: async () => {
             if (!window.__TAURITAVERN__?.api?.dev) {
-                toastr.error(t`The request inspector is only available in TauriTavern.`);
+                toastr.error(t`The request inspector is only available in LumenTavern.`);
                 return '';
             }
 
@@ -3302,7 +3302,7 @@ export function initDefaultSlashCommands() {
                 await openRequestInspector({ select: 'latest' });
             }, (message) => toastr.error(t`Failed to open the request inspector: ${message}`));
         },
-        helpString: t`Open the request inspector on the latest sent request (TauriTavern only).`,
+        helpString: t`Open the request inspector on the latest sent request (LumenTavern only).`,
     }));
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
@@ -3310,7 +3310,7 @@ export function initDefaultSlashCommands() {
         aliases: ['consolelog'],
         callback: async () => {
             if (!window.__TAURITAVERN__?.api?.dev) {
-                toastr.error(t`Frontend logs are only available in TauriTavern.`);
+                toastr.error(t`Frontend logs are only available in LumenTavern.`);
                 return '';
             }
 
@@ -3319,14 +3319,14 @@ export function initDefaultSlashCommands() {
                 await openFrontendLogsPanel();
             }, (message) => toastr.error(t`Failed to open frontend logs: ${message}`));
         },
-        helpString: t`Open the frontend log viewer (TauriTavern only).`,
+        helpString: t`Open the frontend log viewer (LumenTavern only).`,
     }));
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'backendlog',
         callback: async () => {
             if (!window.__TAURITAVERN__?.api?.dev) {
-                toastr.error(t`Backend logs are only available in TauriTavern.`);
+                toastr.error(t`Backend logs are only available in LumenTavern.`);
                 return '';
             }
 
@@ -3335,7 +3335,7 @@ export function initDefaultSlashCommands() {
                 await openBackendLogsPanel();
             }, (message) => toastr.error(t`Failed to open backend logs: ${message}`));
         },
-        helpString: t`Open the backend log viewer (TauriTavern only).`,
+        helpString: t`Open the backend log viewer (LumenTavern only).`,
     }));
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
@@ -3352,7 +3352,7 @@ export function initDefaultSlashCommands() {
                 await openSyncPopup();
             }, (message) => toastr.error(t`Failed to open LAN Sync panel: ${message}`));
         },
-        helpString: t`Open the LAN Sync panel (TauriTavern only).`,
+        helpString: t`Open the LAN Sync panel (LumenTavern only).`,
     }));
 
 
