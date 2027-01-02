@@ -66,6 +66,7 @@ struct ApiConfigHints<'a> {
     /// streaming chunk JSON (e.g. `delta.text`).
     aws_bedrock_custom_stream_path: Option<&'a str>,
     secret_id: Option<&'a str>,
+    custom_secret_slot: Option<&'a str>,
 }
 
 pub(super) async fn resolve_status_api_config(
@@ -178,6 +179,7 @@ pub(super) async fn resolve_generate_api_config(
                 &aws_bedrock_custom_stream_path,
             ),
             secret_id: secret_id.as_deref(),
+            custom_secret_slot: dto.custom_secret_slot.as_deref(),
         },
         ApiConfigPurpose::Generate,
         secret_repository,
@@ -207,6 +209,9 @@ async fn resolve_api_config(
 
             let api_key = if uses_reverse_proxy {
                 proxy_password.to_string()
+            } else if let Some(slot) = hints.custom_secret_slot {
+                read_required_secret(secret_repository, slot, hints.secret_id, "World Compiler")
+                    .await?
             } else {
                 read_selected_secret(
                     secret_repository.as_ref(),

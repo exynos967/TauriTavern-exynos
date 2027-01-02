@@ -7,6 +7,7 @@ use tt_application::services::character_service::CharacterService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_application::services::mcp_service::McpService;
 use tt_application::services::settings_service::SettingsService;
+use tt_application::services::world_compiler_service::WorldCompilerService;
 use tt_contracts::sync::SyncAppliedEvent;
 use tt_domain::errors::DomainError;
 use tt_ports::sync::{DataChangeReconciler, SyncHostEvents};
@@ -17,6 +18,7 @@ pub(in crate::app) struct ServiceCacheReconciler {
     pub(in crate::app) settings_service: Arc<SettingsService>,
     pub(in crate::app) mcp_service: Arc<McpService>,
     pub(in crate::app) chat_history_coordinator: Arc<ChatHistoryCoordinator>,
+    pub(in crate::app) world_compiler_service: Option<Arc<WorldCompilerService>>,
     pub(in crate::app) sync_host_events: Option<Arc<dyn SyncHostEvents>>,
 }
 
@@ -49,6 +51,9 @@ impl ServiceCacheReconciler {
 
         self.chat_history_coordinator.invalidate_all_pending().await;
         self.mcp_service.clear_catalog_memory();
+        if let Some(world_compiler) = &self.world_compiler_service {
+            world_compiler.invalidate_after_external_sync();
+        }
 
         self.character_service.clear_cache().await?;
         self.settings_service.reload().await?;
@@ -202,6 +207,7 @@ mod tests {
                 false,
             )),
             chat_history_coordinator: coordinator,
+            world_compiler_service: None,
             sync_host_events: None,
         }
     }
@@ -457,5 +463,38 @@ mod tests {
         assert!(events[1].scopes.contains(&"settings".to_string()));
         assert!(events[1].scopes.contains(&"chats".to_string()));
         assert!(events[1].scopes.contains(&"characters".to_string()));
+    }
+
+    #[tokio::test]
+    async fn reconcile_invalidates_world_compiler_runtime_caches_and_embedding_route() {
+        use tt_adapter_storage_userdata::SqliteWorldCompilerRepository;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("data");
+        std::fs::create_dir_all(root.join("default-user")).unwrap();
+
+        let library = SqliteLibrary::open(&root).expect("open sqlite");
+        let wi_repo = Arc::new(SqliteWorldInfoRepository::new(
+            Arc::clone(&library),
+            Arc::default(),
+            4 * 1024 * 1024,
+        ));
+        let compiler_repo = Arc::new(SqliteWorldCompilerRepository::new(Arc::clone(&library)));
+        let world_compiler = Arc::new(WorldCompilerService::new(wi_repo, compiler_repo));
+
+        let mut reconciler =
+            build_test_reconciler(&root, Arc::clone(&library), Arc::clone(&library));
+        reconciler.world_compiler_service = Some(Arc::clone(&world_compiler));
+
+        reconciler
+            .reconcile_datasets("tt_sync_pull", &["world_info".to_string()])
+            .await
+            .expect("reconcile with wired world_compiler_service succeeds");
+        assert_eq!(
+            world_compiler
+                .turn_memory_diagnostics_snapshot()
+                .active_sessions,
+            0
+        );
     }
 }

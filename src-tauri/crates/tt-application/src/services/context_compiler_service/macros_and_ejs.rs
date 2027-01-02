@@ -12,6 +12,7 @@ use tt_domain::models::agent::AgentChatRef;
 use tt_domain::models::character::Character;
 use tt_domain::models::chat_state::ChatStateVersion;
 use tt_domain::models::preset::PresetDocument;
+use tt_ports::repositories::world_info_repository::WorldEntryHeader;
 
 use super::ContextCompilerService;
 use super::types::{CompileChatContextInput, CompiledContext, ResolvedCardFields};
@@ -305,6 +306,7 @@ impl ContextCompilerService {
         materialize_initial: bool,
         macro_engine: MacroEngine,
         preset_doc: &PresetDocument,
+        preloaded_headers: Option<Arc<Vec<WorldEntryHeader>>>,
     ) -> Result<TemplateSession, ApplicationError> {
         let preset_json = serde_json::to_value(preset_doc).unwrap_or(Value::Null);
         let quick_replies_json =
@@ -313,28 +315,34 @@ impl ContextCompilerService {
             )
             .await;
 
-        self.prompt_template_service
-            .begin_session(TemplateSessionInit {
-                mode: if effective_read_only_preview {
-                    TemplateEvalMode::ReadOnlyPreview
-                } else {
-                    TemplateEvalMode::Commit
-                },
-                character,
-                chat_messages: raw_messages,
-                active_world_books,
-                global_variables: vars.global_variables,
-                preset_variables: vars.preset_variables,
-                character_variables: vars.character_variables,
-                local_variables: effective_state.variables.clone(),
-                message_variables: vars.message_variables,
-                evaluate_ejs: request.evaluate_ejs,
-                materialize_initial_into_local: materialize_initial,
-                macro_engine,
-                preset_json,
-                quick_replies_json,
-            })
-            .await
+        let init = TemplateSessionInit {
+            mode: if effective_read_only_preview {
+                TemplateEvalMode::ReadOnlyPreview
+            } else {
+                TemplateEvalMode::Commit
+            },
+            character,
+            chat_messages: raw_messages,
+            active_world_books,
+            global_variables: vars.global_variables,
+            preset_variables: vars.preset_variables,
+            character_variables: vars.character_variables,
+            local_variables: effective_state.variables.clone(),
+            message_variables: vars.message_variables,
+            evaluate_ejs: request.evaluate_ejs,
+            materialize_initial_into_local: materialize_initial,
+            macro_engine,
+            preset_json,
+            quick_replies_json,
+        };
+
+        if let Some(headers) = preloaded_headers {
+            self.prompt_template_service
+                .begin_session_with_headers(init, Some(headers))
+                .await
+        } else {
+            self.prompt_template_service.begin_session(init).await
+        }
     }
 }
 

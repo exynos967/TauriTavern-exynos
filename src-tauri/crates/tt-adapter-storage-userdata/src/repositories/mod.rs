@@ -7,6 +7,7 @@ mod file_sprite_repository;
 mod sqlite_agent_profile_repository;
 mod sqlite_agent_repository;
 mod sqlite_character_repository;
+pub mod sqlite_world_compiler_repository;
 mod sqlite_world_info_repository;
 pub(crate) mod world_info_doc;
 
@@ -25,4 +26,5 @@ pub use sqlite_character_repository::{
     META_CHARACTERS_SQLITE_TRUTH_MIGRATED, SqliteCharacterRepository,
     estimate_character_structured_bytes, export_character_structured_files,
 };
+pub use sqlite_world_compiler_repository::SqliteWorldCompilerRepository;
 pub use sqlite_world_info_repository::SqliteWorldInfoRepository;

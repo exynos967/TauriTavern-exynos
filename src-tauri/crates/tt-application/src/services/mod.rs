@@ -77,5 +77,6 @@ pub mod user_file_service;
 pub mod user_grants;
 pub mod user_media_service;
 pub mod vector_service;
+pub mod world_compiler_service;
 pub mod world_info_engine_service;
 pub mod world_info_service;

@@ -19,8 +19,9 @@ use tt_adapter_storage_core::sillytavern_sorting::compare_sillytavern_name;
 use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
 use tt_adapter_storage_core::sqlite::world_info_sql::{
     WORLD_ENTRY_SELECT_COLUMNS, decode_world_entry_row, delete_entries_with_revision_in_tx,
-    list_world_books_meta_conn, read_world_book_meta, read_world_entries_for_book,
-    read_world_entry_by_uid, rebuild_book_world_edges_in_tx, reconstruct_world_book_json_from_conn,
+    get_entries_by_keys_conn, list_entry_headers_for_books_conn, list_world_books_meta_conn,
+    read_world_book_meta, read_world_entries_for_book, read_world_entry_by_uid,
+    rebuild_book_world_edges_in_tx, reconstruct_world_book_json_from_conn,
     reconstruct_world_book_json_with_revision_from_conn, replace_book_entries_with_revision_in_tx,
     upsert_raw_entries_with_revision_in_tx, upsert_single_entries_with_revision_in_tx,
 };
@@ -38,7 +39,8 @@ use tt_domain::models::world_info::{
 };
 use tt_domain::text_search::normalize_search_query;
 use tt_ports::repositories::world_info_repository::{
-    RawWorldEntryInput, WorldBookReplaceMode, WorldEdge, WorldEntryFtsHit, WorldInfoRepository,
+    RawWorldEntryInput, WorldBookReplaceMode, WorldEdge, WorldEntryFtsHit, WorldEntryHeader,
+    WorldInfoRepository,
 };
 
 /// Minimal valid 1x1 transparent PNG used when exporting standalone worldbooks as PNG
@@ -519,6 +521,26 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
             .await
     }
 
+    async fn list_entry_headers_for_books(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<WorldEntryHeader>, DomainError> {
+        if book_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let normalized: Vec<String> = book_names
+            .iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| Self::normalize_world_db_name(n))
+            .collect::<Result<_, _>>()?;
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.library
+            .read_async(move |conn| list_entry_headers_for_books_conn(conn, &normalized))
+            .await
+    }
+
     async fn get_entry(
         &self,
         book_name: &str,
@@ -530,6 +552,26 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         let db_name = Self::normalize_world_db_name(book_name)?;
         self.library
             .read_async(move |conn| read_world_entry_by_uid(conn, &db_name, uid))
+            .await
+    }
+
+    async fn get_entries_by_keys(
+        &self,
+        keys: &[(String, i64)],
+    ) -> Result<Vec<WorldEntry>, DomainError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let normalized: Vec<(String, i64)> = keys
+            .iter()
+            .filter(|(book, _)| !book.is_empty())
+            .map(|(book, uid)| Ok((Self::normalize_world_db_name(book)?, *uid)))
+            .collect::<Result<_, DomainError>>()?;
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.library
+            .read_async(move |conn| get_entries_by_keys_conn(conn, &normalized))
             .await
     }
 
@@ -2463,5 +2505,114 @@ mod tests {
         let decoded_v2_str = String::from_utf8(decoded_v2).unwrap();
         assert!(decoded_v2_str.contains("world-v2"));
         assert!(!decoded_v2_str.contains("world-v1"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_world_info_entry_headers_and_get_entries_by_keys_return_exact_subsets() {
+        use tt_domain::models::world_info::{SelectiveLogic, WorldEntryCharacterFilter};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo =
+            SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+
+        let mut a1 = make_entry("BookA", 1, false);
+        a1.display_order = 250;
+        a1.constant = true;
+        a1.selective = true;
+        a1.selective_logic = SelectiveLogic::AndAll;
+        a1.keys = vec!["alpha".to_string(), "star".to_string()];
+        a1.secondary_keys = vec!["nebula".to_string()];
+        a1.position = 4;
+        a1.depth = 2;
+        a1.role = 1;
+        a1.outlet_name = "out_a".to_string();
+        a1.probability = 85;
+        a1.use_probability = false;
+        a1.ignore_budget = true;
+        a1.scan_depth = Some(6);
+        a1.case_sensitive = Some(true);
+        a1.match_whole_words = Some(false);
+        a1.exclude_recursion = true;
+        a1.prevent_recursion = true;
+        a1.delay_until_recursion = 2;
+        a1.sticky = Some(3);
+        a1.cooldown = Some(4);
+        a1.delay = Some(1);
+        a1.inclusion_group = "grpA".to_string();
+        a1.group_override = true;
+        a1.group_weight = 50;
+        a1.use_group_scoring = Some(true);
+        a1.triggers = vec!["normal".to_string()];
+        a1.character_filter = Some(WorldEntryCharacterFilter {
+            is_exclude: false,
+            names: vec!["Alice".to_string()],
+            tags: vec!["hero".to_string()],
+        });
+        a1.decorators = vec!["@@activate".to_string()];
+        a1.match_sources_mask = 7;
+        a1.content = "Heavy prose body for BookA#1 that headers must not fetch.".to_string();
+
+        let mut a2 = make_entry("BookA", 2, true);
+        a2.content = "Disabled entry body.".to_string();
+
+        let mut b10 = make_entry("BookB", 10, false);
+        b10.keys = vec!["beta".to_string()];
+        b10.content = "Heavy prose body for BookB#10.".to_string();
+
+        repo.upsert_entries_batch("BookA", vec![a1, a2])
+            .await
+            .expect("seed BookA");
+        repo.upsert_entries_batch("BookB", vec![b10])
+            .await
+            .expect("seed BookB");
+
+        let full_entries = repo
+            .list_entries_for_books(&["BookA".to_string(), "BookB".to_string()])
+            .await
+            .expect("list full entries");
+        let expected_headers: Vec<WorldEntryHeader> = full_entries
+            .iter()
+            .map(WorldEntryHeader::from_entry)
+            .collect();
+
+        // Duplicate & empty book names are ignored; every single header field matches `from_entry`.
+        let headers = repo
+            .list_entry_headers_for_books(&[
+                "BookA".to_string(),
+                "".to_string(),
+                "BookA".to_string(),
+                "BookB".to_string(),
+            ])
+            .await
+            .expect("list entry headers");
+        assert_eq!(headers, expected_headers);
+
+        // `to_matcher_stub` preserves all header/matching fields while keeping heavy body fields empty.
+        let stub = headers[0].to_matcher_stub();
+        assert!(stub.content.is_empty());
+        assert!(stub.l0_line.is_empty());
+        assert!(stub.l1_card.is_empty());
+        assert!(stub.extra_raw_json.is_empty());
+        assert_eq!(WorldEntryHeader::from_entry(&stub), headers[0]);
+
+        // `get_entries_by_keys` returns the exact requested subset across books with full content.
+        let fetched = repo
+            .get_entries_by_keys(&[
+                ("BookB".to_string(), 10),
+                ("BookA".to_string(), 1),
+                ("BookA".to_string(), 1),
+                ("BookA".to_string(), 999),
+                ("".to_string(), 1),
+            ])
+            .await
+            .expect("get entries by keys");
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched[0].book_name, "BookA");
+        assert_eq!(fetched[0].uid, 1);
+        assert!(fetched[0].content.contains("Heavy prose body for BookA#1"));
+        assert_eq!(fetched[1].book_name, "BookB");
+        assert_eq!(fetched[1].uid, 10);
+        assert!(fetched[1].content.contains("Heavy prose body for BookB#10"));
     }
 }

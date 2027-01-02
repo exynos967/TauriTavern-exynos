@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Transaction, params};
+use tt_adapter_storage_core::sqlite::world_compiler_sql::delete_book_ir_in_tx;
 use tt_adapter_storage_core::sqlite::world_info_sql::read_world_book_raw_for_sync;
 use tt_adapter_storage_core::sqlite::{
     WORLD_BOOKS_REVISION_WATERMARK_KEY, exec, map_sqlite_error, query_optional,
@@ -588,6 +589,7 @@ pub(super) fn apply_world_info_delete_in_tx(
         [name],
         "Delete sync world_book",
     )?;
+    delete_book_ir_in_tx(tx, name)?;
     exec(
         tx,
         "DELETE FROM native_settings WHERE key = ?1",

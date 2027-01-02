@@ -14,7 +14,9 @@ export type HealthRuleId =
     | 'noisy_short_key'
     | 'duplicate_content_or_keys'
     | 'ignore_budget_heavy'
-    | 'l1_stale';
+    | 'l1_stale'
+    | 'compiler_large_blue_catalog'
+    | 'compiler_ambiguous_short_key';
 
 export type HealthCheckBookInput = {
     book: string;
@@ -55,12 +57,14 @@ export type HealthCheckReport = {
 
 const CONSTANT_ENTRY_WARNING_TOKENS = 800;
 const CONSTANT_ENTRY_ERROR_TOKENS = 2000;
+const CONSTANT_CATALOG_INFO_TOKENS = 450;
 const CONSTANT_BOOK_WARNING_TOKENS = 2000;
 const CONSTANT_TOTAL_ERROR_TOKENS = 4000;
 const IGNORE_BUDGET_HEAVY_TOKENS = 600;
 
 const RUST_REGEX_FLAGS_PATTERN = /^[imsug]*$/;
 const SINGLE_ASCII_PATTERN = /^[\x20-\x7E]$/;
+const SINGLE_CJK_PATTERN = /^[\u4E00-\u9FFF]$/u;
 const VOLATILE_CONSTANT_PATTERN = /<%|\{\{\s*(?:pick|weekday|isotime|isodate|hasvar|hasglobalvar|outlet|lastmessage|lastusermessage|lastcharmessage|getvar|setvar|addvar|incvar|decvar|getglobalvar|setglobalvar|addglobalvar|incglobalvar|decglobalvar|get_chat(?:_variable)?|get_(?:global|preset|character|message)_variable|roll|random|time|date)(?=(?:::|:|\}\}|\s))[^}\n]{0,64}(?:\}\})?/i;
 
 const NOISY_STOPWORDS = new Set(['the', 'and', 'for', 'you', 'are', '的', '了', '是', '我', '你']);
@@ -116,6 +120,17 @@ function collectNoisyShortKeys(keys: readonly string[]): string[] {
     return noisy;
 }
 
+function collectAmbiguousSingleCjkKeys(keys: readonly string[]): string[] {
+    const ambiguous: string[] = [];
+    const seen = new Set<string>();
+    for (const key of keys) {
+        if (!SINGLE_CJK_PATTERN.test(key) || NOISY_STOPWORDS.has(key) || seen.has(key)) continue;
+        seen.add(key);
+        ambiguous.push(key);
+    }
+    return ambiguous;
+}
+
 function inspectEntry(
     book: string,
     entry: WorldInfoEntry,
@@ -125,110 +140,106 @@ function inspectEntry(
     const primaryKeys = trimmedNonEmpty(entry.keys);
     const secondaryKeys = entry.selective ? trimmedNonEmpty(entry.secondaryKeys) : [];
     const activeKeys = [...primaryKeys, ...secondaryKeys];
-
-    // 1. Constant entry bloat
-    if (entry.constant && entry.tokenCount > CONSTANT_ENTRY_WARNING_TOKENS) {
-        const severity: HealthFindingSeverity = entry.tokenCount > CONSTANT_ENTRY_ERROR_TOKENS
-            ? 'error'
-            : 'warning';
+    const add = (
+        rule: HealthRuleId,
+        severity: HealthFindingSeverity,
+        titleKey: string,
+        detailKey: string,
+        detailParams: Record<string, string | number>,
+        hintKey: string,
+        tokens?: number,
+    ) => {
         findings.push({
-            id: `constant_entry_bloat:${book}:${entry.uid}`,
-            rule: 'constant_entry_bloat',
+            id: `${rule}:${book}:${entry.uid}`,
+            rule,
             severity,
             book,
             uid: entry.uid,
             entryTitle: title,
-            titleKey: 'Large constant entry',
-            detailKey: 'Always-active entry consumes {tokens} tokens on every turn.',
-            detailParams: { tokens: entry.tokenCount },
-            hintKey: 'Consider switching to keyword triggers, splitting into smaller entries, or trimming unused details to preserve context budget.',
-            tokens: entry.tokenCount,
+            titleKey,
+            detailKey,
+            detailParams,
+            hintKey,
+            ...(tokens !== undefined ? { tokens } : {}),
         });
+    };
+
+    // 1. Constant entry bloat
+    if (entry.constant && entry.tokenCount > CONSTANT_ENTRY_WARNING_TOKENS) {
+        add(
+            'constant_entry_bloat',
+            entry.tokenCount > CONSTANT_ENTRY_ERROR_TOKENS ? 'error' : 'warning',
+            'Large constant entry',
+            'Always-active entry consumes {tokens} tokens on every turn.',
+            { tokens: entry.tokenCount },
+            'Consider switching to keyword triggers, splitting into smaller entries, or trimming unused details to preserve context budget.',
+            entry.tokenCount,
+        );
     }
 
     // 3. Volatile constant
     if (entry.constant) {
         const match = VOLATILE_CONSTANT_PATTERN.exec(entry.content);
         if (match) {
-            findings.push({
-                id: `volatile_constant:${book}:${entry.uid}`,
-                rule: 'volatile_constant',
-                severity: 'info',
-                book,
-                uid: entry.uid,
-                entryTitle: title,
-                titleKey: 'Dynamic macro or script in constant entry',
-                detailKey: 'Contains volatile EJS or macros ({sample}). TauriTavern isolates it into EphemeralTail to protect KV cache.',
-                detailParams: { sample: clipText(match[0], 32) },
-                hintKey: 'Keep static lore separate from dynamic or scripted blocks so static content stays cache-pinned.',
-                tokens: entry.tokenCount,
-            });
+            add(
+                'volatile_constant',
+                'info',
+                'Dynamic macro or script in constant entry',
+                'Contains volatile EJS or macros ({sample}). TauriTavern isolates it into EphemeralTail to protect KV cache.',
+                { sample: clipText(match[0], 32) },
+                'Keep static lore separate from dynamic or scripted blocks so static content stays cache-pinned.',
+                entry.tokenCount,
+            );
         }
     }
 
     // 4. Empty keys on enabled non-constant, non-vectorized, non-@@activate entry
     if (!entry.constant && !entry.vectorized && !hasActivateDecorator(entry) && primaryKeys.length === 0) {
-        findings.push({
-            id: `empty_keys:${book}:${entry.uid}`,
-            rule: 'empty_keys',
-            severity: 'error',
-            book,
-            uid: entry.uid,
-            entryTitle: title,
-            titleKey: 'No trigger keywords',
-            detailKey: 'Enabled dynamic entry has no keywords and is not constant or vectorized, so it can never activate via keyword matching.',
-            detailParams: {},
-            hintKey: 'Add at least one trigger keyword, enable Constant, or disable the entry.',
-        });
+        add(
+            'empty_keys',
+            'error',
+            'No trigger keywords',
+            'Enabled dynamic entry has no keywords and is not constant or vectorized, so it can never activate via keyword matching.',
+            {},
+            'Add at least one trigger keyword, enable Constant, or disable the entry.',
+        );
     }
 
     // 5. Zero probability gating
     if (entry.useProbability && entry.probability <= 0) {
-        findings.push({
-            id: `zero_probability:${book}:${entry.uid}`,
-            rule: 'zero_probability',
-            severity: 'warning',
-            book,
-            uid: entry.uid,
-            entryTitle: title,
-            titleKey: 'Trigger probability is 0%',
-            detailKey: 'Probability gating is enabled at {probability}%, so this entry will silently never activate.',
-            detailParams: { probability: entry.probability },
-            hintKey: 'Raise the trigger probability above 0% or turn off probability gating.',
-        });
+        add(
+            'zero_probability',
+            'warning',
+            'Trigger probability is 0%',
+            'Probability gating is enabled at {probability}%, so this entry will silently never activate.',
+            { probability: entry.probability },
+            'Raise the trigger probability above 0% or turn off probability gating.',
+        );
     }
 
     // 6. Outlet missing name
     if (entry.position === 7 && !entry.outletName.trim()) {
-        findings.push({
-            id: `outlet_missing_name:${book}:${entry.uid}`,
-            rule: 'outlet_missing_name',
-            severity: 'error',
-            book,
-            uid: entry.uid,
-            entryTitle: title,
-            titleKey: 'Outlet position missing outlet name',
-            detailKey: 'Entry targets an Outlet slot but has an empty outlet name, so its content will not be injected.',
-            detailParams: {},
-            hintKey: 'Specify a matching Outlet name or switch to another insertion position.',
-        });
+        add(
+            'outlet_missing_name',
+            'error',
+            'Outlet position missing outlet name',
+            'Entry targets an Outlet slot but has an empty outlet name, so its content will not be injected.',
+            {},
+            'Specify a matching Outlet name or switch to another insertion position.',
+        );
     }
 
     // 7. Invalid regex key
     const invalidRegexKeys = collectInvalidRegexKeys(activeKeys);
     if (invalidRegexKeys.length > 0) {
-        findings.push({
-            id: `invalid_regex_key:${book}:${entry.uid}`,
-            rule: 'invalid_regex_key',
-            severity: 'error',
-            book,
-            uid: entry.uid,
-            entryTitle: title,
-            titleKey: 'Invalid regex keyword',
-            detailKey: 'Keyword regex failed to compile: {pattern}',
-            detailParams: { pattern: clipText(invalidRegexKeys.join(', '), 80) },
-            hintKey: 'Fix the regular expression syntax or flags so keyword matching can evaluate it.',
-        });
+        add(
+            'invalid_regex_key',
+            'error',
+            'Invalid regex keyword',
+            'Keyword regex failed to compile: {pattern}',
+            { pattern: clipText(invalidRegexKeys.join(', '), 80) },
+            'Fix the regular expression syntax or flags so keyword matching can evaluate it.',
+        );
     }
 
     // 8. Noisy short key / stopword without whole-word or selective secondary guard
@@ -236,53 +247,69 @@ function inspectEntry(
     if (!entry.constant && entry.matchWholeWords !== true && !hasSecondaryGuard) {
         const noisyKeys = collectNoisyShortKeys(primaryKeys);
         if (noisyKeys.length > 0) {
-            findings.push({
-                id: `noisy_short_key:${book}:${entry.uid}`,
-                rule: 'noisy_short_key',
-                severity: 'warning',
-                book,
-                uid: entry.uid,
-                entryTitle: title,
-                titleKey: 'Overly broad short keyword',
-                detailKey: 'Keyword {keys} matches too broadly without whole-word matching or secondary key filtering.',
-                detailParams: { keys: clipText(noisyKeys.map(key => `"${key}"`).join(', '), 64) },
-                hintKey: 'Use a more specific keyword, enable Match Whole Words, or pair with Selective secondary keywords.',
-            });
+            add(
+                'noisy_short_key',
+                'warning',
+                'Overly broad short keyword',
+                'Keyword {keys} matches too broadly without whole-word matching or secondary key filtering.',
+                { keys: clipText(noisyKeys.map(key => `"${key}"`).join(', '), 64) },
+                'Use a more specific keyword, enable Match Whole Words, or pair with Selective secondary keywords.',
+            );
         }
     }
 
     // 10. Heavy entry ignoring budget
     if (entry.ignoreBudget && entry.tokenCount > IGNORE_BUDGET_HEAVY_TOKENS) {
-        findings.push({
-            id: `ignore_budget_heavy:${book}:${entry.uid}`,
-            rule: 'ignore_budget_heavy',
-            severity: 'warning',
-            book,
-            uid: entry.uid,
-            entryTitle: title,
-            titleKey: 'Heavy entry ignores token budget',
-            detailKey: 'Entry bypasses World Info token budget while consuming {tokens} tokens.',
-            detailParams: { tokens: entry.tokenCount },
-            hintKey: 'Disable Ignore Budget or trim the entry so it cannot crowd out chat history.',
-            tokens: entry.tokenCount,
-        });
+        add(
+            'ignore_budget_heavy',
+            'warning',
+            'Heavy entry ignores token budget',
+            'Entry bypasses World Info token budget while consuming {tokens} tokens.',
+            { tokens: entry.tokenCount },
+            'Disable Ignore Budget or trim the entry so it cannot crowd out chat history.',
+            entry.tokenCount,
+        );
     }
 
     // 11. Stale L1 summary card
     if (isEntryL1Stale(entry)) {
-        findings.push({
-            id: `l1_stale:${book}:${entry.uid}`,
-            rule: 'l1_stale',
-            severity: 'info',
-            book,
-            uid: entry.uid,
-            entryTitle: title,
-            titleKey: 'L1 summary card is stale',
-            detailKey: 'Original content changed after the L1 summary card was generated ({tokens} tokens).',
-            detailParams: { tokens: entry.tokenCount },
-            hintKey: 'Inspect the entry to review and save an updated L1 summary for Agent mode.',
-            tokens: entry.tokenCount,
-        });
+        add(
+            'l1_stale',
+            'info',
+            'L1 summary card is stale',
+            'Original content changed after the L1 summary card was generated ({tokens} tokens).',
+            { tokens: entry.tokenCount },
+            'Inspect the entry to review and save an updated L1 summary for Agent mode.',
+            entry.tokenCount,
+        );
+    }
+
+    // 12. Compiler: large constant entry candidate for dynamic catalog
+    if (entry.constant && entry.tokenCount > CONSTANT_CATALOG_INFO_TOKENS) {
+        add(
+            'compiler_large_blue_catalog',
+            'info',
+            'Large constant entry is a compiler catalog candidate',
+            'Always-active entry ({tokens} tokens) exceeds 450 tokens. When World Compiler Agent mode is active, large non-mandatory constant lore (excluding contract or skill blocks) may move into the on-demand catalog instead of staying pinned.',
+            { tokens: entry.tokenCount },
+            'In Legacy mode it may keep occupying fixed prompt budget; in Compiler mode injection depends on entry role and turn relevance. Keep core rules under 450 tokens if you want them pinned unconditionally.',
+            entry.tokenCount,
+        );
+    }
+
+    // 13. Compiler: single-CJK-character key quarantined without positive secondary guard
+    if (!entry.constant && !(hasSecondaryGuard && (entry.selectiveLogic === 'AndAny' || entry.selectiveLogic === 'AndAll'))) {
+        const cjkKeys = collectAmbiguousSingleCjkKeys(primaryKeys);
+        if (cjkKeys.length > 0) {
+            add(
+                'compiler_ambiguous_short_key',
+                'info',
+                'Single-character CJK trigger quarantined by compiler',
+                'Single-character CJK keyword {keys} is quarantined in World Compiler mode and requires semantic corroboration or Agent disambiguation to activate.',
+                { keys: clipText(cjkKeys.map(key => `"${key}"`).join(', '), 64) },
+                'Use a multi-character phrase or pair with Selective AND secondary keywords (AndAny / AndAll) for deterministic triggering.',
+            );
+        }
     }
 }
 
@@ -370,26 +397,17 @@ function computeHealthScore(errorCount: number, warningCount: number, infoCount:
 
 function compareFindings(a: HealthFinding, b: HealthFinding): number {
     const severityDelta = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
-    if (severityDelta !== 0) {
-        return severityDelta;
-    }
+    if (severityDelta !== 0) return severityDelta;
     const bookDelta = a.book.localeCompare(b.book);
-    if (bookDelta !== 0) {
-        return bookDelta;
-    }
-    const uidA = a.uid ?? -1;
-    const uidB = b.uid ?? -1;
-    if (uidA !== uidB) {
-        return uidA - uidB;
-    }
-    return a.rule.localeCompare(b.rule);
+    if (bookDelta !== 0) return bookDelta;
+    const uidDelta = (a.uid ?? -1) - (b.uid ?? -1);
+    return uidDelta !== 0 ? uidDelta : a.rule.localeCompare(b.rule);
 }
 
 /** Runs deterministic offline diagnostics across one or more lorebooks. */
 export function runWorldInfoHealthCheck(books: readonly HealthCheckBookInput[]): HealthCheckReport {
     const findings: HealthFinding[] = [];
     const enabledRefs: BookEntryRef[] = [];
-
     let totalEntries = 0;
     let enabledEntries = 0;
     let constantEntries = 0;
@@ -402,9 +420,7 @@ export function runWorldInfoHealthCheck(books: readonly HealthCheckBookInput[]):
             totalEntries += 1;
             const tokens = Math.max(0, Number.isFinite(entry.tokenCount) ? entry.tokenCount : 0);
             totalTokens += tokens;
-            if (entry.disabled) {
-                continue;
-            }
+            if (entry.disabled) continue;
             enabledEntries += 1;
             enabledRefs.push({ book, entry });
             if (entry.constant) {
@@ -453,22 +469,16 @@ export function runWorldInfoHealthCheck(books: readonly HealthCheckBookInput[]):
         });
     }
 
-    // 9. Duplicate content or primary keys
     inspectDuplicates(enabledRefs, findings);
-
     findings.sort(compareFindings);
 
     let errorCount = 0;
     let warningCount = 0;
     let infoCount = 0;
     for (const finding of findings) {
-        if (finding.severity === 'error') {
-            errorCount += 1;
-        } else if (finding.severity === 'warning') {
-            warningCount += 1;
-        } else {
-            infoCount += 1;
-        }
+        if (finding.severity === 'error') errorCount += 1;
+        else if (finding.severity === 'warning') warningCount += 1;
+        else infoCount += 1;
     }
 
     return {

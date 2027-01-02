@@ -13,6 +13,7 @@ use tt_domain::ios_policy::{
 use tt_domain::models::chat_completion_source::ChatCompletionSource;
 use tt_domain::models::endpoint_url::HostLabel;
 use tt_domain::models::secret::SecretKeys;
+use tt_domain::models::settings::WorldCompilerApi;
 use tt_domain::models::siliconflow::SiliconFlowEndpoint;
 use tt_domain::models::vertex_ai::VertexAiSettings;
 use tt_domain::models::workers_ai::WorkersAiAccount;
@@ -304,24 +305,66 @@ impl EmbeddingService {
             _ => {
                 self.ensure_remote_source_allowed(context.source)?;
                 let protocol = self.remote_protocol(context, request).await?;
-                let mut embeddings = Vec::with_capacity(texts.len());
-                for batch in texts.chunks(EMBEDDING_BATCH_SIZE) {
-                    embeddings.extend(
-                        self.remote_embedding_repository
-                            .embed(RemoteEmbeddingRequest {
-                                protocol: protocol.clone(),
-                                texts: batch.to_vec(),
-                                is_query,
-                            })
-                            .await?
-                            .embeddings,
-                    );
-                }
-                embeddings
+                self.embed_batches(protocol, &texts, is_query).await?
             }
         };
 
         normalize_embeddings(embeddings, expected_count)
+    }
+
+    async fn embed_batches(
+        &self,
+        protocol: RemoteEmbeddingProtocol,
+        texts: &[String],
+        is_query: bool,
+    ) -> Result<Vec<Vec<f32>>, ApplicationError> {
+        let mut embeddings = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(EMBEDDING_BATCH_SIZE) {
+            let result = self
+                .remote_embedding_repository
+                .embed(RemoteEmbeddingRequest {
+                    protocol: protocol.clone(),
+                    texts: batch.to_vec(),
+                    is_query,
+                })
+                .await?;
+            embeddings.extend(result.embeddings);
+        }
+        Ok(embeddings)
+    }
+
+    pub(crate) async fn embed_for_compiler(
+        &self,
+        api: Option<&WorldCompilerApi>,
+        local: LocalEmbeddingModel,
+        texts: Vec<String>,
+        is_query: bool,
+    ) -> Result<Vec<Vec<f32>>, ApplicationError> {
+        let Some((api, model)) = api.and_then(|a| a.embedding_model.as_ref().map(|m| (a, m)))
+        else {
+            return self.embed_local(local, texts, is_query).await;
+        };
+        self.ensure_allowed(Some(ChatCompletionSource::Custom), "world compiler")?;
+        let key = crate::services::selected_secret::read_selected_secret(
+            self.secret_repository.as_ref(),
+            &api.secret_slot(),
+            Some(&api.secret_id),
+        )
+        .await?
+        .ok_or_else(|| {
+            ApplicationError::ValidationError("World compiler API key missing".into())
+        })?;
+        let protocol = RemoteEmbeddingProtocol::OpenAi {
+            provider: "World Compiler".into(),
+            user_configured_endpoint: true,
+            base_url: api.base_url.clone(),
+            api_key: key,
+            model: model.clone(),
+            omit_model: false,
+            headers: HashMap::new(),
+        };
+        let embeddings = self.embed_batches(protocol, &texts, is_query).await?;
+        normalize_embeddings(embeddings, texts.len())
     }
 
     pub async fn list_remote_models(
@@ -400,6 +443,7 @@ impl EmbeddingService {
                 &context.model,
             ),
             VectorSource::OpenRouter => RemoteEmbeddingProtocol::OpenAi {
+                user_configured_endpoint: false,
                 provider: "OpenRouter".to_string(),
                 base_url: "https://openrouter.ai/api/v1".to_string(),
                 api_key: self
@@ -410,6 +454,7 @@ impl EmbeddingService {
                 headers: openrouter::attribution_headers(),
             },
             VectorSource::Chutes => RemoteEmbeddingProtocol::OpenAi {
+                user_configured_endpoint: false,
                 provider: "Chutes".to_string(),
                 base_url: format!(
                     "https://{}.chutes.ai/v1",
@@ -505,12 +550,20 @@ impl EmbeddingService {
         &self,
         source: VectorSource,
     ) -> Result<(), ApplicationError> {
+        self.ensure_allowed(source.policy_source(), source.key())
+    }
+
+    fn ensure_allowed(
+        &self,
+        policy: Option<ChatCompletionSource>,
+        name: &str,
+    ) -> Result<(), ApplicationError> {
         if self.ios_policy.scope != IosPolicyScope::Ios {
             return Ok(());
         }
 
         let llm = &self.ios_policy.capabilities.llm;
-        let allowed = match source.policy_source() {
+        let allowed = match policy {
             Some(chat_source) => llm.allows_chat_completion_source(chat_source),
             None => matches!(
                 llm.chat_completion_sources.allowlist,
@@ -522,8 +575,7 @@ impl EmbeddingService {
         }
 
         Err(ApplicationError::PermissionDenied(format!(
-            "iOS policy disabled vector source: {}",
-            source.key()
+            "iOS policy disabled vector source: {name}"
         )))
     }
 
@@ -603,6 +655,7 @@ fn openai_protocol(
 ) -> RemoteEmbeddingProtocol {
     RemoteEmbeddingProtocol::OpenAi {
         provider: provider.to_string(),
+        user_configured_endpoint: false,
         base_url: base_url.to_string(),
         api_key,
         model: model.to_string(),

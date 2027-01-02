@@ -1705,6 +1705,18 @@ export const novelai_settings = Object.freeze([]);
 export const novelai_setting_names = Object.freeze({});
 export const nai_settings = Object.freeze({});
 let abortController = new AbortController();
+let activeForegroundGenerationToken = 0;
+const liveForegroundGenerationTokens = new Set();
+
+/**
+ * Returns whether a foreground generation token has been superseded by a newer foreground turn.
+ * Non-foreground calls (`quiet` / `dryRun`) use `null` and never claim or supersede foreground turns.
+ * @param {number | null} foregroundTurnToken
+ * @returns {boolean}
+ */
+function isForegroundTurnSuperseded(foregroundTurnToken) {
+    return foregroundTurnToken !== null && activeForegroundGenerationToken !== foregroundTurnToken;
+}
 
 //css
 var css_send_form_display = $('<div id=send_form></div>').css('display');
@@ -3439,6 +3451,139 @@ export function canSubmitAgentGuidance(text) {
         && Boolean(text.trim());
 }
 
+const CONTEXT_COMPILE_STATUS_KEY = 'Preparing context & world info…';
+const CONTEXT_COMPILE_INDICATOR_DELAY_MS = 380;
+let activeContextCompileIndicators = 0;
+
+/**
+ * Returns whether a `compile_chat_context` call belongs to a live user-visible
+ * generation that should surface the delayed preparation indicator.
+ * @param {{ dryRun?: boolean, type?: string, quietToolRequest?: unknown }} options
+ * @returns {boolean}
+ */
+function shouldShowContextCompileIndicator({ dryRun = false, type = 'normal', quietToolRequest = null } = {}) {
+    return !dryRun && type !== 'quiet' && !quietToolRequest;
+}
+
+/**
+ * Resolves the i18n key for `#chat_generation_status`.
+ * @param {{ isGenerating: boolean, isPreparingContext?: boolean }} state
+ * @returns {string}
+ */
+function getChatGenerationStatusKey({ isGenerating, isPreparingContext = false }) {
+    if (!isGenerating) {
+        return 'Ready';
+    }
+    return isPreparingContext ? CONTEXT_COMPILE_STATUS_KEY : 'Generating…';
+}
+
+/**
+ * Arms a debounced, non-blocking preparation indicator during live `compile_chat_context`.
+ * Fast compiles clear the timer before any UI update occurs; slow compiles surface a
+ * static non-blocking action-loader toast plus `#chat_generation_status` and always clean
+ * up on settle, error, abort, or chat switch.
+ * @param {object} [options]
+ * @param {boolean} [options.dryRun=false]
+ * @param {string} [options.type='normal']
+ * @param {unknown} [options.quietToolRequest=null]
+ * @param {Array<AbortSignal|null|undefined>} [options.abortSignals=[]]
+ * @param {() => boolean} [options.canShow]
+ * @param {number} [options.delayMs=CONTEXT_COMPILE_INDICATOR_DELAY_MS]
+ * @returns {{ dispose: () => void }}
+ */
+function startContextCompileIndicator({
+    dryRun = false,
+    type = 'normal',
+    quietToolRequest = null,
+    abortSignals = [],
+    canShow = () => document.body.dataset.generating === 'true',
+    delayMs = CONTEXT_COMPILE_INDICATOR_DELAY_MS,
+} = {}) {
+    if (!shouldShowContextCompileIndicator({ dryRun, type, quietToolRequest })) {
+        return { dispose() {} };
+    }
+
+    const uniqueSignals = Array.from(new Set(abortSignals.filter(Boolean)));
+    if (uniqueSignals.some(sig => sig.aborted)) {
+        return { dispose() {} };
+    }
+
+    let disposed = false;
+    let shown = false;
+    let timerId = null;
+    /** @type {import('./scripts/action-loader.js').ActionLoaderHandle|null} */
+    let loaderHandle = null;
+
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+
+        if (timerId !== null) {
+            clearTimeout(timerId);
+            timerId = null;
+        }
+
+        for (const sig of uniqueSignals) {
+            sig.removeEventListener('abort', dispose);
+        }
+        eventSource?.removeListener?.(event_types.GENERATION_STOPPED, dispose);
+        eventSource?.removeListener?.(event_types.CHAT_CHANGED, dispose);
+
+        if (shown) {
+            shown = false;
+            activeContextCompileIndicators = Math.max(0, activeContextCompileIndicators - 1);
+            if (loaderHandle) {
+                const handleToHide = loaderHandle;
+                loaderHandle = null;
+                void Promise.resolve(handleToHide.hide?.()).catch((error) => {
+                    console.warn('[ContextCompileIndicator] Failed to hide compile indicator:', error);
+                });
+            }
+            syncChatInputState();
+        }
+    };
+
+    for (const sig of uniqueSignals) {
+        sig.addEventListener('abort', dispose, { once: true });
+    }
+    eventSource?.on?.(event_types.GENERATION_STOPPED, dispose);
+    eventSource?.on?.(event_types.CHAT_CHANGED, dispose);
+
+    timerId = setTimeout(() => {
+        timerId = null;
+        if (disposed || uniqueSignals.some(sig => sig.aborted) || !canShow()) {
+            dispose();
+            return;
+        }
+
+        shown = true;
+        activeContextCompileIndicators += 1;
+        syncChatInputState();
+
+        try {
+            const handle = loader.show({
+                slug: 'context-compile',
+                blocking: false,
+                toastMode: loader.ToastMode.STATIC,
+                message: translate(CONTEXT_COMPILE_STATUS_KEY),
+            });
+            if (disposed) {
+                void Promise.resolve(handle?.hide?.()).catch((error) => {
+                    console.warn('[ContextCompileIndicator] Failed to hide compile indicator:', error);
+                });
+            } else {
+                loaderHandle = handle;
+            }
+        } catch (error) {
+            console.warn('[ContextCompileIndicator] Failed to show compile indicator:', error);
+        }
+    }, delayMs);
+
+    return { dispose };
+}
+
 function syncChatInputState() {
     const guidanceReady = canSubmitAgentGuidance(getAgentGuidanceComposerText());
     if (guidanceReady) {
@@ -3453,8 +3598,11 @@ function syncChatInputState() {
         'data-i18n': `[aria-label]${label};[title]${label}`,
     });
     const status = document.getElementById('chat_generation_status');
-    const statusKey = document.body.dataset.generating === 'true' ? 'Generating…' : 'Ready';
-    if (status.dataset.i18n !== statusKey) {
+    const statusKey = getChatGenerationStatusKey({
+        isGenerating: document.body.dataset.generating === 'true',
+        isPreparingContext: activeContextCompileIndicators > 0,
+    });
+    if (status && status.dataset.i18n !== statusKey) {
         status.dataset.i18n = statusKey;
         status.textContent = translate(statusKey);
     }
@@ -3855,23 +4003,40 @@ export async function Generate(type, options = {}, dryRun = false) {
     const generationSessionGuard = inheritedSessionGuard
         ? { ...inheritedSessionGuard, targetMessage: pinnedTargetMessage }
         : captureChatSessionGuard(pinnedTargetMessage);
-    await enterGeneration(dryRun);
+    const foregroundTurnToken = (!dryRun && type !== 'quiet')
+        ? ++activeForegroundGenerationToken
+        : null;
+    if (foregroundTurnToken !== null) {
+        liveForegroundGenerationTokens.add(foregroundTurnToken);
+    }
     try {
-        if (!dryRun && (!isSameActiveChatSession(generationSessionGuard)
-            || (pinnedTargetMessage && chat.indexOf(pinnedTargetMessage) !== chat.length - 1))) {
-            unblockGeneration(type);
-            return Promise.resolve();
+        await enterGeneration(dryRun);
+        try {
+            if (!dryRun && (!isSameActiveChatSession(generationSessionGuard)
+                || (pinnedTargetMessage && chat.indexOf(pinnedTargetMessage) !== chat.length - 1))) {
+                if (!isForegroundTurnSuperseded(foregroundTurnToken)) {
+                    unblockGeneration(type);
+                }
+                return Promise.resolve();
+            }
+            return await GenerateInternal(type, options, dryRun, generationSessionGuard, foregroundTurnToken);
+        } catch (error) {
+            cleanupGenerationAfterUnhandledError(type, dryRun, foregroundTurnToken);
+            throw error;
+        } finally {
+            await exitGeneration();
         }
-        return await GenerateInternal(type, options, dryRun, generationSessionGuard);
-    } catch (error) {
-        cleanupGenerationAfterUnhandledError(type, dryRun);
-        throw error;
     } finally {
-        await exitGeneration();
+        if (foregroundTurnToken !== null) {
+            liveForegroundGenerationTokens.delete(foregroundTurnToken);
+        }
     }
 }
 
-function cleanupGenerationAfterUnhandledError(type, dryRun) {
+function cleanupGenerationAfterUnhandledError(type, dryRun, foregroundTurnToken = null) {
+    if (isForegroundTurnSuperseded(foregroundTurnToken)) {
+        return;
+    }
     if (!shouldUnblockGenerationAfterUnhandledError({
         dryRun,
         isSendPress: is_send_press,
@@ -3907,7 +4072,7 @@ async function prepareLegacyMcpGenerationContext(dryRun) {
     }
 }
 
-async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, agentMode = false, agentProfileId = null, quietToolRequest = null, [LEGACY_MCP_GENERATION_CONTEXT]: inheritedLegacyMcpContext = null } = {}, dryRun = false, outerSessionGuard = null) {
+async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, agentMode = false, agentProfileId = null, quietToolRequest = null, [LEGACY_MCP_GENERATION_CONTEXT]: inheritedLegacyMcpContext = null } = {}, dryRun = false, outerSessionGuard = null, foregroundTurnToken = null) {
     console.log('Generate entered');
     // Reuse session identity captured before `enterGeneration()`, or capture before any await here.
     const generationSessionGuard = outerSessionGuard ?? captureChatSessionGuard();
@@ -4394,28 +4559,25 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     const forcedWorldInfoRefs = forcedWorldInfoSnapshot ? forcedWorldInfoSnapshot.refs : [];
     const normalizedPromptBias = promptBias && promptBias.trim().length ? promptBias : null;
 
+    let committedCompileStateSynced = false;
+    const isSupersededForegroundTurn = () => isForegroundTurnSuperseded(foregroundTurnToken);
+    const isAbortedForegroundTurn = () => type !== 'quiet' && generationAbortSignal.aborted;
+    const shouldStopForegroundTurn = () => isAbortedForegroundTurn() || isSupersededForegroundTurn();
+    const unblockIfCurrentTurn = () => {
+        if (!isSupersededForegroundTurn()) {
+            unblockGeneration(type);
+        }
+    };
+
     /**
-     * Reconciles transactional variable writes, WorldInfo events, and turn state after native Rust compilation.
+     * Reconciles committed Rust compile state, WorldInfo events, and turn state after native compilation.
      * @param {Record<string, any>} compiled
-     * @returns {Promise<boolean>} False when the active chat session changed mid-flight.
+     * @returns {Promise<boolean>} False when the active chat session changed or foreground generation was aborted/superseded mid-flight.
      */
     async function reconcileCompiledContext(compiled) {
-        if (!dryRun && !skipWIAN && forcedWorldInfoSnapshot) {
-            acknowledgeForcedWorldInfoRefs(forcedWorldInfoSnapshot);
-        }
-        if (!dryRun && (compiled?.settingsRevisionTransition || compiled?.nextGlobalVariables != null)) {
-            reconcileNativeGlobalVariablesWrite({
-                preIpcGlobalEpoch: preCompileGlobalEpoch,
-                preIpcGlobalVars: preCompileGlobalVarsSnapshot,
-                nextGlobalVariables: compiled.nextGlobalVariables,
-                settingsRevisionTransition: compiled.settingsRevisionTransition,
-            });
-        }
-        if (!dryRun && chatRef && compiled?.chatRevision != null) {
-            advanceActiveChatRevision(chatRef, compiled.chatRevision);
-        }
-        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
-            unblockGeneration(type);
+        const sameSession = syncCommittedCompiledContextState(compiled);
+        if (!dryRun && (!sameSession || shouldStopForegroundTurn())) {
+            unblockIfCurrentTurn();
             return false;
         }
         const entries = compiled.worldInfoActivation || [];
@@ -4424,15 +4586,15 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             trigger: type || 'normal', isDryRun: dryRun, isFinal: true,
             activated: { entries, text: worldInfoString },
         });
-        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
-            unblockGeneration(type);
+        if (!dryRun && (!isSameActiveChatSession(generationSessionGuard) || shouldStopForegroundTurn())) {
+            unblockIfCurrentTurn();
             return false;
         }
         if (!dryRun && entries.length) {
             await eventSource.emit(event_types.WORLD_INFO_ACTIVATED, entries);
         }
-        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
-            unblockGeneration(type);
+        if (!dryRun && (!isSameActiveChatSession(generationSessionGuard) || shouldStopForegroundTurn())) {
+            unblockIfCurrentTurn();
             return false;
         }
         if (!dryRun && chatRef) {
@@ -4449,10 +4611,47 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 consumed: false,
             };
         }
+        return true;
+    }
+
+    /**
+     * Projects state already committed by non-preview `compile_chat_context` in Rust
+     * (forced WorldInfo ack, global variables/settings revision, and session-guarded
+     * chat revision/variables/state-id/timed-WI projections). Safe to run even when
+     * foreground generation was aborted mid-compile without clobbering a switched chat
+     * or newer local state.
+     * @param {Record<string, any>} compiled
+     * @returns {boolean} True when the captured chat session is still active.
+     */
+    function syncCommittedCompiledContextState(compiled) {
+        const sameSession = isSameActiveChatSession(generationSessionGuard);
+        if (dryRun || committedCompileStateSynced) {
+            return sameSession;
+        }
+        committedCompileStateSynced = true;
+        if (!dryRun && !skipWIAN && forcedWorldInfoSnapshot) {
+            acknowledgeForcedWorldInfoRefs(forcedWorldInfoSnapshot);
+        }
+        if (!dryRun && (compiled?.settingsRevisionTransition || compiled?.nextGlobalVariables != null)) {
+            reconcileNativeGlobalVariablesWrite({
+                preIpcGlobalEpoch: preCompileGlobalEpoch,
+                preIpcGlobalVars: preCompileGlobalVarsSnapshot,
+                nextGlobalVariables: compiled.nextGlobalVariables,
+                settingsRevisionTransition: compiled.settingsRevisionTransition,
+            });
+        }
+        if (!sameSession) {
+            return false;
+        }
+        if (chatRef && compiled?.chatRevision != null) {
+            advanceActiveChatRevision(chatRef, compiled.chatRevision);
+        }
         const compileVarsStillFresh = chatStateMutationEpoch === preCompileMutationEpoch
             && (preCompileVariablesJson === null || safeSnapshotVariablesJson() === preCompileVariablesJson);
-        if (!dryRun && compiled.stateChanged && compileVarsStillFresh) {
-            chat_metadata.variables = structuredClone(compiled.nextVariables);
+        if (compiled?.stateChanged && compileVarsStillFresh && !isSupersededForegroundTurn()) {
+            if (compiled.nextVariables !== undefined) {
+                chat_metadata.variables = structuredClone(compiled.nextVariables);
+            }
             setProjectedChatStateId(chat_metadata, compiled.effectiveStateId);
             projectTimedWorldInfoToMetadata(chat_metadata, compiled.nextSceneWorkingSet?.timedWorldInfo);
             bumpChatStateMutationEpoch();
@@ -4492,53 +4691,76 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         return Math.trunc(num);
     };
 
-    const compiled = await invoke('compile_chat_context', {
-        dto: {
-            chatRef,
-            stableChatId,
-            generationType: type || 'normal',
-            userName: name1,
-            presetName: frozenPresetName,
-            maxContext: toOptionalInteger(getMaxContextTokens(), 1),
-            maxResponseTokens: toOptionalInteger(getMaxResponseTokens(), 1),
-            personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
-            extraWorldBooks: authoritativeGlobalWorldBooks,
-            extensionPrompts,
-            includeWorldInfo: !skipWIAN,
-            upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
-            readOnlyPreview: dryRun,
-            evaluateEjs: !isPromptTemplateDelegatedToThirdParty(),
-            characterId: activeCharacterId,
-            activeCharacterName,
-            groupMemberNames,
-            groupGenerationMode: activeGroupGenerationMode,
-            groupJoinPrefix: activeGroupObj?.generation_mode_join_prefix ?? null,
-            groupJoinSuffix: activeGroupObj?.generation_mode_join_suffix ?? null,
-            groupMemberCharacterIds,
-            groupNudgePrompt: selected_group && oai_settings?.group_nudge_prompt ? substituteParams(oai_settings.group_nudge_prompt) : null,
-            continueMode: type === 'continue',
-            continuePrefill: Boolean(oai_settings?.continue_prefill),
-            quietPrompt: type === 'quiet' ? (quiet_prompt || null) : null,
-            quietImage: normalizedQuietImage,
-            impersonatePrompt: type === 'impersonate' && oai_settings?.impersonation_prompt ? substituteParams(oai_settings.impersonation_prompt) : null,
-            inlineMessages,
-            inlineHeaderMeta,
-            toolTokenOverhead,
-            stripOldToolCalls: Boolean(stripOldToolCalls),
-            literalTailPrompt: quietToolRequest?.prompt ?? null,
-            promptBias: normalizedPromptBias,
-            promptBiasIsUser: Boolean(isUserPromptBias),
-            forcedWorldInfoRefs,
-            chatMetadataOverrides,
-            namesBehavior: typeof oai_settings?.names_behavior === 'number' ? oai_settings.names_behavior : null,
-            acceptsImages: isImageInliningSupported(oai_settings),
-            reasoningPrefix: power_user.reasoning?.prefix ?? null,
-            reasoningSuffix: power_user.reasoning?.suffix ?? null,
-            reasoningSeparator: power_user.reasoning?.separator ?? null,
-            reasoningAddToPrompts: typeof power_user.reasoning?.add_to_prompts === 'boolean' ? power_user.reasoning.add_to_prompts : null,
-            reasoningMaxAdditions: toOptionalInteger(power_user.reasoning?.max_additions, 0),
-        },
+    const compileIndicator = startContextCompileIndicator({
+        dryRun,
+        type,
+        quietToolRequest,
+        abortSignals: [turnAbortController?.signal, signal],
+        canShow: () => !generationAbortSignal.aborted
+            && !isSupersededForegroundTurn()
+            && isSameActiveChatSession(generationSessionGuard)
+            && document.body.dataset.generating === 'true',
     });
+    let compiled;
+    try {
+        compiled = await invoke('compile_chat_context', {
+            dto: {
+                chatRef,
+                stableChatId,
+                generationType: type || 'normal',
+                userName: name1,
+                presetName: frozenPresetName,
+                maxContext: toOptionalInteger(getMaxContextTokens(), 1),
+                maxResponseTokens: toOptionalInteger(getMaxResponseTokens(), 1),
+                personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
+                extraWorldBooks: authoritativeGlobalWorldBooks,
+                extensionPrompts,
+                includeWorldInfo: !skipWIAN,
+                upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
+                readOnlyPreview: dryRun,
+                evaluateEjs: !isPromptTemplateDelegatedToThirdParty(),
+                characterId: activeCharacterId,
+                activeCharacterName,
+                groupMemberNames,
+                groupGenerationMode: activeGroupGenerationMode,
+                groupJoinPrefix: activeGroupObj?.generation_mode_join_prefix ?? null,
+                groupJoinSuffix: activeGroupObj?.generation_mode_join_suffix ?? null,
+                groupMemberCharacterIds,
+                groupNudgePrompt: selected_group && oai_settings?.group_nudge_prompt ? substituteParams(oai_settings.group_nudge_prompt) : null,
+                continueMode: type === 'continue',
+                continuePrefill: Boolean(oai_settings?.continue_prefill),
+                quietPrompt: type === 'quiet' ? (quiet_prompt || null) : null,
+                quietImage: normalizedQuietImage,
+                impersonatePrompt: type === 'impersonate' && oai_settings?.impersonation_prompt ? substituteParams(oai_settings.impersonation_prompt) : null,
+                inlineMessages,
+                inlineHeaderMeta,
+                toolTokenOverhead,
+                stripOldToolCalls: Boolean(stripOldToolCalls),
+                literalTailPrompt: quietToolRequest?.prompt ?? null,
+                promptBias: normalizedPromptBias,
+                promptBiasIsUser: Boolean(isUserPromptBias),
+                forcedWorldInfoRefs,
+                chatMetadataOverrides,
+                namesBehavior: typeof oai_settings?.names_behavior === 'number' ? oai_settings.names_behavior : null,
+                acceptsImages: isImageInliningSupported(oai_settings),
+                reasoningPrefix: power_user.reasoning?.prefix ?? null,
+                reasoningSuffix: power_user.reasoning?.suffix ?? null,
+                reasoningSeparator: power_user.reasoning?.separator ?? null,
+                reasoningAddToPrompts: typeof power_user.reasoning?.add_to_prompts === 'boolean' ? power_user.reasoning.add_to_prompts : null,
+                reasoningMaxAdditions: toOptionalInteger(power_user.reasoning?.max_additions, 0),
+            },
+        });
+    } finally {
+        compileIndicator.dispose();
+    }
+
+    const sameSessionAfterCompile = !dryRun
+        ? syncCommittedCompiledContextState(compiled)
+        : true;
+    if (!dryRun && (!sameSessionAfterCompile || shouldStopForegroundTurn())) {
+        unblockIfCurrentTurn();
+        return;
+    }
 
     if (Array.isArray(compiled?.presetToolDefinitions) && compiled.presetToolDefinitions.length > 0) {
         const compiledJson = JSON.stringify(compiled.presetToolDefinitions);
@@ -5361,8 +5583,8 @@ function flushWIInjections() {
  * @param {string} [type] Generation type (optional)
  */
 function unblockGeneration(type) {
-    // Don't unblock if a parallel stream is still running
-    if (type === 'quiet' && streamingProcessor && !streamingProcessor.isFinished) {
+    // Don't unblock if a parallel foreground generation or stream is still running
+    if (type === 'quiet' && (liveForegroundGenerationTokens.size > 0 || (streamingProcessor && !streamingProcessor.isFinished))) {
         return;
     }
 

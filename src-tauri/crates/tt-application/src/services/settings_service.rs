@@ -12,18 +12,27 @@ use crate::dto::settings_dto::{
     CommitSettingsSectionsRequestDto, CommitSettingsSectionsResultDto, SettingsJsonDto,
     SettingsSnapshotDto, SillyTavernSettingsResponseDto, TauriTavernSettingsDto,
     UpdateAgentSettingsDto, UpdateAppUpdateSettingsDto, UpdateChatBackupSettingsDto,
-    UpdateTauriTavernSettingsDto, UserSettingsRevisionDto, UserSettingsSaveResultDto,
+    UpdateTauriTavernSettingsDto, UpdateWorldCompilerSettingsDto, UserSettingsRevisionDto,
+    UserSettingsSaveResultDto,
 };
 use crate::errors::ApplicationError;
+use crate::services::context_compiler_service::{
+    WorldInfoCompilerMode, load_world_info_settings_from_doc,
+};
 use crate::services::generation_runtime::GenerationRuntime;
 use tt_contracts::byte_commit::CommitBegin;
 use tt_domain::models::settings::{
     AgentRunRetentionSettings, AgentSettings, AppUpdateSettings, ChatBackupSettings,
-    DevLoggingSettings, RequestProxySettings,
+    DevLoggingSettings, MAX_WORLD_COMPILER_AGENT_MAX_STEPS, MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS,
+    MAX_WORLD_COMPILER_VECTOR_MIN_SCORE, MAX_WORLD_COMPILER_VECTOR_TOP_K,
+    MIN_WORLD_COMPILER_AGENT_MAX_STEPS, MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS,
+    MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS, MIN_WORLD_COMPILER_VECTOR_MIN_SCORE,
+    MIN_WORLD_COMPILER_VECTOR_TOP_K, RequestProxySettings, WorldCompilerSettings,
 };
 use tt_ports::repositories::settings_repository::{
     SettingsAggregateSignature, SettingsRepository, StoredUserSettings,
 };
+use tt_ports::repositories::vector_repository::LocalEmbeddingModel;
 pub use tt_ports::settings::{ChatBackupRuntime, ChatBackupStorageStats, HttpClientPoolRuntime};
 
 const DEFAULT_SETTINGS_AGGREGATE_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -154,14 +163,70 @@ impl SettingsService {
         });
     }
 
+    async fn resolve_legacy_world_compiler_mode(
+        &self,
+        world_compiler: &WorldCompilerSettings,
+    ) -> Option<&'static str> {
+        if world_compiler
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|mode| !mode.is_empty())
+        {
+            return None;
+        }
+
+        self.settings_repository
+            .load_shared_user_settings()
+            .await
+            .ok()
+            .and_then(|stored| load_world_info_settings_from_doc(&stored.settings).compiler_mode)
+            .map(|mode| match mode {
+                WorldInfoCompilerMode::Legacy => "legacy",
+                WorldInfoCompilerMode::CompilerLocal => "compiler_local",
+                WorldInfoCompilerMode::CompilerLlm => "compiler_llm",
+            })
+    }
+
+    pub fn settings_repository(&self) -> &Arc<dyn SettingsRepository> {
+        &self.settings_repository
+    }
+
+    pub async fn load_effective_world_compiler_settings(
+        &self,
+    ) -> Result<WorldCompilerSettings, ApplicationError> {
+        let mut settings = self.settings_repository.load_tauritavern_settings().await?;
+        if settings
+            .world_compiler
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && let Some(legacy_mode) = self
+                .resolve_legacy_world_compiler_mode(&settings.world_compiler)
+                .await
+        {
+            settings.world_compiler.mode = Some(legacy_mode.to_string());
+        }
+        Ok(settings.world_compiler)
+    }
+
     pub async fn get_tauritavern_settings(
         &self,
     ) -> Result<TauriTavernSettingsDto, ApplicationError> {
         tracing::debug!("Getting TauriTavern settings");
 
         let settings = self.settings_repository.load_tauritavern_settings().await?;
+        let legacy_world_compiler_mode = self
+            .resolve_legacy_world_compiler_mode(&settings.world_compiler)
+            .await;
 
-        Ok(TauriTavernSettingsDto::from(settings))
+        Ok(
+            TauriTavernSettingsDto::from_settings_with_legacy_world_compiler_mode(
+                settings,
+                legacy_world_compiler_mode,
+            ),
+        )
     }
 
     pub async fn get_chat_backup_storage_stats(
@@ -316,6 +381,13 @@ impl SettingsService {
             Self::apply_agent_settings_update(&mut settings.agent, agent)?;
         }
 
+        if let Some(world_compiler) = dto.world_compiler {
+            Self::apply_world_compiler_settings_update(
+                &mut settings.world_compiler,
+                world_compiler,
+            )?;
+        }
+
         self.settings_repository
             .save_tauritavern_settings(&settings)
             .await?;
@@ -332,7 +404,16 @@ impl SettingsService {
             }
         }
 
-        Ok(TauriTavernSettingsDto::from(settings))
+        let legacy_world_compiler_mode = self
+            .resolve_legacy_world_compiler_mode(&settings.world_compiler)
+            .await;
+
+        Ok(
+            TauriTavernSettingsDto::from_settings_with_legacy_world_compiler_mode(
+                settings,
+                legacy_world_compiler_mode,
+            ),
+        )
     }
 
     pub async fn set_request_proxy(
@@ -402,6 +483,129 @@ impl SettingsService {
             settings.retention = next;
         }
 
+        Ok(())
+    }
+
+    fn apply_world_compiler_settings_update(
+        settings: &mut WorldCompilerSettings,
+        dto: UpdateWorldCompilerSettingsDto,
+    ) -> Result<(), ApplicationError> {
+        let mut next = settings.clone();
+
+        if let Some(mode) = dto.mode {
+            let trimmed = mode.trim();
+            if trimmed.is_empty() {
+                next.mode = None;
+            } else if let Some(normalized) = WorldCompilerSettings::normalize_mode(trimmed) {
+                next.mode = Some(normalized.to_string());
+            } else {
+                return Err(ApplicationError::ValidationError(format!(
+                    "world_compiler.mode_invalid: unsupported mode '{trimmed}' (expected legacy, compiler_local, or compiler_llm)"
+                )));
+            }
+        }
+
+        if let Some(auto_vector_index_enabled) = dto.auto_vector_index_enabled {
+            next.auto_vector_index_enabled = auto_vector_index_enabled;
+        }
+
+        if let Some(source) = dto.embedding_source {
+            next.embedding_source = source;
+        }
+        if let Some(local_embedding_model) = dto.local_embedding_model {
+            let trimmed = local_embedding_model.trim();
+            let model = LocalEmbeddingModel::from_id(trimmed).ok_or_else(|| {
+                let supported = LocalEmbeddingModel::SUPPORTED
+                    .map(LocalEmbeddingModel::id)
+                    .join(", ");
+                ApplicationError::ValidationError(format!(
+                    "world_compiler.local_embedding_model_invalid: unsupported local embedding model '{trimmed}' (supported: {supported})"
+                ))
+            })?;
+            next.local_embedding_model = model.id().to_string();
+        }
+
+        if let Some(adaptive_retrieval_agent_enabled) = dto.adaptive_retrieval_agent_enabled {
+            next.adaptive_retrieval_agent_enabled = adaptive_retrieval_agent_enabled;
+        }
+
+        if let Some(offline_llm_compile_enabled) = dto.offline_llm_compile_enabled {
+            next.offline_llm_compile_enabled = offline_llm_compile_enabled;
+        }
+
+        if let Some(agent_max_steps) = dto.agent_max_steps {
+            if !WorldCompilerSettings::is_valid_agent_max_steps(agent_max_steps) {
+                return Err(ApplicationError::ValidationError(format!(
+                    "world_compiler.agent_max_steps_invalid: agent_max_steps must be between {MIN_WORLD_COMPILER_AGENT_MAX_STEPS} and {MAX_WORLD_COMPILER_AGENT_MAX_STEPS}"
+                )));
+            }
+            next.agent_max_steps = agent_max_steps;
+        }
+
+        if let Some(agent_max_total_tokens) = dto.agent_max_total_tokens {
+            if !WorldCompilerSettings::is_valid_agent_max_total_tokens(agent_max_total_tokens) {
+                return Err(ApplicationError::ValidationError(format!(
+                    "world_compiler.agent_max_total_tokens_invalid: agent_max_total_tokens must be at least {MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS}"
+                )));
+            }
+            next.agent_max_total_tokens = agent_max_total_tokens;
+        }
+
+        if let Some(agent_timeout_ms) = dto.agent_timeout_ms {
+            if !WorldCompilerSettings::is_valid_agent_timeout_ms(agent_timeout_ms) {
+                return Err(ApplicationError::ValidationError(format!(
+                    "world_compiler.agent_timeout_ms_invalid: agent_timeout_ms must be between {MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS} and {MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS}"
+                )));
+            }
+            next.agent_timeout_ms = agent_timeout_ms;
+        }
+
+        if let Some(vector_top_k) = dto.vector_top_k {
+            if !WorldCompilerSettings::is_valid_vector_top_k(vector_top_k) {
+                return Err(ApplicationError::ValidationError(format!(
+                    "world_compiler.vector_top_k_invalid: vector_top_k must be between {MIN_WORLD_COMPILER_VECTOR_TOP_K} and {MAX_WORLD_COMPILER_VECTOR_TOP_K}"
+                )));
+            }
+            next.vector_top_k = vector_top_k;
+        }
+
+        if let Some(vector_min_score) = dto.vector_min_score {
+            if !WorldCompilerSettings::is_valid_vector_min_score(vector_min_score) {
+                return Err(ApplicationError::ValidationError(format!(
+                    "world_compiler.vector_min_score_invalid: vector_min_score must be a finite number between {MIN_WORLD_COMPILER_VECTOR_MIN_SCORE:.2} and {MAX_WORLD_COMPILER_VECTOR_MIN_SCORE:.2}"
+                )));
+            }
+            next.vector_min_score = vector_min_score;
+        }
+
+        if let Some(mut api) = dto.api {
+            next.api = if api.base_url.trim().is_empty() {
+                None
+            } else {
+                api.normalize()?;
+                if api.secret_id.is_empty() {
+                    api.secret_id = next
+                        .api
+                        .as_ref()
+                        .filter(|prior| prior.base_url == api.base_url)
+                        .map(|prior| prior.secret_id.clone())
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| {
+                            ApplicationError::ValidationError(
+                                "World compiler API key required for this endpoint".into(),
+                            )
+                        })?;
+                }
+                Some(api)
+            };
+        }
+
+        if let Some(agent_model_override) = dto.agent_model_override {
+            next.agent_model_override =
+                WorldCompilerSettings::normalize_optional_model_override(&agent_model_override);
+        }
+
+        *settings = next;
         Ok(())
     }
 
@@ -903,6 +1107,7 @@ mod tests {
                 dynamic_theme: None,
                 models: None,
                 agent: None,
+                world_compiler: None,
             })
             .await
             .expect("update chat backup policy");
@@ -968,6 +1173,7 @@ mod tests {
             dynamic_theme: None,
             models: None,
             agent: None,
+            world_compiler: None,
         };
         service
             .update_tauritavern_settings(update.clone())
@@ -1035,6 +1241,7 @@ mod tests {
                 dynamic_theme: None,
                 models: None,
                 agent: None,
+                world_compiler: None,
             })
             .await
             .expect("settings update must not await cleanup");
@@ -1228,6 +1435,8 @@ mod tests {
     #[derive(Default)]
     struct TestSettingsRepository {
         settings: Mutex<TauriTavernSettings>,
+        user_settings: StdMutex<JsonDocument>,
+        fail_user_settings_load: AtomicBool,
         load_user_settings_calls: AtomicUsize,
         load_user_settings_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         save_tauritavern_calls: AtomicUsize,
@@ -1275,8 +1484,13 @@ mod tests {
                 entered.notify_one();
                 release.notified().await;
             }
+            if self.fail_user_settings_load.load(Ordering::Acquire) {
+                return Err(DomainError::NotFound(
+                    "shared user settings unavailable".to_string(),
+                ));
+            }
             Ok(StoredUserSettings {
-                settings: JsonDocument::default(),
+                settings: self.user_settings.lock().unwrap().clone(),
                 revision: tt_domain::models::settings::revision::UserSettingsRevision {
                     hash_algorithm: String::new(),
                     settings_hash: String::new(),
@@ -1488,6 +1702,7 @@ mod tests {
             dynamic_theme: None,
             models: None,
             agent: None,
+            world_compiler: None,
         }
     }
 
@@ -1812,6 +2027,359 @@ mod tests {
             repo.save_tauritavern_calls.load(Ordering::Acquire),
             0,
             "rejected updates must never persist"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_tauritavern_settings_applies_world_compiler_updates_and_clears_optional_fields()
+    {
+        let repo = Arc::new(TestSettingsRepository::default());
+        let service = SettingsService::new(
+            Arc::new(TestAvatars),
+            repo.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+        );
+
+        let updated = service
+            .update_tauritavern_settings(UpdateTauriTavernSettingsDto {
+                world_compiler: Some(UpdateWorldCompilerSettingsDto {
+                    mode: Some(" COMPILER_LLM ".to_string()),
+                    auto_vector_index_enabled: Some(false),
+                    local_embedding_model: Some(format!(
+                        " {} ",
+                        LocalEmbeddingModel::HarrierOss270M.id()
+                    )),
+                    adaptive_retrieval_agent_enabled: Some(false),
+                    offline_llm_compile_enabled: Some(false),
+                    agent_max_steps: Some(4),
+                    agent_max_total_tokens: Some(256_000),
+                    agent_timeout_ms: Some(20_000),
+                    vector_top_k: Some(64),
+                    vector_min_score: Some(0.55),
+                    agent_model_override: Some("  claude-3-5-haiku  ".to_string()),
+                    embedding_source: Some(
+                        tt_domain::models::settings::WorldCompilerEmbeddingSource::Local,
+                    ),
+                    api: None,
+                }),
+                ..empty_tauritavern_update()
+            })
+            .await
+            .expect("apply valid world_compiler update");
+
+        assert_eq!(updated.world_compiler.mode.as_deref(), Some("compiler_llm"));
+        assert_eq!(updated.world_compiler.effective_mode, "compiler_llm");
+        assert!(!updated.world_compiler.mode_inherited_from_legacy);
+        assert!(!updated.world_compiler.auto_vector_index_enabled);
+        assert_eq!(
+            updated.world_compiler.local_embedding_model,
+            LocalEmbeddingModel::HarrierOss270M.id()
+        );
+        assert!(!updated.world_compiler.adaptive_retrieval_agent_enabled);
+        assert!(!updated.world_compiler.offline_llm_compile_enabled);
+        assert_eq!(updated.world_compiler.agent_max_steps, 4);
+        assert_eq!(updated.world_compiler.agent_max_total_tokens, 256_000);
+        assert_eq!(updated.world_compiler.agent_timeout_ms, 20_000);
+        assert_eq!(updated.world_compiler.vector_top_k, 64);
+        assert!((updated.world_compiler.vector_min_score - 0.55).abs() < f32::EPSILON);
+        assert_eq!(
+            updated.world_compiler.agent_model_override.as_deref(),
+            Some("claude-3-5-haiku")
+        );
+
+        let cleared = service
+            .update_tauritavern_settings(UpdateTauriTavernSettingsDto {
+                world_compiler: Some(UpdateWorldCompilerSettingsDto {
+                    mode: Some("   ".to_string()),
+                    agent_model_override: Some("".to_string()),
+                    ..Default::default()
+                }),
+                ..empty_tauritavern_update()
+            })
+            .await
+            .expect("clear optional world_compiler fields");
+
+        assert_eq!(cleared.world_compiler.mode, None);
+        assert_eq!(cleared.world_compiler.effective_mode, "legacy");
+        assert!(!cleared.world_compiler.mode_inherited_from_legacy);
+        assert_eq!(cleared.world_compiler.agent_model_override, None);
+        assert_eq!(
+            cleared.world_compiler.embedding_source,
+            tt_domain::models::settings::WorldCompilerEmbeddingSource::Local
+        );
+        assert!(!cleared.world_compiler.offline_llm_compile_enabled);
+        assert_eq!(
+            cleared.world_compiler.local_embedding_model,
+            LocalEmbeddingModel::HarrierOss270M.id()
+        );
+        assert_eq!(cleared.world_compiler.agent_max_steps, 4);
+        assert_eq!(cleared.world_compiler.agent_max_total_tokens, 256_000);
+        assert_eq!(cleared.world_compiler.agent_timeout_ms, 20_000);
+        assert_eq!(cleared.world_compiler.vector_top_k, 64);
+        assert_eq!(repo.save_tauritavern_calls.load(Ordering::Acquire), 2);
+
+        let reenabled = service
+            .update_tauritavern_settings(UpdateTauriTavernSettingsDto {
+                world_compiler: Some(UpdateWorldCompilerSettingsDto {
+                    offline_llm_compile_enabled: Some(true),
+                    ..Default::default()
+                }),
+                ..empty_tauritavern_update()
+            })
+            .await
+            .expect("re-enable offline_llm_compile_enabled");
+        assert!(reenabled.world_compiler.offline_llm_compile_enabled);
+        assert_eq!(repo.save_tauritavern_calls.load(Ordering::Acquire), 3);
+    }
+
+    #[tokio::test]
+    async fn world_compiler_api_reuses_credential_only_on_the_same_normalized_base() {
+        let repo = Arc::new(TestSettingsRepository::default());
+        let service = SettingsService::new(
+            Arc::new(TestAvatars),
+            repo.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+        );
+        let update_api = |url: &str, id: &str| UpdateTauriTavernSettingsDto {
+            world_compiler: Some(UpdateWorldCompilerSettingsDto {
+                api: Some(tt_domain::models::settings::WorldCompilerApi {
+                    base_url: url.into(),
+                    model: " side-model ".into(),
+                    secret_id: id.into(),
+                    embedding_model: Some(" embed-model ".into()),
+                }),
+                ..Default::default()
+            }),
+            ..empty_tauritavern_update()
+        };
+        service
+            .update_tauritavern_settings(update_api("https://side.example/", "key-id"))
+            .await
+            .unwrap();
+        let kept = service
+            .update_tauritavern_settings(update_api("https://side.example/v1/", ""))
+            .await
+            .unwrap();
+        let api = kept.world_compiler.api.unwrap();
+        assert_eq!(api.secret_id, "key-id");
+        assert_eq!(api.embedding_model.as_deref(), Some("embed-model"));
+        for bad in [
+            "https://other.example/v1",
+            "https://side.example/v1?key=oops",
+            "https://user:pass@side.example/v1",
+        ] {
+            assert!(
+                service
+                    .update_tauritavern_settings(update_api(bad, ""))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(repo.save_tauritavern_calls.load(Ordering::Acquire), 2);
+        let cleared = service
+            .update_tauritavern_settings(update_api("", ""))
+            .await
+            .unwrap();
+        assert_eq!(cleared.world_compiler.api, None);
+    }
+
+    #[tokio::test]
+    async fn world_compiler_mode_inherits_legacy_settings_until_explicitly_overridden() {
+        let repo = Arc::new(TestSettingsRepository::default());
+        *repo.user_settings.lock().unwrap() = JsonDocument::from_serialize(&serde_json::json!({
+            "world_info_settings": {
+                "world_info_compiler_mode": "compiler_llm"
+            }
+        }))
+        .expect("serialize legacy settings");
+
+        let service = SettingsService::new(
+            Arc::new(TestAvatars),
+            repo.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+        );
+
+        // 1. Native `mode` is None while legacy settings.json specifies `compiler_llm`.
+        let inherited = service
+            .get_tauritavern_settings()
+            .await
+            .expect("get settings with inherited legacy compiler_llm");
+        assert_eq!(inherited.world_compiler.mode, None);
+        assert_eq!(inherited.world_compiler.effective_mode, "compiler_llm");
+        assert!(inherited.world_compiler.mode_inherited_from_legacy);
+        assert!(inherited.world_compiler.offline_llm_compile_enabled);
+        assert_eq!(inherited.world_compiler.agent_max_steps, 3);
+        assert_eq!(inherited.world_compiler.agent_max_total_tokens, 32_000);
+        assert_eq!(inherited.world_compiler.agent_timeout_ms, 12_000);
+
+        // 2. Saving explicit `legacy` persists `Some("legacy")` and clears legacy inheritance.
+        let overridden = service
+            .update_tauritavern_settings(UpdateTauriTavernSettingsDto {
+                world_compiler: Some(UpdateWorldCompilerSettingsDto {
+                    mode: Some("legacy".to_string()),
+                    ..Default::default()
+                }),
+                ..empty_tauritavern_update()
+            })
+            .await
+            .expect("explicit legacy override succeeds");
+        assert_eq!(overridden.world_compiler.mode.as_deref(), Some("legacy"));
+        assert_eq!(overridden.world_compiler.effective_mode, "legacy");
+        assert!(!overridden.world_compiler.mode_inherited_from_legacy);
+
+        let reloaded = service
+            .get_tauritavern_settings()
+            .await
+            .expect("reload after explicit legacy override");
+        assert_eq!(reloaded.world_compiler.mode.as_deref(), Some("legacy"));
+        assert_eq!(reloaded.world_compiler.effective_mode, "legacy");
+        assert!(!reloaded.world_compiler.mode_inherited_from_legacy);
+
+        // 3. Clearing native `mode` back to None re-exposes legacy inheritance.
+        let cleared = service
+            .update_tauritavern_settings(UpdateTauriTavernSettingsDto {
+                world_compiler: Some(UpdateWorldCompilerSettingsDto {
+                    mode: Some("   ".to_string()),
+                    ..Default::default()
+                }),
+                ..empty_tauritavern_update()
+            })
+            .await
+            .expect("clearing native mode restores legacy fallback");
+        assert_eq!(cleared.world_compiler.mode, None);
+        assert_eq!(cleared.world_compiler.effective_mode, "compiler_llm");
+        assert!(cleared.world_compiler.mode_inherited_from_legacy);
+
+        // 4. Flat legacy `compiler_local` also reports inheritance; explicit legacy `"legacy"`
+        //    or unavailable shared user settings do not flag inheritance.
+        *repo.user_settings.lock().unwrap() = JsonDocument::from_serialize(&serde_json::json!({
+            "world_info_compiler_mode": "compiler_local"
+        }))
+        .expect("serialize flat legacy compiler_local");
+        let flat_local = service
+            .get_tauritavern_settings()
+            .await
+            .expect("get flat legacy compiler_local");
+        assert_eq!(flat_local.world_compiler.mode, None);
+        assert_eq!(flat_local.world_compiler.effective_mode, "compiler_local");
+        assert!(flat_local.world_compiler.mode_inherited_from_legacy);
+
+        *repo.user_settings.lock().unwrap() = JsonDocument::from_serialize(&serde_json::json!({
+            "world_info_compiler_mode": "legacy"
+        }))
+        .expect("serialize legacy mode=legacy");
+        let legacy_explicit = service
+            .get_tauritavern_settings()
+            .await
+            .expect("get legacy mode=legacy");
+        assert_eq!(legacy_explicit.world_compiler.mode, None);
+        assert_eq!(legacy_explicit.world_compiler.effective_mode, "legacy");
+        assert!(!legacy_explicit.world_compiler.mode_inherited_from_legacy);
+
+        repo.fail_user_settings_load.store(true, Ordering::Release);
+        let fallback = service
+            .get_tauritavern_settings()
+            .await
+            .expect("gracefully falls back when shared user settings cannot be loaded");
+        assert_eq!(fallback.world_compiler.mode, None);
+        assert_eq!(fallback.world_compiler.effective_mode, "legacy");
+        assert!(!fallback.world_compiler.mode_inherited_from_legacy);
+    }
+
+    #[tokio::test]
+    async fn update_tauritavern_settings_rejects_invalid_world_compiler_values() {
+        let repo = Arc::new(TestSettingsRepository::default());
+        let service = SettingsService::new(
+            Arc::new(TestAvatars),
+            repo.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+        );
+
+        let cases = [
+            UpdateWorldCompilerSettingsDto {
+                mode: Some("unknown_mode".to_string()),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                local_embedding_model: Some("unknown/embedding-model".to_string()),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                local_embedding_model: Some("   ".to_string()),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                agent_max_steps: Some(0),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                agent_max_steps: Some(5),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                agent_max_total_tokens: Some(1_999),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                agent_timeout_ms: Some(1_999),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                agent_timeout_ms: Some(60_001),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                vector_top_k: Some(7),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                vector_top_k: Some(129),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                vector_min_score: Some(0.09),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                vector_min_score: Some(0.91),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                vector_min_score: Some(f32::NAN),
+                ..Default::default()
+            },
+            UpdateWorldCompilerSettingsDto {
+                vector_min_score: Some(f32::INFINITY),
+                ..Default::default()
+            },
+        ];
+
+        for world_compiler in cases {
+            let err = service
+                .update_tauritavern_settings(UpdateTauriTavernSettingsDto {
+                    world_compiler: Some(world_compiler.clone()),
+                    ..empty_tauritavern_update()
+                })
+                .await
+                .expect_err("invalid world_compiler update must be rejected");
+            assert!(
+                matches!(err, ApplicationError::ValidationError(_)),
+                "expected ValidationError for {world_compiler:?}, got {err:?}"
+            );
+        }
+
+        assert_eq!(
+            repo.save_tauritavern_calls.load(Ordering::Acquire),
+            0,
+            "rejected world_compiler updates must never persist"
         );
     }
 

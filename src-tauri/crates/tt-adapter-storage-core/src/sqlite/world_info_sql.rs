@@ -2,9 +2,11 @@
 //! Shared by schema migration, archive export, `SqliteWorldInfoRepository`, flat migration,
 //! and sync projection to avoid duplicating the 35-column mapping across adapters.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde_json::Value;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
@@ -17,12 +19,16 @@ use tt_domain::models::world_info::{
     SelectiveLogic, WorldBookMeta, WorldEntry, WorldEntryCharacterFilter, WorldEntryKeyRef,
     WorldEntryL1Source, build_book_graph_edges, build_book_mention_edges_for_sources,
 };
-use tt_ports::repositories::world_info_repository::{RawWorldEntryInput, WorldBookReplaceMode};
+use tt_ports::repositories::world_info_repository::{
+    RawWorldEntryInput, WorldBookReplaceMode, WorldEntryHeader,
+};
 
 use super::{
     WORLD_BOOKS_REVISION_WATERMARK_KEY, map_sqlite_error, next_monotonic_revision_in_tx,
     query_optional, query_vec,
 };
+
+const SQLITE_IN_BATCH_SIZE: usize = 500;
 
 pub const WORLD_ENTRY_SELECT_COLUMNS: &str = "
     id, book_name, entry_key, uid, display_order, comment, content, content_sha256,
@@ -34,6 +40,17 @@ pub const WORLD_ENTRY_SELECT_COLUMNS: &str = "
     inclusion_group, group_override, group_weight, use_group_scoring,
     triggers_json, character_filter_json, decorators_json, match_sources_mask,
     extra_raw_json, updated_at_ms
+";
+
+pub const WORLD_ENTRY_HEADER_SELECT_COLUMNS: &str = "
+    book_name, entry_key, uid, display_order, comment, content_sha256,
+    token_count, disabled, constant, selective, selective_logic,
+    keys_json, secondary_keys_json, position, depth, role, outlet_name,
+    probability, use_probability, ignore_budget, scan_depth, case_sensitive, match_whole_words,
+    exclude_recursion, prevent_recursion, delay_until_recursion, sticky, cooldown, delay,
+    inclusion_group, group_override, group_weight, use_group_scoring,
+    triggers_json, character_filter_json, decorators_json, match_sources_mask,
+    updated_at_ms
 ";
 
 pub fn decode_world_book_meta_row(row: &Row<'_>) -> rusqlite::Result<WorldBookMeta> {
@@ -113,6 +130,68 @@ pub fn decode_world_entry_row(row: &Row<'_>) -> rusqlite::Result<WorldEntry> {
     })
 }
 
+pub fn decode_world_entry_header_row(row: &Row<'_>) -> rusqlite::Result<WorldEntryHeader> {
+    let keys_json: String = row.get(11)?;
+    let secondary_keys_json: String = row.get(12)?;
+    let triggers_json: String = row.get(33)?;
+    let char_filter_json: Option<String> = row.get(34)?;
+    let decorators_json: String = row.get(35)?;
+
+    Ok(WorldEntryHeader {
+        book_name: row.get(0)?,
+        entry_key: row.get(1)?,
+        uid: row.get(2)?,
+        display_order: row.get(3)?,
+        comment: row.get(4)?,
+        content_sha256: row.get(5)?,
+        token_count: row.get::<_, i64>(6)?.max(0) as usize,
+        disabled: row.get::<_, i64>(7)? != 0,
+        constant: row.get::<_, i64>(8)? != 0,
+        selective: row.get::<_, i64>(9)? != 0,
+        selective_logic: SelectiveLogic::from_i32(row.get(10)?),
+        keys: serde_json::from_str(&keys_json).unwrap_or_default(),
+        secondary_keys: serde_json::from_str(&secondary_keys_json).unwrap_or_default(),
+        position: row.get(13)?,
+        depth: row.get(14)?,
+        role: row.get(15)?,
+        outlet_name: row.get(16)?,
+        probability: row.get(17)?,
+        use_probability: row.get::<_, i64>(18)? != 0,
+        ignore_budget: row.get::<_, i64>(19)? != 0,
+        scan_depth: row.get(20)?,
+        case_sensitive: row.get::<_, Option<i64>>(21)?.map(|v| v != 0),
+        match_whole_words: row.get::<_, Option<i64>>(22)?.map(|v| v != 0),
+        exclude_recursion: row.get::<_, i64>(23)? != 0,
+        prevent_recursion: row.get::<_, i64>(24)? != 0,
+        delay_until_recursion: row.get(25)?,
+        sticky: row.get(26)?,
+        cooldown: row.get(27)?,
+        delay: row.get(28)?,
+        inclusion_group: row.get(29)?,
+        group_override: row.get::<_, i64>(30)? != 0,
+        group_weight: row.get(31)?,
+        use_group_scoring: row.get::<_, Option<i64>>(32)?.map(|v| v != 0),
+        triggers: serde_json::from_str(&triggers_json).unwrap_or_default(),
+        character_filter: char_filter_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<WorldEntryCharacterFilter>(raw).ok()),
+        decorators: serde_json::from_str(&decorators_json).unwrap_or_default(),
+        match_sources_mask: row.get::<_, i64>(36)?.max(0) as u32,
+        updated_at_ms: row.get(37)?,
+    })
+}
+
+fn sql_numbered_placeholders(start_index: usize, count: usize) -> String {
+    let mut placeholders = String::with_capacity(count.saturating_mul(5));
+    for offset in 0..count {
+        if offset > 0 {
+            placeholders.push_str(", ");
+        }
+        let _ = write!(&mut placeholders, "?{}", start_index + offset);
+    }
+    placeholders
+}
+
 pub fn read_world_book_meta(
     conn: &Connection,
     book_name: &str,
@@ -177,6 +256,93 @@ pub fn read_world_entries_for_book(
             "Read world_entry row",
         ],
     )
+}
+
+/// Narrow-column projection of `world_entries` for `book_names` that skips `content`, `l0_line`,
+/// `l1_card`, and `extra_raw_json`.
+pub fn list_entry_headers_for_books_conn(
+    conn: &Connection,
+    book_names: &[String],
+) -> Result<Vec<WorldEntryHeader>, DomainError> {
+    if book_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {WORLD_ENTRY_HEADER_SELECT_COLUMNS}
+         FROM world_entries
+         WHERE book_name = ?1
+         ORDER BY id ASC"
+    );
+    let mut seen_books = HashSet::<&str>::with_capacity(book_names.len());
+    let mut results = Vec::new();
+    for book_name in book_names {
+        if book_name.is_empty() || !seen_books.insert(book_name.as_str()) {
+            continue;
+        }
+        results.extend(query_vec(
+            conn,
+            &sql,
+            [book_name.as_str()],
+            decode_world_entry_header_row,
+            [
+                "Prepare read world_entry headers",
+                "Query read world_entry headers",
+                "Read world_entry header row",
+            ],
+        )?);
+    }
+    Ok(results)
+}
+
+/// Batch-fetches full `WorldEntry` rows for `(book_name, uid)` keys grouped by book in chunks of
+/// `SQLITE_IN_BATCH_SIZE` via `idx_world_entries_book_uid`.
+pub fn get_entries_by_keys_conn(
+    conn: &Connection,
+    keys: &[(String, i64)],
+) -> Result<Vec<WorldEntry>, DomainError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut grouped = BTreeMap::<&str, BTreeSet<i64>>::new();
+    for (book_name, uid) in keys {
+        if !book_name.is_empty() {
+            grouped.entry(book_name.as_str()).or_default().insert(*uid);
+        }
+    }
+    if grouped.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut results = Vec::new();
+    for (book_name, uid_set) in grouped {
+        let uids: Vec<i64> = uid_set.into_iter().collect();
+        for chunk in uids.chunks(SQLITE_IN_BATCH_SIZE) {
+            let placeholders = sql_numbered_placeholders(2, chunk.len());
+            let sql = format!(
+                "SELECT {WORLD_ENTRY_SELECT_COLUMNS}
+                 FROM world_entries
+                 WHERE book_name = ?1 AND uid IN ({placeholders})
+                 ORDER BY id ASC"
+            );
+            let mut bound = Vec::<ValueRef<'_>>::with_capacity(1 + chunk.len());
+            bound.push(ValueRef::Text(book_name.as_bytes()));
+            for &uid in chunk {
+                bound.push(ValueRef::Integer(uid));
+            }
+            results.extend(query_vec(
+                conn,
+                &sql,
+                params_from_iter(bound),
+                decode_world_entry_row,
+                [
+                    "Prepare batch read world_entries by keys",
+                    "Query batch read world_entries by keys",
+                    "Read batch world_entry row",
+                ],
+            )?);
+        }
+    }
+    Ok(results)
 }
 
 /// Minimal sync-projection payload for a single world book: reads ONLY `book_meta_raw`,
@@ -2280,5 +2446,79 @@ mod tests {
                 Ok(())
             })
             .expect("batch duplicate uid content edit");
+    }
+
+    #[test]
+    fn entry_header_projection_skips_heavy_columns_and_get_entries_by_keys_batches_via_index() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        // Header SQL projection must NEVER select heavy text/JSON body columns.
+        for forbidden in ["content,", "l0_line", "l1_card", "extra_raw_json"] {
+            assert!(
+                !WORLD_ENTRY_HEADER_SELECT_COLUMNS.contains(forbidden),
+                "WORLD_ENTRY_HEADER_SELECT_COLUMNS must not reference `{forbidden}`"
+            );
+        }
+
+        // Seed > SQLITE_IN_BATCH_SIZE entries to exercise multi-chunk IN batching.
+        let total = (SQLITE_IN_BATCH_SIZE + 12) as i64;
+        library
+            .with_tx(|tx| {
+                let mut entries = Vec::with_capacity(total as usize);
+                for uid in 0..total {
+                    let mut entry = WorldEntry::new_default("BigBook", uid, 1000);
+                    entry.comment = format!("Entry #{uid}");
+                    entry.content = format!("Body payload for #{uid}");
+                    entries.push(entry);
+                }
+                upsert_single_entries_in_tx(tx, "BigBook", entries, 1000)?;
+                Ok(())
+            })
+            .expect("seed BigBook");
+
+        library
+            .with_read(|conn| {
+                let headers = list_entry_headers_for_books_conn(conn, &["BigBook".to_string()])?;
+                assert_eq!(headers.len(), total as usize);
+                assert_eq!(headers[0].uid, 0);
+                assert_eq!(headers[headers.len() - 1].uid, total - 1);
+
+                // Query across batch boundary (> 500 keys).
+                let all_keys: Vec<(String, i64)> =
+                    (0..total).map(|uid| ("BigBook".to_string(), uid)).collect();
+                let fetched = get_entries_by_keys_conn(conn, &all_keys)?;
+                assert_eq!(fetched.len(), total as usize);
+                assert_eq!(fetched[0].content, "Body payload for #0");
+                assert_eq!(
+                    fetched[fetched.len() - 1].content,
+                    format!("Body payload for #{}", total - 1)
+                );
+
+                // EXPLAIN QUERY PLAN must use `idx_world_entries_book_uid`.
+                let explain_sql = format!(
+                    "EXPLAIN QUERY PLAN
+                     SELECT {WORLD_ENTRY_SELECT_COLUMNS}
+                     FROM world_entries
+                     WHERE book_name = ?1 AND uid IN (?2, ?3)
+                     ORDER BY id ASC"
+                );
+                let mut stmt = conn
+                    .prepare(&explain_sql)
+                    .map_err(|e| map_sqlite_error("prepare explain", e))?;
+                let plan_lines: Vec<String> = stmt
+                    .query_map(params!["BigBook", 0_i64, 1_i64], |r| r.get::<_, String>(3))
+                    .map_err(|e| map_sqlite_error("query explain", e))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| map_sqlite_error("read explain", e))?;
+                assert!(
+                    plan_lines
+                        .iter()
+                        .any(|d| d.contains("idx_world_entries_book_uid")),
+                    "get_entries_by_keys must use idx_world_entries_book_uid, got: {plan_lines:?}"
+                );
+                Ok(())
+            })
+            .expect("verify header projection and batched key lookup");
     }
 }

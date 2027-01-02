@@ -9,6 +9,7 @@ use crate::presentation::commands::helpers::{
 };
 use crate::presentation::commands::keys_exposure::ensure_keys_exposure_consent;
 use crate::presentation::commands::request_proxy::ensure_request_proxy_consent;
+use crate::presentation::commands::user_endpoint_access::ensure_user_endpoint_access;
 use crate::presentation::errors::CommandError;
 use tt_application::dto::settings_dto::{
     CommitSettingsSectionsRequestDto, CommitSettingsSectionsResultDto, RequestProxySettingsDto,
@@ -47,8 +48,16 @@ pub async fn get_chat_backup_storage_stats(
         .map_err(map_command_error("Failed to get chat backup storage stats"))
 }
 
+#[derive(serde::Deserialize)]
+pub struct CompilerCredential {
+    locale: String,
+    api_key: String,
+}
+
 async fn apply_tauritavern_settings_update(
-    dto: UpdateTauriTavernSettingsDto,
+    mut dto: UpdateTauriTavernSettingsDto,
+    credential: Option<CompilerCredential>,
+    window: &WebviewWindow,
     app_state: &Arc<AppState>,
     observability: &Arc<DevObservabilityHub>,
     host_resources: &Arc<HostResourceService>,
@@ -56,7 +65,42 @@ async fn apply_tauritavern_settings_update(
 ) -> Result<TauriTavernSettingsDto, CommandError> {
     log_command("update_tauritavern_settings");
 
+    // Only host-issued secret IDs can enter the saved configuration.
+    if let Some(api) = dto.world_compiler.as_mut().and_then(|wc| wc.api.as_mut())
+        && !api.base_url.trim().is_empty()
+    {
+        let endpoint = api.normalize()?;
+        let locale = credential.as_ref().map_or("en", |c| c.locale.as_str());
+        ensure_user_endpoint_access(
+            Some(&endpoint),
+            locale,
+            window,
+            &app_state.services.platform.user_endpoint_access_service,
+        )
+        .await?;
+        api.secret_id.clear();
+        if let Some(key) = credential
+            .as_ref()
+            .map(|c| c.api_key.trim())
+            .filter(|s| !s.is_empty())
+        {
+            api.secret_id = app_state
+                .services
+                .library
+                .secret_service
+                .write_secret(&api.secret_slot(), key, Some("World Compiler"))
+                .await?;
+        }
+    }
+
     let agent_retention_settings_updated = has_agent_retention_settings_update(&dto);
+    let embedding_route_updated = dto.world_compiler.as_ref().is_some_and(|wc| {
+        wc.embedding_source.is_some()
+            || wc.api.is_some()
+            || wc.local_embedding_model.is_some()
+            || wc.mode.is_some()
+            || wc.auto_vector_index_enabled == Some(false)
+    });
 
     let settings = app_state
         .services
@@ -66,6 +110,13 @@ async fn apply_tauritavern_settings_update(
         .await
         .map_err(map_command_error("Failed to update TauriTavern settings"))?;
 
+    if embedding_route_updated {
+        app_state
+            .services
+            .library
+            .world_compiler_service
+            .invalidate_embedding_route();
+    }
     on_updated(&settings);
     host_resources.set_avatar_persona_original_images_enabled(
         settings.avatar_persona_original_images_enabled,
@@ -87,6 +138,8 @@ async fn apply_tauritavern_settings_update(
 #[tauri::command]
 pub async fn update_tauritavern_settings(
     dto: UpdateTauriTavernSettingsDto,
+    credential: Option<CompilerCredential>,
+    window: WebviewWindow,
     app_state: State<'_, Arc<AppState>>,
     observability: State<'_, Arc<DevObservabilityHub>>,
     host_resources: State<'_, Arc<HostResourceService>>,
@@ -94,6 +147,8 @@ pub async fn update_tauritavern_settings(
 ) -> Result<TauriTavernSettingsDto, CommandError> {
     apply_tauritavern_settings_update(
         dto,
+        credential,
+        &window,
         &app_state,
         &observability,
         &host_resources,
@@ -106,12 +161,22 @@ pub async fn update_tauritavern_settings(
 #[tauri::command]
 pub async fn update_tauritavern_settings(
     dto: UpdateTauriTavernSettingsDto,
+    credential: Option<CompilerCredential>,
+    window: WebviewWindow,
     app_state: State<'_, Arc<AppState>>,
     observability: State<'_, Arc<DevObservabilityHub>>,
     host_resources: State<'_, Arc<HostResourceService>>,
 ) -> Result<TauriTavernSettingsDto, CommandError> {
-    apply_tauritavern_settings_update(dto, &app_state, &observability, &host_resources, |_| {})
-        .await
+    apply_tauritavern_settings_update(
+        dto,
+        credential,
+        &window,
+        &app_state,
+        &observability,
+        &host_resources,
+        |_| {},
+    )
+    .await
 }
 
 #[tauri::command]

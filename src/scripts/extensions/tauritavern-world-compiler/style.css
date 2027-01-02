@@ -1,0 +1,269 @@
+/* The host sets inline display:block when the drawer opens, so zone spacing
+   must come from margins rather than a flex context on the content element. */
+#tauritavern_world_compiler_settings .inline-drawer-content > :not(:first-child) {
+    margin-top: 8px;
+}
+
+#tauritavern_world_compiler_settings [hidden] {
+    display: none !important;
+}
+
+#tauritavern_world_compiler_settings .ttwc-fields {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+}
+
+#ttwc_connection .text_pole {
+    width: 100%;
+    min-width: 0;
+    margin: 0 0 4px;
+}
+
+#ttwc_connection .ttwc-actions {
+    padding: 0;
+    justify-content: flex-end;
+}
+
+#tauritavern_world_compiler_settings .ttwc-card {
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 10px;
+    background-color: var(--black30a);
+    overflow: hidden;
+}
+
+#tauritavern_world_compiler_settings .ttwc-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 10px;
+}
+
+#tauritavern_world_compiler_settings .ttwc-row + .ttwc-row {
+    border-top: 1px solid var(--SmartThemeBorderColor);
+}
+
+#tauritavern_world_compiler_settings .ttwc-row-stacked {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+}
+
+#tauritavern_world_compiler_settings .ttwc-field-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+#tauritavern_world_compiler_settings .ttwc-field-meta .ttwc-label {
+    cursor: pointer;
+}
+
+#tauritavern_world_compiler_settings .ttwc-label {
+    opacity: 0.9;
+    font-size: calc(var(--mainFontSize) * 0.95);
+}
+
+#tauritavern_world_compiler_settings .ttwc-hint {
+    font-size: calc(var(--mainFontSize) * 0.85);
+    opacity: 0.72;
+    line-height: 1.35;
+}
+
+#tauritavern_world_compiler_settings .ttwc-hint.ttwc-hint-active {
+    color: var(--SmartThemeQuoteColor);
+    opacity: 0.92;
+}
+
+#tauritavern_world_compiler_settings .ttwc-hint.ttwc-hint-inherited {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+#tauritavern_world_compiler_settings .ttwc-inherited-note {
+    display: inline-block;
+    padding: 4px 8px;
+    border: 1px solid var(--SmartThemeQuoteColor);
+    border-radius: 6px;
+    background-color: color-mix(in srgb, var(--SmartThemeQuoteColor) 14%, var(--black30a));
+    color: var(--SmartThemeBodyColor);
+    opacity: 1;
+}
+
+#tauritavern_world_compiler_settings .ttwc-agent-only.ttwc-is-dimmed {
+    opacity: 0.55;
+}
+
+#tauritavern_world_compiler_settings .ttwc-agent-only.ttwc-is-dimmed .ttwc-label,
+#tauritavern_world_compiler_settings .ttwc-agent-only.ttwc-is-dimmed .ttwc-switch {
+    cursor: default;
+}
+
+#tauritavern_world_compiler_settings .ttwc-pill-group {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 10px;
+    background-color: var(--black30a);
+}
+
+#tauritavern_world_compiler_settings .ttwc-pill-option {
+    position: relative;
+    min-width: 0;
+}
+
+#tauritavern_world_compiler_settings .ttwc-pill-option input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+}
+
+#tauritavern_world_compiler_settings .ttwc-pill {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 8px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    text-align: center;
+    opacity: 0.72;
+    cursor: pointer;
+    user-select: none;
+    transition: background-color var(--animation-duration-2x) ease, border-color var(--animation-duration-2x) ease, color var(--animation-duration-2x) ease, opacity var(--animation-duration-2x) ease;
+}
+
+#tauritavern_world_compiler_settings .ttwc-pill-option:hover .ttwc-pill {
+    opacity: 1;
+}
+
+#tauritavern_world_compiler_settings .ttwc-pill-option input:checked + .ttwc-pill {
+    color: var(--SmartThemeQuoteColor);
+    background-color: var(--SmartThemeBlurTintColor);
+    border-color: var(--SmartThemeBorderColor);
+    opacity: 1;
+}
+
+#tauritavern_world_compiler_settings .ttwc-pill-option input:focus-visible + .ttwc-pill {
+    outline: 2px solid var(--interactable-outline-color);
+    outline-offset: 1px;
+}
+
+#tauritavern_world_compiler_settings .ttwc-pill-option input:disabled {
+    cursor: default;
+}
+
+#tauritavern_world_compiler_settings .ttwc-pill-option input:disabled + .ttwc-pill {
+    opacity: 0.5;
+    cursor: default;
+}
+
+#tauritavern_world_compiler_settings .ttwc-switch {
+    position: relative;
+    display: inline-flex;
+    width: 42px;
+    height: 24px;
+    align-items: center;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+
+#tauritavern_world_compiler_settings .ttwc-switch input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    opacity: 0;
+}
+
+#tauritavern_world_compiler_settings .ttwc-switch-track {
+    position: relative;
+    width: 42px;
+    height: 22px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 999px;
+    background-color: var(--black30a);
+    transition: background-color var(--animation-duration) ease, border-color var(--animation-duration) ease, opacity var(--animation-duration) ease;
+}
+
+#tauritavern_world_compiler_settings .ttwc-switch-track::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    background-color: var(--SmartThemeBodyColor);
+    transition: transform var(--animation-duration) ease;
+}
+
+#tauritavern_world_compiler_settings .ttwc-switch input:checked + .ttwc-switch-track {
+    border-color: var(--SmartThemeQuoteColor);
+    background-color: color-mix(in srgb, var(--SmartThemeQuoteColor) 44%, var(--black30a));
+}
+
+#tauritavern_world_compiler_settings .ttwc-switch input:checked + .ttwc-switch-track::after {
+    transform: translateX(18px);
+}
+
+#tauritavern_world_compiler_settings .ttwc-switch input:focus-visible + .ttwc-switch-track {
+    outline: 2px solid var(--interactable-outline-color);
+    outline-offset: 2px;
+}
+
+#tauritavern_world_compiler_settings .ttwc-switch input:disabled + .ttwc-switch-track {
+    opacity: 0.5;
+    cursor: default;
+}
+
+#tauritavern_world_compiler_settings .ttwc-select,
+#tauritavern_world_compiler_settings .ttwc-number-input,
+#tauritavern_world_compiler_settings .ttwc-text-input {
+    width: 100%;
+    margin: 0;
+    box-sizing: border-box;
+}
+
+#tauritavern_world_compiler_settings .ttwc-number-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+}
+
+#tauritavern_world_compiler_settings .ttwc-number-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+#tauritavern_world_compiler_settings .ttwc-actions {
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+#tauritavern_world_compiler_settings .ttwc-actions .menu_button {
+    margin: 0;
+}
+
+@media (max-width: 600px) {
+    #tauritavern_world_compiler_settings .ttwc-pill-group {
+        grid-template-columns: 1fr;
+    }
+
+    #tauritavern_world_compiler_settings .ttwc-number-grid {
+        grid-template-columns: 1fr;
+    }
+}

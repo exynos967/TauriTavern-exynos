@@ -42,6 +42,9 @@ pub struct ChatCompletionStatusRequestDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChatCompletionGenerateRequestDto {
+    /// Host-only credential scope, never accepted from the WebView or sent upstream.
+    #[serde(skip)]
+    pub(crate) custom_secret_slot: Option<String>,
     #[serde(flatten)]
     pub payload: Map<String, Value>,
     #[serde(skip)]
@@ -52,6 +55,7 @@ impl ChatCompletionGenerateRequestDto {
     pub fn from_payload(payload: Map<String, Value>) -> Self {
         Self {
             payload,
+            custom_secret_slot: None,
             canonical_messages: None,
         }
     }

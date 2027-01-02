@@ -139,6 +139,7 @@ impl RemoteEmbeddingRepository for HttpEmbeddingRepository {
         let embeddings = match protocol {
             RemoteEmbeddingProtocol::OpenAi {
                 provider,
+                user_configured_endpoint,
                 base_url,
                 api_key,
                 model,
@@ -151,8 +152,12 @@ impl RemoteEmbeddingRepository for HttpEmbeddingRepository {
                     body["model"] = Value::Null;
                 }
 
-                let mut request = self
-                    .client()?
+                let client = if user_configured_endpoint {
+                    self.user_endpoint_client(&base_url)?
+                } else {
+                    self.client()?
+                };
+                let mut request = client
                     .post(url)
                     .header(AUTHORIZATION, format!("Bearer {api_key}"))
                     .json(&body);

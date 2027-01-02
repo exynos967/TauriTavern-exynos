@@ -1,0 +1,221 @@
+<div id="tauritavern_world_compiler_settings">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b data-i18n="ttwc.panel_title">World Compiler</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <div class="ttwc-card">
+                <div class="ttwc-row ttwc-row-stacked">
+                    <div class="ttwc-label" data-i18n="ttwc.mode_label">Compiler Mode</div>
+                    <div class="ttwc-pill-group" role="radiogroup" aria-label="Compiler Mode" data-i18n="[aria-label]ttwc.mode_label">
+                        <label class="ttwc-pill-option">
+                            <input type="radio" name="ttwc_mode" value="legacy" checked>
+                            <span class="ttwc-pill">
+                                <span data-i18n="ttwc.mode_legacy">Legacy</span>
+                            </span>
+                        </label>
+                        <label class="ttwc-pill-option">
+                            <input type="radio" name="ttwc_mode" value="compiler_llm">
+                            <span class="ttwc-pill">
+                                <span data-i18n="ttwc.mode_compiler_llm">LLM + Agent (Primary)</span>
+                            </span>
+                        </label>
+                        <label class="ttwc-pill-option">
+                            <input type="radio" name="ttwc_mode" value="compiler_local">
+                            <span class="ttwc-pill">
+                                <span data-i18n="ttwc.mode_compiler_local">Local Fallback</span>
+                            </span>
+                        </label>
+                    </div>
+                    <!-- JS-owned dynamic text: no data-i18n, or the i18n observer would reset it
+                         whenever the panel subtree is re-attached (extensions drawer park/hydrate). -->
+                    <small id="ttwc_mode_hint" class="ttwc-hint"></small>
+                </div>
+
+                <div id="ttwc_connection" class="ttwc-row ttwc-row-stacked">
+                    <label class="ttwc-label" for="ttwc_api_source" data-i18n="ttwc.api_source">Secondary API</label>
+                    <select id="ttwc_api_source" class="text_pole ttwc-select">
+                        <option value="inherit" data-i18n="ttwc.inherit">Use chat connection</option>
+                        <option value="custom" data-i18n="ttwc.custom">Custom · OpenAI compatible</option>
+                    </select>
+                    <div id="ttwc_api_fields" class="ttwc-fields" hidden>
+                        <small class="ttwc-hint" data-i18n="ttwc.api_hint">Used by the retrieval agent and semantic compiler in LLM + Agent mode. Your chat connection stays unchanged.</small>
+                        <label class="ttwc-label" for="ttwc_base_url">Base URL</label>
+                        <input id="ttwc_base_url" type="url" class="text_pole" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1">
+                        <label class="ttwc-label" for="ttwc_api_key">API Key</label>
+                        <input id="ttwc_api_key" type="password" class="text_pole" autocomplete="new-password" spellcheck="false">
+                        <label class="ttwc-label" for="ttwc_model_id" data-i18n="ttwc.api_model">Agent Model ID</label>
+                        <input id="ttwc_model_id" class="text_pole" autocomplete="off" spellcheck="false" placeholder="deepseek-flash">
+                    </div>
+                    <label class="ttwc-label" for="ttwc_embedding_source" data-i18n="ttwc.embedding_source">Embedding source</label>
+                    <select id="ttwc_embedding_source" class="text_pole ttwc-select">
+                        <option value="remote" data-i18n="ttwc.remote" selected>Remote · Use secondary API (default)</option>
+                        <option value="local" data-i18n="ttwc.local">Local model</option>
+                    </select>
+                    <small id="ttwc_remote_inactive" class="ttwc-hint" data-i18n="ttwc.remote_inactive">Set up a custom secondary API and Embedding Model ID to enable vector search. No local model will start automatically.</small>
+                    <div id="ttwc_remote_fields" class="ttwc-fields" hidden>
+                        <label class="ttwc-label" for="ttwc_embedding_model">Embedding Model ID</label>
+                        <input id="ttwc_embedding_model" class="text_pole" autocomplete="off" spellcheck="false" placeholder="text-embedding-3-small">
+                        <small class="ttwc-hint" data-i18n="ttwc.remote_hint">Reuses the Base URL and API Key above. Indexing sends World Info text and retrieval sends queries to /embeddings. Charges may apply.</small>
+                    </div>
+                    <div id="ttwc_connection_actions" class="ttwc-actions" hidden>
+                        <button id="ttwc_save_connection" type="button" class="menu_button menu_button_icon">
+                            <i class="fa-solid fa-check" aria-hidden="true"></i>
+                            <span data-i18n="ttwc.save_connection">Save connection</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="ttwc-row">
+                    <div class="ttwc-field-meta">
+                        <label class="ttwc-label" for="ttwc_auto_vector_index_enabled" data-i18n="ttwc.auto_vector_index_label">Auto Unit-Level Vector Index</label>
+                        <small class="ttwc-hint" data-i18n="ttwc.auto_vector_index_hint">Automatically build and refresh embeddings for compiled World Info units.</small>
+                    </div>
+                    <label class="ttwc-switch">
+                        <input
+                            id="ttwc_auto_vector_index_enabled"
+                            type="checkbox"
+                            checked
+                            aria-label="Auto Unit-Level Vector Index"
+                            data-i18n="[aria-label]ttwc.auto_vector_index_label"
+                        >
+                        <span class="ttwc-switch-track" aria-hidden="true"></span>
+                    </label>
+                </div>
+
+                <div id="ttwc_local_fields" class="ttwc-row ttwc-row-stacked" hidden>
+                    <label class="ttwc-label" for="ttwc_local_embedding_model" data-i18n="ttwc.local_embedding_model_label">Local Embedding Model</label>
+                    <select id="ttwc_local_embedding_model" class="text_pole ttwc-select">
+                        <option value="Qwen/Qwen3-Embedding-0.6B" data-i18n="ttwc.model_qwen3_06b">Qwen3-Embedding-0.6B · Best quality · 1.2 GB (default)</option>
+                        <option value="microsoft/harrier-oss-v1-270m" data-i18n="ttwc.model_harrier_270m">Harrier 270M · Balanced · 570 MB</option>
+                        <option value="hotchpotch/bekko-embedding-v1-a8m" data-i18n="ttwc.model_bekko_a8m">Bekko A8M · Fastest · 250 MB</option>
+                    </select>
+                </div>
+
+                <div class="ttwc-row ttwc-agent-only">
+                    <div class="ttwc-field-meta">
+                        <label class="ttwc-label" for="ttwc_adaptive_retrieval_agent_enabled" data-i18n="ttwc.adaptive_agent_label">Adaptive Multi-Step Retrieval Agent</label>
+                        <small class="ttwc-hint" data-i18n="ttwc.adaptive_agent_hint">Takes effect in LLM + Agent mode to refine retrieval queries across steps.</small>
+                    </div>
+                    <label class="ttwc-switch">
+                        <input
+                            id="ttwc_adaptive_retrieval_agent_enabled"
+                            type="checkbox"
+                            checked
+                            aria-label="Adaptive Multi-Step Retrieval Agent"
+                            data-i18n="[aria-label]ttwc.adaptive_agent_label"
+                        >
+                        <span class="ttwc-switch-track" aria-hidden="true"></span>
+                    </label>
+                </div>
+
+                <div class="ttwc-row ttwc-agent-only">
+                    <div class="ttwc-field-meta">
+                        <label class="ttwc-label" for="ttwc_offline_llm_compile_enabled" data-i18n="ttwc.offline_llm_compile_label">Offline LLM Semantic Compile</label>
+                        <small class="ttwc-hint" data-i18n="ttwc.offline_llm_compile_hint">Takes effect in LLM + Agent mode to precompile and cache semantic summaries, aliases, and condition metadata offline.</small>
+                    </div>
+                    <label class="ttwc-switch">
+                        <input
+                            id="ttwc_offline_llm_compile_enabled"
+                            type="checkbox"
+                            checked
+                            aria-label="Offline LLM Semantic Compile"
+                            data-i18n="[aria-label]ttwc.offline_llm_compile_label"
+                        >
+                        <span class="ttwc-switch-track" aria-hidden="true"></span>
+                    </label>
+                </div>
+
+                <div class="ttwc-row ttwc-row-stacked">
+                    <div class="ttwc-number-grid">
+                        <div class="ttwc-number-field ttwc-agent-only">
+                            <label class="ttwc-label" for="ttwc_agent_max_steps" data-i18n="ttwc.agent_max_steps_label">Agent Max Steps</label>
+                            <input
+                                id="ttwc_agent_max_steps"
+                                class="text_pole ttwc-number-input"
+                                type="number"
+                                min="1"
+                                max="4"
+                                step="1"
+                                value="3"
+                            >
+                        </div>
+                        <div class="ttwc-number-field">
+                            <label class="ttwc-label" for="ttwc_vector_top_k" data-i18n="ttwc.vector_top_k_label">Vector Initial Top-K</label>
+                            <input
+                                id="ttwc_vector_top_k"
+                                class="text_pole ttwc-number-input"
+                                type="number"
+                                min="8"
+                                max="128"
+                                step="4"
+                                value="32"
+                            >
+                        </div>
+                        <div class="ttwc-number-field">
+                            <label class="ttwc-label" for="ttwc_vector_min_score" data-i18n="ttwc.vector_min_score_label">Vector Min Score</label>
+                            <input
+                                id="ttwc_vector_min_score"
+                                class="text_pole ttwc-number-input"
+                                type="number"
+                                min="0.10"
+                                max="0.90"
+                                step="0.05"
+                                value="0.35"
+                            >
+                        </div>
+                    </div>
+                </div>
+
+                <div class="ttwc-row ttwc-row-stacked ttwc-agent-only">
+                    <label class="ttwc-label" for="ttwc_agent_max_total_tokens" data-i18n="ttwc.agent_max_total_tokens_label">Agent Max Total Tokens</label>
+                    <input
+                        id="ttwc_agent_max_total_tokens"
+                        class="text_pole ttwc-number-input"
+                        type="number"
+                        min="2000"
+                        step="1000"
+                        value="32000"
+                    >
+                    <small class="ttwc-hint" data-i18n="ttwc.agent_max_total_tokens_hint">Total input and output tokens across retrieval steps (minimum 2,000). Larger budgets allow longer reads and replies. Check your model limits and costs.</small>
+                </div>
+
+                <div class="ttwc-row ttwc-row-stacked ttwc-agent-only">
+                    <label class="ttwc-label" for="ttwc_agent_timeout_ms" data-i18n="ttwc.agent_timeout_ms_label">Agent Timeout (ms)</label>
+                    <input
+                        id="ttwc_agent_timeout_ms"
+                        class="text_pole ttwc-number-input"
+                        type="number"
+                        min="2000"
+                        max="60000"
+                        step="1000"
+                        value="12000"
+                    >
+                    <small class="ttwc-hint" data-i18n="ttwc.agent_timeout_ms_hint">Total wall-clock timeout for adaptive retrieval agent steps in milliseconds (2000–60000).</small>
+                </div>
+
+                <div id="ttwc_override_fields" class="ttwc-row ttwc-row-stacked ttwc-agent-only">
+                    <label class="ttwc-label" for="ttwc_agent_model_override" data-i18n="ttwc.agent_model_override_label">Retrieval Agent Model Override</label>
+                    <input
+                        id="ttwc_agent_model_override"
+                        class="text_pole ttwc-text-input"
+                        type="text"
+                        autocomplete="off"
+                        spellcheck="false"
+                        placeholder="e.g. deepseek-flash (empty = active chat model)"
+                        data-i18n="[placeholder]ttwc.agent_model_override_placeholder"
+                    >
+                    <small class="ttwc-hint" data-i18n="ttwc.agent_model_override_hint">Optional model ID for the retrieval agent; leave empty to follow the active chat model.</small>
+                </div>
+            </div>
+
+            <div class="ttwc-actions">
+                <button id="ttwc_reset_defaults" class="menu_button menu_button_icon" type="button">
+                    <i class="fa-solid fa-rotate-left" aria-hidden="true"></i>
+                    <span data-i18n="ttwc.reset_defaults">Reset Defaults</span>
+                </button>
+            </div>
+        </div>
+    </div>
+</div>

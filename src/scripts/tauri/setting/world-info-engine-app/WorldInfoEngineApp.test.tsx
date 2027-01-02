@@ -5,6 +5,8 @@ import { WorldInfoEngineApp, mountTauriTavernWorldInfoEngineApp } from './WorldI
 import {
     validateWorldInfoEngineBoundary,
     type ChatStateVersion,
+    type WorldCompilerCompileResult,
+    type WorldCompilerStatus,
     type WorldInfoBook,
     type WorldInfoEntry,
     type WorldInfoEntryRef,
@@ -84,6 +86,8 @@ function createHarness(overrides: {
     activeBooks?: string[];
     loadouts?: WorldInfoGlobalLoadout[];
     noActiveChat?: boolean;
+    compilerStatus?: WorldCompilerStatus;
+    omitCompilerApi?: boolean;
 } = {}) {
     const books = overrides.books ?? [makeBook('Lore', 2, 0), makeBook('SideQuest', 1, 420)];
     const defaultEntries: Record<string, WorldInfoEntry[]> = overrides.entriesByBook ?? {
@@ -132,7 +136,31 @@ function createHarness(overrides: {
         copiedTexts: [] as string[],
         savedLoadoutsHistory: [] as WorldInfoGlobalLoadout[][],
         appliedBooksHistory: [] as string[][],
+        compilerStatusCalls: [] as (string[] | undefined)[],
+        compileBookCalls: [] as { bookName: string; useLlm?: boolean; forceRecompile?: boolean; syncVectors?: boolean }[],
     };
+
+    const makeCompilerStatus = (overridesStatus: Partial<WorldCompilerStatus> = {}): WorldCompilerStatus => ({
+        mode: 'compiler_llm',
+        embeddingSource: 'remote',
+        embeddingModel: 'text-embedding-3-small',
+        remoteApiConfigured: true,
+        offlineLlmCompileEnabled: true,
+        autoVectorIndexEnabled: true,
+        backgroundGovernance: {
+            totalLlmCalls: 12, totalSucceededEntries: 10, totalFailedEntries: 1,
+            totalDeferredBudgetEntries: 2, windowCallsUsed: 4, windowCallsLimit: 20,
+            windowTokensUsed: 1500, windowTokensLimit: 50000, activeQuarantinedEntries: 1,
+        },
+        books: [{
+            bookName: 'SideQuest', totalEntries: 10, enabledEntries: 8,
+            llmCompiledEntries: 5, localCompiledEntries: 2, uncompiledEntries: 1,
+            compiledUnits: 12, vectorizedUnits: 10, bookRole: 'world_setting',
+            lastCompiledAtMs: 1_700_000_000_000,
+        }],
+        ...overridesStatus,
+    });
+    const compilerStatus = overrides.compilerStatus ?? makeCompilerStatus();
 
     const version1: ChatStateVersion = {
         workspaceKey: 'chat_123',
@@ -206,6 +234,27 @@ function createHarness(overrides: {
                 ],
             }),
             readEntries: () => Promise.resolve([]),
+            ...(overrides.omitCompilerApi ? {} : {
+                getCompilerStatus: (requestedBooks?: string[]) => {
+                    calls.compilerStatusCalls.push(requestedBooks);
+                    return Promise.resolve(compilerStatus);
+                },
+                compileBook: (opts) => {
+                    calls.compileBookCalls.push(opts);
+                    const result: WorldCompilerCompileResult = {
+                        bookName: opts.bookName,
+                        entriesCompiledLlm: opts.useLlm ? 3 : 0,
+                        entriesCompiledLocal: opts.useLlm ? 1 : 4,
+                        entriesSkippedCached: opts.forceRecompile ? 0 : 2,
+                        unitsProduced: 9,
+                        unitVectorsSynced: 9,
+                        llmPromptTokens: opts.useLlm ? 800 : 0,
+                        llmCompletionTokens: opts.useLlm ? 200 : 0,
+                        diagnostics: [],
+                    };
+                    return Promise.resolve(result);
+                },
+            }),
         },
         state: {
             listStates: () => Promise.resolve([version1]),
@@ -378,4 +427,60 @@ test('branch state tab renders timed world info pills, variables, injects, and n
     render(<WorldInfoEngineApp options={empty.options} />);
     fireEvent.click(screen.getByRole('tab', { name: 'Branch State' }));
     await screen.findByText('No active chat');
+});
+
+test('compiler tab displays status, toggles scope, triggers compile actions, and handles legacy fallback', async () => {
+    const { options, calls } = createHarness();
+    render(<WorldInfoEngineApp options={options} />);
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiler' }));
+    await screen.findByText('LLM + Agent');
+    expect(screen.getByText('Remote: text-embedding-3-small')).toBeTruthy();
+    expect(screen.getByText('4 / 20')).toBeTruthy();
+    expect(screen.getByText('world_setting')).toBeTruthy();
+    expect(screen.getByText('Vectors: 10 / 12')).toBeTruthy();
+    expect(calls.compilerStatusCalls[0]).toEqual(['SideQuest']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'All books' }));
+    await waitFor(() => expect(calls.compilerStatusCalls.at(-1)).toBeUndefined());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compile & Sync' }));
+    await screen.findByText(/Compile finished for "SideQuest": 0 LLM, 4 local, 2 cached, 9 units, 9 vectors synced\./);
+    expect(calls.compileBookCalls[0]).toEqual({ bookName: 'SideQuest', useLlm: false, forceRecompile: false, syncVectors: true });
+
+    fireEvent.click(screen.getByRole('button', { name: 'LLM Upgrade' }));
+    await screen.findByText(/3 LLM, 1 local, 2 cached, 9 units, 9 vectors synced \(1,000 LLM tokens\)/);
+    expect(calls.compileBookCalls[1]).toEqual({ bookName: 'SideQuest', useLlm: true, forceRecompile: false, syncVectors: true });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Force Local Rebuild' }));
+    await waitFor(() => expect(calls.compileBookCalls[2]).toEqual({ bookName: 'SideQuest', useLlm: false, forceRecompile: true, syncVectors: true }));
+
+    cleanup();
+    const legacy = createHarness({
+        compilerStatus: {
+            mode: 'legacy', embeddingSource: 'local', embeddingModel: null,
+            remoteApiConfigured: false, offlineLlmCompileEnabled: false, autoVectorIndexEnabled: false,
+            backgroundGovernance: {
+                totalLlmCalls: 0, totalSucceededEntries: 0, totalFailedEntries: 0,
+                totalDeferredBudgetEntries: 0, windowCallsUsed: 0, windowCallsLimit: 10,
+                windowTokensUsed: 0, windowTokensLimit: 10000, activeQuarantinedEntries: 0,
+            },
+            books: [{
+                bookName: 'SideQuest', totalEntries: 3, enabledEntries: 3,
+                llmCompiledEntries: 0, localCompiledEntries: 0, uncompiledEntries: 3,
+                compiledUnits: 0, vectorizedUnits: 0, bookRole: '', lastCompiledAtMs: 0,
+            }],
+        },
+    });
+    render(<WorldInfoEngineApp options={legacy.options} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiler' }));
+    await screen.findByText('Legacy');
+    expect(screen.getByText('Embedding: Not configured')).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'LLM Upgrade' }).disabled).toBe(true);
+
+    cleanup();
+    const unavailable = createHarness({ omitCompilerApi: true });
+    render(<WorldInfoEngineApp options={unavailable.options} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiler' }));
+    await screen.findByText('World Compiler API is unavailable in this host build.');
 });

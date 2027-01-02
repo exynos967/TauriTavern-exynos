@@ -83,5 +83,7 @@ function createWorldInfoEngineApi(context) {
         listCatalog: (options = {}) => request('list_catalog', options),
         search: (options) => request('search', options),
         readEntries: (entries) => request('read_entries', { entries }),
+        getCompilerStatus: (books) => request('compiler_status', books ? { books } : {}),
+        compileBook: (options) => request('compile_book', options),
     };
 }

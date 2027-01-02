@@ -99,6 +99,34 @@ const SOURCE_SPECIFIC_FIELD_SPECS: &[SourceSpecificFieldSpec] = {
     ]
 };
 
+/// Extracts all connection routing, authentication, proxy, adapter-hint, and
+/// source-specific fields written by [`LlmConnectionService::apply_connection_to_payload`],
+/// excluding `model` and all chat generation fields (`messages`, `tools`, `stream`,
+/// `temperature`, `max_tokens`, etc.).
+pub(crate) fn extract_connection_routing_fields(
+    payload: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut routing = Map::new();
+    for &key in CONNECTION_PAYLOAD_KEYS {
+        if key == "model" {
+            continue;
+        }
+        if let Some(value) = payload.get(key)
+            && !value.is_null()
+        {
+            routing.insert(key.to_string(), value.clone());
+        }
+    }
+    for spec in SOURCE_SPECIFIC_FIELD_SPECS {
+        if let Some(value) = payload.get(spec.key)
+            && !value.is_null()
+        {
+            routing.insert(spec.key.to_string(), value.clone());
+        }
+    }
+    routing
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedLlmModelBinding {
@@ -806,7 +834,7 @@ mod tests {
     use crate::services::agent_run_retention_test_support::TestSettingsRepository;
     use serde_json::{Map, json};
 
-    use super::{LlmConnectionService, validate_connection};
+    use super::{LlmConnectionService, extract_connection_routing_fields, validate_connection};
     use tt_domain::models::llm_connection::{
         LLM_CONNECTION_KIND, LLM_CONNECTION_SCHEMA_VERSION, LlmConnectionAdapterHints,
         LlmConnectionAuth, LlmConnectionCapabilities, LlmConnectionDefinition,
@@ -1364,5 +1392,162 @@ mod tests {
                 }
             )
         );
+    }
+
+    #[tokio::test]
+    async fn extract_connection_routing_fields_keeps_whitelist_and_drops_chat_fields() {
+        let mut connection = custom_connection("openai_responses");
+        connection.adapter_hints.prompt_post_processing = Some("merge".to_string());
+        connection.adapter_hints.custom_include_headers =
+            Some("{\"X-Tenant\":\"conn-a\"}".to_string());
+        connection.adapter_hints.custom_include_body = Some("{\"seed\":42}".to_string());
+        connection.adapter_hints.custom_exclude_body = Some("[\"top_k\"]".to_string());
+        connection.adapter_hints.openai_responses_mode = Some("websocket".to_string());
+
+        let service = LlmConnectionService::new(
+            std::sync::Arc::new(TestRepo { connection }),
+            TestSettingsRepository::new(),
+        );
+        let mut payload = json!({
+            "messages": [{"role": "user", "content": "secret chat"}],
+            "tools": [{"type": "function", "function": {"name": "search"}}],
+            "stream": true,
+            "temperature": 1.2,
+            "max_tokens": 2048,
+            "response_format": {"type": "json_schema"},
+            "enable_web_search": true,
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_else(Map::new);
+
+        service
+            .apply_connection_to_payload("custom-main", "gpt-5-mini", &mut payload)
+            .await
+            .expect("apply_connection_to_payload should succeed");
+
+        let extracted = extract_connection_routing_fields(&payload);
+
+        assert_eq!(extracted["chat_completion_source"], "custom");
+        assert_eq!(extracted["custom_api_format"], "openai_responses");
+        assert_eq!(extracted["custom_url"], "https://example.test/v1");
+        assert_eq!(extracted["secret_id"], "secret-1");
+        assert_eq!(extracted["custom_prompt_post_processing"], "merge");
+        assert_eq!(
+            extracted["custom_include_headers"],
+            "{\"X-Tenant\":\"conn-a\"}"
+        );
+        assert_eq!(extracted["custom_include_body"], "{\"seed\":42}");
+        assert_eq!(extracted["custom_exclude_body"], "[\"top_k\"]");
+        assert_eq!(extracted["custom_openai_responses_websocket"], true);
+
+        for excluded in [
+            "model",
+            "messages",
+            "tools",
+            "stream",
+            "temperature",
+            "max_tokens",
+            "response_format",
+            "enable_web_search",
+        ] {
+            assert!(
+                extracted.get(excluded).is_none(),
+                "chat/model field `{excluded}` must not be extracted into connection routing"
+            );
+        }
+
+        // Verify reverse_proxy + proxy_password extraction on a reverse-proxy-capable provider.
+        let mut proxied = openrouter_connection();
+        proxied.id = LlmConnectionId::parse("openai-proxied").unwrap();
+        proxied.display_name = "OpenAI Proxied".to_string();
+        proxied.provider.chat_completion_source = "openai".to_string();
+        proxied.auth.secret_ref.as_mut().unwrap().key = "api_key_openai".to_string();
+        proxied.routing.reverse_proxy = Some(
+            tt_domain::models::llm_connection::LlmConnectionReverseProxy::Url {
+                url: "https://proxy.example.test/v1".to_string(),
+            },
+        );
+        let proxied_service = LlmConnectionService::new(
+            std::sync::Arc::new(TestRepo {
+                connection: proxied,
+            }),
+            TestSettingsRepository::new(),
+        );
+        let mut proxied_payload = json!({
+            "messages": [{"role": "user", "content": "secret chat"}],
+            "temperature": 0.7,
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_else(Map::new);
+        proxied_service
+            .apply_connection_to_payload("openai-proxied", "gpt-5-mini", &mut proxied_payload)
+            .await
+            .expect("proxied apply_connection_to_payload should succeed");
+
+        let extracted_proxied = extract_connection_routing_fields(&proxied_payload);
+        assert_eq!(extracted_proxied["chat_completion_source"], "openai");
+        assert_eq!(extracted_proxied["secret_id"], "secret-1");
+        assert_eq!(
+            extracted_proxied["reverse_proxy"],
+            "https://proxy.example.test/v1"
+        );
+        assert_eq!(extracted_proxied["proxy_password"], "");
+        assert!(extracted_proxied.get("model").is_none());
+        assert!(extracted_proxied.get("messages").is_none());
+        assert!(extracted_proxied.get("temperature").is_none());
+    }
+
+    #[test]
+    fn extract_connection_routing_fields_covers_source_specific_and_skips_nulls() {
+        let payload = json!({
+            "chat_completion_source": "aws_bedrock",
+            "model": "us.amazon.nova-pro-v1:0",
+            "secret_id": "bedrock-sec",
+            "custom_claude_prompt_caching": true,
+            "aws_bedrock_region": "us-west-2",
+            "aws_bedrock_use_custom_template": true,
+            "aws_bedrock_custom_template": "{\"messages\":{{messages}}}",
+            "aws_bedrock_custom_response_path": "output.text",
+            "aws_bedrock_custom_stream_path": "delta.text",
+            "nanogpt_payg_override": false,
+            "vertexai_auth_mode": "express",
+            "vertexai_region": "us-central1",
+            "vertexai_express_project_id": "proj-1",
+            "opencode_endpoint": "zen",
+            "opencode_api_format": "gemini",
+            "custom_url": null,
+            "reverse_proxy": null,
+            "messages": [{"role": "user", "content": "private"}],
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_else(Map::new);
+
+        let extracted = extract_connection_routing_fields(&payload);
+
+        assert_eq!(extracted["chat_completion_source"], "aws_bedrock");
+        assert_eq!(extracted["secret_id"], "bedrock-sec");
+        assert_eq!(extracted["custom_claude_prompt_caching"], true);
+        assert_eq!(extracted["aws_bedrock_region"], "us-west-2");
+        assert_eq!(extracted["aws_bedrock_use_custom_template"], true);
+        assert_eq!(
+            extracted["aws_bedrock_custom_template"],
+            "{\"messages\":{{messages}}}"
+        );
+        assert_eq!(extracted["aws_bedrock_custom_response_path"], "output.text");
+        assert_eq!(extracted["aws_bedrock_custom_stream_path"], "delta.text");
+        assert_eq!(extracted["nanogpt_payg_override"], false);
+        assert_eq!(extracted["vertexai_auth_mode"], "express");
+        assert_eq!(extracted["vertexai_region"], "us-central1");
+        assert_eq!(extracted["vertexai_express_project_id"], "proj-1");
+        assert_eq!(extracted["opencode_endpoint"], "zen");
+        assert_eq!(extracted["opencode_api_format"], "gemini");
+
+        assert!(extracted.get("model").is_none());
+        assert!(extracted.get("messages").is_none());
+        assert!(extracted.get("custom_url").is_none());
+        assert!(extracted.get("reverse_proxy").is_none());
     }
 }
